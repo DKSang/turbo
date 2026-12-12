@@ -9,7 +9,7 @@ See `GLOSSARY.md` and `docs/adr/` for the domain language and decisions.
 - `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest; `test/kit/` builds throwaway target repos and scripted fake agents.
 - `guardrail/turbo-layer.yaml`: the Turbo guardrail's config (layer one), applied to every target repo.
 - `harness/`: the guardrail engine (Python 3.12, standard library only): core, profiles, CLI, hook runtime.
-- `evidence/schema/`: the evidence entry JSON Schema.
+- `evidence/schema/`: the benchmark evidence entry JSON Schema, and `task-run-record.schema.json` for Turbo's per-task record (ADR 0002).
 - `tests/unit/harness/`: the engine's unit tests. `tests/fixtures/target_repo/` is a stand-in target repo
   (its own `harness.yaml`, exceptions and contracts) so the tests never depend on a real project.
 
@@ -108,3 +108,19 @@ python harness/cli.py --repo-root <target-repo> check --fast --format json
 ```
 
 `PyYAML` and `pathspec` are optional: tests that compare against them skip when they are absent.
+
+## Evidence record, handoff summary and stale tasks
+
+The record of one task (`.turbo/runs/<run id>/<feature>__<task>.json`, kept outside the branch) lists every iteration
+(role, agent, model, fix round), every guardrail run per layer with its findings, the review findings, hook denials,
+fix rounds used, open items and, for a handed-off task, the sha and text of the handoff commit. It is validated by
+`evidence/schema/task-run-record.schema.json`; check one with `python harness/validate_run_record.py <record.json>`
+(stdlib only; exit 0 valid, 1 invalid). The run summary prints each task's record path.
+
+On a handed-off branch Turbo adds one last empty commit (after the agents' own commits) whose message is the summary:
+task, outcome, fix rounds used, guardrail layers that passed, open items. Paste it into the PR. It skips the target's git
+hooks (it changes no files). A branch that goes to `ready-for-human` gets no summary commit.
+
+While a run is going, `.turbo/runs/<run id>/run.lock` holds its pid and task ids; Turbo removes it when the run ends. At
+start Turbo lists every task that is `in-progress` while no live run (a lock with a running pid) names it, as `stale`,
+with the next step. Turbo only reports: it never changes the task's status.
