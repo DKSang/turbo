@@ -1,0 +1,35 @@
+# Turbo
+
+Unattended build loop that drives coding agents against guardrails. Built on
+[Sandcastle](https://github.com/mattpocock/sandcastle) (`@ai-hero/sandcastle`, pinned to exactly `0.19.0`).
+See `GLOSSARY.md` and `docs/adr/` for the domain language and decisions.
+
+## Layout
+
+- `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest.
+- `harness/`: the guardrail engine (Python 3.12, standard library only): core, profiles, CLI, hook runtime.
+- `evidence/schema/`: the evidence entry JSON Schema.
+- `tests/unit/harness/`: the engine's unit tests. `tests/fixtures/target_repo/` is a stand-in target repo
+  (its own `harness.yaml`, exceptions and contracts) so the tests never depend on a real project.
+
+The engine lives here; a target repo keeps only its configuration (`harness.yaml`, exceptions, contracts).
+A target's `extends: [harness/profiles/base.yaml]` (or `builtin:base`) resolves to this repo's bundled profiles
+when the target has no local copy.
+
+## Setup and tests
+
+```
+npm install
+npm test          # TypeScript tests (vitest)
+npm run test:py   # Python guardrail tests (unittest, no third-party installs needed)
+npm run test:all  # both
+npm run build     # type-check and compile
+```
+
+Run the engine against a target repo:
+
+```
+python harness/cli.py --repo-root <target-repo> check --fast --format json
+```
+
+`PyYAML` and `pathspec` are optional: tests that compare against them skip when they are absent.
