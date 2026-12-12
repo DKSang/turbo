@@ -28,7 +28,7 @@ describe("independent tasks in one batch", () => {
     for (const [id, file] of [["alpha", "alpha.txt"], ["beta", "beta.txt"], ["gamma", "gamma.txt"]] as const) {
       const branch = `turbo/demo/0${["alpha", "beta", "gamma"].indexOf(id) + 1}-${id}`;
       expect(repo.git("show", `${branch}:${file}`)).toBe("x\n");
-      expect(repo.git("log", "--format=%s", `main..${branch}`).trim().split("\n")).toHaveLength(1);
+      expect(repo.git("log", "--format=%s", `main..${branch}`).trim().split("\n")).toHaveLength(2); // the agent's commit and Turbo's handoff summary
     }
     for (const t of [A, B, C]) expect(repo.readTask(t.feature, t.slug)).toMatch(/\*\*Status:\*\* handed-off[\s\S]*## Comments\n\n- \d{4}-\d{2}-\d{2}: handed-off on branch turbo\/demo\//);
     // three agents in three different worktrees

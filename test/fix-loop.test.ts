@@ -39,7 +39,7 @@ describe("the fix loop", () => {
     expect(r.exitCode).toBe(0);
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** handed-off");
     expect(repo.git("show", `${BRANCH}:bad.py`)).toBe("x = 1\n");
-    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["fix guardrail findings", "first try"]);
+    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["turbo: greet/01-add-greeting handed off", "fix guardrail findings", "first try"]);
     const record = readRecord(repo);
     expect(record.outcome).toBe("handed-off");
     expect(record.fix_rounds).toBe(1);

@@ -6,7 +6,7 @@ import type { ReviewRecord } from "./review.js";
 
 export type Outcome = "handed-off" | "ready-for-human";
 
-/** Minimal task-run record. Ticket 09 finalises the schema; field names already follow its shape. */
+/** One task's evidence record. Validated by `evidence/schema/task-run-record.schema.json`: keep the two in step. */
 export interface TaskRunRecord {
   schema_version: 1;
   run_id: string;
@@ -33,6 +33,29 @@ export interface TaskRunRecord {
   hook_denials: HookDenial[];
   fix_rounds: number;
   open_items: string[];
+  /** Turbo's final empty commit on a handed-off branch, and the message it carries. */
+  handoff_commit?: string;
+  summary?: string;
+}
+
+/**
+ * The short evidence summary that is the final commit message of a handoff branch, ready to paste into a PR:
+ * task, outcome, fix rounds used, the guardrail layers that passed on the last run, and what is still open.
+ */
+export function handoffSummary(record: TaskRunRecord, maxFixRounds: number): string {
+  const latest = new Map<string, string>();
+  for (const g of record.guardrail_runs) latest.set(g.layer, g.status);
+  const passed = [...latest].filter(([, status]) => status === "pass").map(([layer]) => layer);
+  return [
+    `turbo: ${record.task.id} handed off`,
+    "",
+    `Task: ${record.task.id} - ${record.task.title}`,
+    "Outcome: handed-off",
+    `Fix rounds: ${record.fix_rounds} of ${maxFixRounds}`,
+    `Guardrail layers passed: ${passed.length ? passed.join(", ") : "none"}`,
+    ...(record.open_items.length ? ["Open items:", ...record.open_items.map((i) => `- ${i}`)] : ["Open items: none"]),
+    `Run: ${record.run_id} (evidence record kept outside the branch)`,
+  ].join("\n");
 }
 
 export interface RunFolder {

@@ -1,10 +1,12 @@
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
-import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
+import { fileSafe, handoffSummary, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
+import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
 import { openReviewItems, parseReview } from "./review.js";
@@ -142,6 +144,23 @@ async function gateAndFix(b: Build, after: "implementer" | "reviewer"): Promise<
   return undefined;
 }
 
+/**
+ * The final commit of a handoff branch: an empty commit by Turbo whose message is the evidence summary. Agents keep
+ * committing their own work; Turbo adds this one last. It skips the target's git hooks (`--no-verify`): it changes no
+ * files, and a commit-message hook written for humans must not turn a passed task into a failure. Returns the commit sha, or undefined when git refused.
+ */
+async function commitSummary(b: Build, message: string): Promise<string | undefined> {
+  const cwd = b.sandbox.worktreePath;
+  const file = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.handoff-message.txt`);
+  writeFileSync(file, message + "\n");
+  // Use the developer's git identity when there is one; fall back to a Turbo identity so the commit cannot fail on it.
+  const hasIdentity = (await git(cwd, "config", "user.email")).stdout.trim() !== "";
+  const identity = hasIdentity ? [] : ["-c", "user.name=Turbo", "-c", "user.email=turbo@localhost"];
+  const commit = await git(cwd, ...identity, "commit", "--allow-empty", "--no-verify", "-q", "-F", file);
+  if (commit.exitCode !== 0) return undefined;
+  return (await git(cwd, "rev-parse", "HEAD")).stdout.trim();
+}
+
 /** Run one task: Implementer in its own worktree, both guardrail layers, then the Reviewer and the guardrails again. Never throws for a task failure. */
 export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResult> {
   const branch = taskBranch(task);
@@ -181,6 +200,15 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
         if (reviewed.problem) reason = reviewed.problem;
         // The Reviewer's own commit is gated too; a failure goes back to the Implementer on the same fix budget.
         else if (reviewed.commits > 0) reason = await gateAndFix(build, "reviewer");
+      }
+      if (reason === undefined) {
+        // The record carries the same text as the commit, so the commit is made before the record is written.
+        const summary = handoffSummary(record, MAX_FIX_ROUNDS);
+        const sha = await commitSummary(build, summary);
+        if (sha) {
+          record.summary = summary;
+          record.handoff_commit = sha;
+        } else reason = "Turbo could not write the handoff summary commit";
       }
     } finally {
       await withRepoLock(ctx.repoRoot, () => sandbox.close());

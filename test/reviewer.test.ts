@@ -80,7 +80,7 @@ describe("the Reviewer's commits", () => {
     const r = await turbo(repo, { writes: GOOD, commitMessage: "add greeting" }, { writes: { "greeting.txt": "hello, world\n" }, commitMessage: "review: improve the greeting" });
 
     expect(r.exitCode).toBe(0);
-    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["review: improve the greeting", "add greeting"]);
+    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["turbo: greet/01-add-greeting handed off", "review: improve the greeting", "add greeting"]);
     expect(repo.git("show", `${BRANCH}:greeting.txt`)).toBe("hello, world\n");
     const record = readRecord(repo);
     expect(record.outcome).toBe("handed-off");
@@ -111,7 +111,7 @@ describe("the Reviewer's commits", () => {
     expect(record.fix_rounds).toBe(1);
     expect(record.guardrail_runs.map((g: { status: string; after: string }) => `${g.after}:${g.status}`)).toEqual(["implementer:pass", "reviewer:fail", "fix:pass"]);
     expect(record.iterations.map((i: { role: string; fix_round?: number }) => `${i.role}${i.fix_round ?? ""}`)).toEqual(["implementer", "reviewer", "implementer1"]);
-    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["fix reviewer's breakage", "review: tidy", "add greeting"]);
+    expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["turbo: greet/01-add-greeting handed off", "fix reviewer's breakage", "review: tidy", "add greeting"]);
     // the Implementer is told about the Reviewer's finding like any other
     const [, fix] = calls(implLog);
     expect(fix!.prompt).toContain("bad.py");

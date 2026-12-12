@@ -39,7 +39,7 @@ describe("one task end to end with a fake Implementer", () => {
     // the agent's commit is on the task branch, named after the task
     const branch = "turbo/greet/01-add-greeting";
     expect(repo.git("show", `${branch}:greeting.txt`)).toBe("hello\n");
-    expect(repo.git("log", "--format=%s", `main..${branch}`).trim()).toBe("add greeting");
+    expect(repo.git("log", "--format=%s", `main..${branch}`).trim()).toBe("turbo: greet/01-add-greeting handed off\nadd greeting");
     // status moved by Turbo, with a dated note under ## Comments
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task).toContain("**Status:** handed-off");
