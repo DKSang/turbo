@@ -27,6 +27,8 @@ export interface FakeAgentSpec {
   toolCalls?: { tool_name: string; tool_input: Record<string, unknown> }[];
   /** Append one JSON line {tool_name, decision} per tool call to this file. */
   toolLogTo?: string;
+  /** After its other work: say nothing and never exit, with a child process left running. Writes [agent pid, child pid] to `pidsTo`. */
+  hang?: { pidsTo: string };
 }
 
 /** A scripted agent behind Sandcastle's public AgentProvider interface (one simple command, prompt on stdin). */

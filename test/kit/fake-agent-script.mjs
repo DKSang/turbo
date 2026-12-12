@@ -1,6 +1,6 @@
 // Scripted stand-in for a coding agent. Runs with cwd = the task worktree.
 // Behaviour comes from the JSON in env FAKE_AGENT_SPEC (see fake-agent.ts). Must drain stdin (Sandcastle 0.19.0).
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -46,6 +46,14 @@ if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolW
   const git = (...a) => execFileSync("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a], { stdio: "ignore" });
   git("add", "-A");
   git("commit", "-m", spec.commitMessage ?? "fake agent work");
+}
+
+// A silent agent that never finishes and has left a child process of its own behind (like a stuck `claude`).
+if (spec.hang) {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  writeFileSync(spec.hang.pidsTo, JSON.stringify([process.pid, child.pid]));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
 }
 
 if (spec.stderr) process.stderr.write(spec.stderr + "\n");

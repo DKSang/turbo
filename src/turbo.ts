@@ -1,6 +1,7 @@
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
 import { createRunFolder } from "./evidence.js";
+import { reapAgentProcesses } from "./process-tree.js";
 import { ensureExcluded, inspectTarget, PreflightError } from "./target-repo.js";
 import { runTask, type TaskResult } from "./task-runner.js";
 import { loadTasks, selectReady } from "./task-source.js";
@@ -37,7 +38,9 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     const agents = options.agents ?? defaultAgents();
     const results: TaskResult[] = [];
     for (const task of ready) {
-      results.push(await runTask(task, { repoRoot: target.root, baseBranch: target.baseBranch, run, agents, idleTimeoutSeconds: options.idleTimeoutSeconds ?? 900 }));
+      const ctx = { repoRoot: target.root, baseBranch: target.baseBranch, run, agents, idleTimeoutSeconds: options.idleTimeoutSeconds ?? 900 };
+      // Whatever agent process the task leaves running (idle timeout, abort) is killed when the task ends.
+      results.push(await reapAgentProcesses(() => runTask(task, ctx)));
     }
 
     out(`Turbo run ${run.id} on ${target.root}`);
