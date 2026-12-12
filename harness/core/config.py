@@ -665,6 +665,14 @@ def deep_merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[st
     return merged
 
 
+def _config_hash_key(resolved: Path, repo_root: Path) -> str:
+    """Stable per-file key; engine-bundled profiles hash as if they sat in the repo's harness/profiles/."""
+    root = Path(repo_root).resolve()
+    if not resolved.is_relative_to(root) and resolved.is_relative_to(BUNDLED_PROFILES_DIR):
+        return _LEGACY_PROFILE_PREFIX + resolved.relative_to(BUNDLED_PROFILES_DIR).as_posix()
+    return normalize_posix_path(resolved, repo_root)
+
+
 def compute_config_hash(source_files: Sequence[Path], repo_root: Path) -> str:
     """Compute a deterministic SHA-256 across all resolved config source files."""
     hasher = hashlib.sha256()
@@ -675,7 +683,7 @@ def compute_config_hash(source_files: Sequence[Path], repo_root: Path) -> str:
         if resolved in seen or not resolved.is_file():
             continue
         seen.add(resolved)
-        ordered.append((normalize_posix_path(resolved, repo_root), resolved))
+        ordered.append((_config_hash_key(resolved, repo_root), resolved))
     ordered.sort(key=lambda pair: pair[0])
 
     for rel, full in ordered:
@@ -738,6 +746,36 @@ def resolve_config_path(repo_root: Path, config_path: Path | None = None) -> Pat
     )
 
 
+BUNDLED_PROFILES_DIR = Path(__file__).resolve().parents[1] / "profiles"
+_BUILTIN_PREFIX = "builtin:"
+_LEGACY_PROFILE_PREFIX = "harness/profiles/"
+
+
+def _resolve_extended_profile(rel_profile: str, repo_root: Path) -> Path | None:
+    """Resolve one `extends` entry.
+
+    `builtin:<name>` names a profile bundled with this engine. Any other entry is a path relative
+    to the repo root, as before; when that file is absent and the entry is the legacy
+    `harness/profiles/<name>.yaml` spelling, the engine's bundled profile is used, so a repo that
+    keeps only its configuration (not a copy of the engine) still resolves its `extends`.
+    """
+    if rel_profile.startswith(_BUILTIN_PREFIX):
+        name = rel_profile[len(_BUILTIN_PREFIX) :]
+        bundled = (BUNDLED_PROFILES_DIR / f"{name}.yaml").resolve()
+        valid_name = bool(name) and "/" not in name and "\\" not in name and ".." not in name
+        return bundled if valid_name and bundled.is_file() else None
+    local = (repo_root / rel_profile).resolve()
+    if local.is_file():
+        return local
+    normalized = rel_profile.replace("\\", "/")
+    if normalized.startswith(_LEGACY_PROFILE_PREFIX):
+        tail = normalized[len(_LEGACY_PROFILE_PREFIX) :]
+        bundled = (BUNDLED_PROFILES_DIR / tail).resolve()
+        if "/" not in tail and ".." not in tail and bundled.is_file():
+            return bundled
+    return None
+
+
 def _load_with_extends(
     path: Path,
     repo_root: Path,
@@ -762,8 +800,8 @@ def _load_with_extends(
 
     merged: dict[str, Any] = {}
     for rel_profile in extends_raw:
-        profile_path = (repo_root / rel_profile).resolve()
-        if not profile_path.is_file():
+        profile_path = _resolve_extended_profile(rel_profile, repo_root)
+        if profile_path is None:
             raise ConfigError(
                 f"Extended profile not found: {rel_profile!r} (referenced by {resolved})"
             )
