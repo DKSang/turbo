@@ -1,0 +1,8 @@
+schema_version: 1
+
+project:
+  name: turbo-guardrail
+  description: Turbo guardrail (layer one), applied to every target repo
+
+extends:
+  - builtin:base
