@@ -1,0 +1,291 @@
+"""Seam 3: Turbo's per-session PreToolUse hook. Payload in, decision out; plus fail-closed behaviour."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from harness.core import turbo_hook
+from harness.core.turbo_hook import compile_session_policy, load_session_policy, run_hook
+
+ENGINE_ROOT = Path(__file__).resolve().parents[3]
+HOOK_SCRIPT = ENGINE_ROOT / "harness" / "core" / "turbo_hook.py"
+
+LAB_ID = "11111111-aaaa-4aaa-8aaa-111111111111"
+CUSTOMER_ID = "99999999-cccc-4ccc-8ccc-999999999999"
+
+TARGET_CONFIG = f"""\
+schema_version: 1
+project:
+  name: sample-target
+extends:
+  - builtin:base
+turbo:
+  customer_workspaces:
+    - "{CUSTOMER_ID}"
+    - "Contoso Prod"
+"""
+
+
+class SessionCase(unittest.TestCase):
+    """A target repo, a worktree beside it, a run folder, and a compiled session policy."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.target = base / "target"
+        self.wt = base / "target" / ".sandcastle" / "worktrees" / "task-1"
+        self.runs = base / "target" / ".turbo" / "runs" / "r1"
+        self.outside = base / "elsewhere"
+        for d in (self.wt, self.runs, self.outside):
+            d.mkdir(parents=True)
+        (self.target / "harness.yaml").write_text(TARGET_CONFIG, encoding="utf-8")
+        self.policy_path = self.runs / "t.hook-policy.json"
+        self.log = self.runs / "t.hook-denials.jsonl"
+        compile_session_policy(target_root=self.target, worktree=self.wt, out=self.policy_path, protect=[self.runs])
+        self.policy = load_session_policy(self.policy_path)
+
+    def payload(self, tool: str, **tool_input: object) -> str:
+        return json.dumps({"session_id": "s", "cwd": str(self.wt), "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input})
+
+    def decide(self, tool: str, **tool_input: object):
+        return turbo_hook.evaluate_session_event(self.payload(tool, **tool_input), self.policy)
+
+    def assertDenied(self, tool: str, rule: str | None = None, **tool_input: object) -> None:
+        d = self.decide(tool, **tool_input)
+        self.assertEqual(d.decision, "deny", f"{tool} {tool_input} -> {d}")
+        if rule:
+            self.assertEqual(d.rule_id, rule)
+
+    def assertAllowed(self, tool: str, **tool_input: object) -> None:
+        d = self.decide(tool, **tool_input)
+        self.assertEqual(d.decision, "allow", f"{tool} {tool_input} -> {d}")
+
+
+class TestSecrets(SessionCase):
+    def test_env_files_are_denied_for_read_and_write(self) -> None:
+        for tool in ("Read", "Write", "Edit"):
+            self.assertDenied(tool, "AT.SECRETS.DENY_PATH", file_path=".env")
+        self.assertDenied("Write", file_path="config/.env.local")
+        self.assertDenied("Read", file_path=str(self.outside / ".env"))
+        self.assertDenied("Bash", command="cat .env")
+
+    def test_example_env_files_are_allowed(self) -> None:
+        self.assertAllowed("Read", file_path=".env.example")
+
+    def test_msal_token_caches_are_denied(self) -> None:
+        self.assertDenied("Read", file_path="msal_cache.json")
+        self.assertDenied("Read", file_path=str(self.outside / ".azure" / "msal_token_cache.json"))
+        self.assertDenied("Bash", command=f'type "{self.outside / "msal_cache.json"}"')
+
+    def test_key_files_are_denied(self) -> None:
+        for name in ("deploy/server.pem", "keys/signing.key", "home/id_rsa", "cert.pfx"):
+            self.assertDenied("Read", file_path=name)
+        self.assertDenied("Write", file_path="keys/signing.key")
+
+    def test_customer_directory_is_denied_inside_and_outside_the_worktree(self) -> None:
+        self.assertDenied("Read", file_path="customer/data.csv")
+        self.assertDenied("Write", file_path="customer/new.csv")
+        self.assertDenied("Bash", command="cat customer/data.csv")
+        self.assertDenied("Read", file_path=str(self.outside / "checkout" / "customer" / "data.csv"))
+
+    def test_ordinary_source_files_are_allowed(self) -> None:
+        self.assertAllowed("Read", file_path="src/app.py")
+        self.assertAllowed("Bash", command="npm test")
+
+    def test_target_repo_can_add_secret_globs_but_not_remove_turbo_ones(self) -> None:
+        (self.target / "harness.yaml").write_text(
+            TARGET_CONFIG + 'layer2_static:\n  secrets_hygiene:\n    deny_read_write_globs: ["secrets/**"]\n    allow_example_globs: ["**"]\n',
+            encoding="utf-8",
+        )
+        compile_session_policy(target_root=self.target, worktree=self.wt, out=self.policy_path)
+        self.policy = load_session_policy(self.policy_path)
+        self.assertDenied("Read", file_path="secrets/a.txt")
+        self.assertDenied("Read", file_path=".env")
+
+
+class TestCustomerWorkspace(SessionCase):
+    def test_command_naming_a_customer_workspace_id_is_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.FABRIC.CUSTOMER_WORKSPACE", command=f"fab ls -w {CUSTOMER_ID}")
+
+    def test_url_naming_a_customer_workspace_is_denied(self) -> None:
+        self.assertDenied("WebFetch", "TURBO.FABRIC.CUSTOMER_WORKSPACE", url=f"https://api.fabric.microsoft.com/v1/workspaces/{CUSTOMER_ID}/items")
+
+    def test_mcp_call_and_name_matching_are_case_insensitive(self) -> None:
+        self.assertDenied("mcp__fabric__list_items", "TURBO.FABRIC.CUSTOMER_WORKSPACE", workspace="contoso PROD")
+
+    def test_lab_workspace_is_allowed(self) -> None:
+        self.assertAllowed("Bash", command=f"fab ls -w {LAB_ID}")
+        self.assertAllowed("WebFetch", url=f"https://api.fabric.microsoft.com/v1/workspaces/{LAB_ID}/items")
+
+    def test_target_without_configuration_has_no_customer_identifiers(self) -> None:
+        (self.target / "harness.yaml").unlink()
+        compile_session_policy(target_root=self.target, worktree=self.wt, out=self.policy_path)
+        self.policy = load_session_policy(self.policy_path)
+        self.assertEqual(self.policy.customer_workspaces, ())
+        self.assertDenied("Read", file_path=".env")
+
+
+class TestWorktreeBoundary(SessionCase):
+    def test_write_inside_the_worktree_is_allowed(self) -> None:
+        self.assertAllowed("Write", file_path="src/new.py")
+        self.assertAllowed("Write", file_path=str(self.wt / "src" / "new.py"))
+        self.assertAllowed("Edit", file_path=str(self.wt / "README.md"))
+        self.assertAllowed("Bash", command="echo hi > out.txt")
+
+    def test_write_outside_the_worktree_is_denied(self) -> None:
+        self.assertDenied("Write", "TURBO.WORKTREE.WRITE_OUTSIDE", file_path=str(self.outside / "x.py"))
+        self.assertDenied("Write", "TURBO.WORKTREE.WRITE_OUTSIDE", file_path="../../../../elsewhere/x.py")
+        self.assertDenied("Edit", file_path=str(self.target / "README.md"))
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f'echo hi > "{self.outside / "x.txt"}"')
+        self.assertDenied("Bash", command=f'Set-Content -Path "{self.outside / "x.txt"}" -Value hi')
+
+    def test_unverifiable_write_targets_are_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command="echo hi > $SOMEWHERE/x.txt")
+
+    def test_changing_directory_out_of_the_worktree_is_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.WORKTREE.CD_OUTSIDE", command="cd .. && echo hi > x.txt")
+        self.assertDenied("Bash", command=f'cd "{self.outside}"')
+        self.assertAllowed("Bash", command="cd src && ls")
+
+    def test_reading_outside_the_worktree_is_allowed(self) -> None:
+        self.assertAllowed("Read", file_path=str(self.outside / "notes.txt"))
+
+    def test_symlink_or_dotdot_cannot_escape(self) -> None:
+        self.assertDenied("Write", file_path=str(self.wt / "src" / ".." / ".." / ".." / ".." / "elsewhere" / "x.py"))
+
+
+class TestTamperFloor(SessionCase):
+    def test_engine_policy_and_hooks_are_protected_by_absolute_path(self) -> None:
+        for rel in ("harness/core/hook_runtime.py", "harness/core/turbo_hook.py", "harness/cli.py", "guardrail/turbo-layer.yaml", "src/hooks.ts"):
+            self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(ENGINE_ROOT / rel))
+            self.assertDenied("Edit", "TURBO.TAMPER.ENGINE", file_path=str(ENGINE_ROOT / rel))
+        self.assertDenied("Bash", "TURBO.TAMPER.ENGINE", command=f'echo x >> "{ENGINE_ROOT / "harness" / "cli.py"}"')
+
+    def test_session_policy_denial_log_and_evidence_folder_are_protected(self) -> None:
+        self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(self.policy_path))
+        self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(self.log))
+        self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(self.runs / "task.json"))
+
+    def test_engine_files_inside_a_worktree_are_protected_when_the_target_is_turbo_itself(self) -> None:
+        for rel in ("harness/core/runner.py", "harness/profiles/base.yaml", "harness/cli.py", "harness.yaml"):
+            self.assertDenied("Write", "AT.IMMUTABLE.DENY_WRITE", file_path=rel)
+
+    def test_reading_the_engine_is_allowed(self) -> None:
+        self.assertAllowed("Read", file_path=str(ENGINE_ROOT / "harness" / "cli.py"))
+
+
+class TestShellRules(SessionCase):
+    def test_git_bypass_and_force_push_are_denied(self) -> None:
+        self.assertDenied("Bash", command="git commit --no-verify -m x")
+        self.assertDenied("Bash", command="git push --force origin task")
+
+    def test_a_confirm_required_command_is_denied_not_asked(self) -> None:
+        d = self.decide("Bash", command="git push origin main")
+        self.assertEqual(d.decision, "deny")
+        self.assertEqual(d.rule_id, "TURBO.SHELL.CONFIRM_DENIED")
+
+
+class TestFailClosed(SessionCase):
+    def hook(self, policy: Path, stdin: str) -> tuple[int, str, str]:
+        return run_hook(str(policy), str(self.log), stdin)
+
+    def assertBlocked(self, result: tuple[int, str, str], rule: str) -> None:
+        code, out, err = result
+        self.assertEqual(code, 2, result)
+        self.assertIn(rule, err)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_missing_policy_denies_even_for_a_harmless_call(self) -> None:
+        self.assertBlocked(self.hook(self.runs / "nope.json", self.payload("Read", file_path="README.md")), "TURBO.POLICY.UNAVAILABLE")
+
+    def test_policy_never_falls_back_to_the_target_configuration(self) -> None:
+        self.policy_path.unlink()
+        self.assertTrue((self.target / "harness.yaml").is_file())
+        self.assertBlocked(self.hook(self.policy_path, self.payload("Read", file_path="README.md")), "TURBO.POLICY.UNAVAILABLE")
+
+    def test_corrupt_policy_denies(self) -> None:
+        for text in ("{not json", "[]", "", json.dumps({"schema_version": 1})):
+            self.policy_path.write_text(text, encoding="utf-8")
+            self.assertBlocked(self.hook(self.policy_path, self.payload("Read", file_path="README.md")), "TURBO.POLICY.UNAVAILABLE")
+
+    def test_tampered_policy_denies(self) -> None:
+        body = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        body["customer_workspaces"] = []
+        self.policy_path.write_text(json.dumps(body), encoding="utf-8")
+        self.assertBlocked(self.hook(self.policy_path, self.payload("Read", file_path="README.md")), "TURBO.POLICY.UNAVAILABLE")
+
+    def test_an_unexpected_exception_blocks_instead_of_exiting_one(self) -> None:
+        with patch.object(turbo_hook, "evaluate_session_event", side_effect=RuntimeError("boom")):
+            self.assertBlocked(self.hook(self.policy_path, self.payload("Read", file_path="README.md")), "TURBO.HOOK.ERROR")
+
+    def test_malformed_or_empty_payload_denies(self) -> None:
+        self.assertBlocked(self.hook(self.policy_path, "not json"), "AT.HOOK.INVALID_PAYLOAD")
+        self.assertBlocked(self.hook(self.policy_path, ""), "TURBO.HOOK.INVALID_PAYLOAD")
+
+    def test_allow_is_silent_so_the_permission_mode_still_decides(self) -> None:
+        self.assertEqual(self.hook(self.policy_path, self.payload("Read", file_path="README.md")), (0, "", ""))
+
+    def test_every_denial_is_appended_to_the_denial_log(self) -> None:
+        self.hook(self.policy_path, self.payload("Read", file_path=".env"))
+        self.hook(self.runs / "nope.json", self.payload("Read", file_path="README.md"))
+        self.hook(self.policy_path, self.payload("Read", file_path="README.md"))  # allowed: not logged
+        lines = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["rule_id"] for e in lines], ["AT.SECRETS.DENY_PATH", "TURBO.POLICY.UNAVAILABLE"])
+        self.assertEqual(lines[0]["tool"], "Read")
+        self.assertEqual(lines[0]["target"], ".env")
+        self.assertIn("at", lines[0])
+
+    def test_a_corrupt_target_configuration_stops_the_session_policy_from_compiling(self) -> None:
+        (self.target / "harness.yaml").write_text("schema_version: 1\nturbo:\n  customer_workspaces: not-a-list\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            compile_session_policy(target_root=self.target, worktree=self.wt, out=self.runs / "other.json")
+
+
+class TestLegacyHookSubcommand(unittest.TestCase):
+    def test_an_uncaught_exception_exits_two_not_one(self) -> None:
+        import argparse
+
+        from harness.core import hook_runtime
+
+        sub = hook_runtime.HookSubcommand()
+        parser = argparse.ArgumentParser()
+        sub.configure_parser(parser)
+        args = parser.parse_args(["--agent", "claude", "--event", "pre-tool-use"])
+        with patch.object(hook_runtime, "evaluate_hook_request", side_effect=RuntimeError("boom")):
+            self.assertEqual(sub.run(args, ENGINE_ROOT), 2)
+
+
+class TestAsAScript(SessionCase):
+    """The hook is started by Claude Code as a plain process: check exit codes end to end."""
+
+    def run_script(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(HOOK_SCRIPT), *args], input=stdin, capture_output=True, text=True, encoding="utf-8", cwd=str(self.outside))
+
+    def test_allow_and_deny_exit_codes(self) -> None:
+        ok = self.run_script("hook", "--policy", str(self.policy_path), "--denial-log", str(self.log), stdin=self.payload("Read", file_path="README.md"))
+        self.assertEqual((ok.returncode, ok.stdout), (0, ""))
+        no = self.run_script("hook", "--policy", str(self.policy_path), "--denial-log", str(self.log), stdin=self.payload("Write", file_path=".env"))
+        self.assertEqual(no.returncode, 2)
+        self.assertIn("AT.SECRETS.DENY_PATH", no.stderr)
+
+    def test_missing_policy_and_bad_arguments_exit_two(self) -> None:
+        self.assertEqual(self.run_script("hook", "--policy", str(self.runs / "none.json"), stdin=self.payload("Read", file_path="a")).returncode, 2)
+        self.assertEqual(self.run_script("hook", stdin="{}").returncode, 2)
+        self.assertEqual(self.run_script().returncode, 2)
+
+    def test_compile_exits_non_zero_on_a_corrupt_target_configuration(self) -> None:
+        (self.target / "harness.yaml").write_text("schema_version: [unterminated\n", encoding="utf-8")
+        r = self.run_script("compile", "--target", str(self.target), "--worktree", str(self.wt), "--out", str(self.runs / "p2.json"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.runs / "p2.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

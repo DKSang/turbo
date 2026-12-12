@@ -2066,17 +2066,21 @@ class HookSubcommand:
         config_path = Path(args.config) if args.config else None
         effective_cwd = str(args.cwd) if args.cwd else os.getcwd()
 
-        code, out, err, _ = evaluate_hook_request(
-            agent=args.agent,
-            phase=phase,
-            stdin_text=stdin_text,
-            repo_root=effective_root,
-            policy_path=policy_path,
-            config_path=config_path,
-            cwd=effective_cwd,
-            remote=str(args.remote or ""),
-            max_retries=max(1, int(args.max_retries)),
-        )
+        try:
+            code, out, err, _ = evaluate_hook_request(
+                agent=args.agent,
+                phase=phase,
+                stdin_text=stdin_text,
+                repo_root=effective_root,
+                policy_path=policy_path,
+                config_path=config_path,
+                cwd=effective_cwd,
+                remote=str(args.remote or ""),
+                max_retries=max(1, int(args.max_retries)),
+            )
+        except Exception as exc:  # noqa: BLE001 - exit 1 is non-blocking in Claude Code; fail closed with 2
+            print(f"hook error ({type(exc).__name__}): {exc}", file=sys.stderr)
+            return 2
         if out:
             sys.stdout.write(out)
             sys.stdout.flush()
