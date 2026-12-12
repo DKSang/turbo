@@ -1,0 +1,35 @@
+schema_version: 1
+
+layer2_static:
+  fabric_bi:
+    enabled: true
+    model_roots:
+      - "models"
+      - "semantic_models"
+      - "fabric-items"
+    dax_checks_enabled: true
+    nameof_checks_enabled: true
+    bookmark_checks_enabled: true
+    culture_qa_checks_enabled: true
+    doc_symbol_checks_enabled: true
+    doc_symbol_paths:
+      - "docs/design/*.md"
+    doc_symbol_target_model: null
+    doc_symbol_targets: []
+    doc_symbol_measure_regex: null
+    date_or_bridge_table_regex: '(?i)(calendar|date|bridge|dim_date|dimdate)'
+    treatas_allow_tables: []
+    emit_parser_warnings: false
+    external_tools_enabled: true
+    external_tools:
+      - "pbiplint"
+      - "ripbi"
+      - "te"
+    external_tool_timeout_sec: 30
+
+risk_tiers:
+  tier2_globs:
+    - "**/*.SemanticModel/**"
+    - "**/*.Report/**"
+    - "**/*.tmdl"
+    - "**/*.bookmark.json"

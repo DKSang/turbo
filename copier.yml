@@ -1,0 +1,95 @@
+_min_copier_version: "9.0.0"
+_answers_file: ".copier-answers.yml"
+
+_exclude:
+  - "/*"
+  - "!/harness/"
+  - "/harness/*"
+  - "/harness/project/**"
+  - "/harness/.generated/**"
+  - "/harness/.git-hooks/**"
+  - "!/harness/__init__.py"
+  - "!/harness/cli.py"
+  - "!/harness/VERSION"
+  - "!/harness/README.md"
+  - "!/harness/core/"
+  - "!/harness/profiles/"
+  - "!/evidence/"
+  - "/evidence/*"
+  - "/evidence/entries/**"
+  - "/evidence/raw/**"
+  - "!/evidence/schema/"
+  - "**/__pycache__/"
+  - "**/__pycache__/**"
+  - "**/*.pyc"
+  - "**/*.pyo"
+  - "**/.pytest_cache/"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/"
+  - "**/.ruff_cache/**"
+
+_skip_if_exists:
+  - "harness.yaml"
+  - "AGENTS.md"
+  - "harness/project/**"
+  - "evidence/entries/**"
+
+project_name:
+  type: str
+  help: "Repository or service name"
+
+project_description:
+  type: str
+  default: ""
+  help: "One-line project summary for harness.yaml and AGENTS.md"
+
+profiles:
+  type: str
+  multiselect: true
+  choices:
+    - python
+    - typescript
+    - sql
+    - data-fabric-bi
+    - docs-reports
+  default:
+    - python
+    - docs-reports
+  help: "Select language and domain guardrail profiles to enable"
+
+ci_provider:
+  type: str
+  choices:
+    - github
+    - ado
+  default: github
+  help: "CI provider for generated Ring 4 tamper-diff workflows"
+
+immutable_extra_paths:
+  type: str
+  default: ""
+  help: "Comma-separated extra immutable globs added to anti_tamper.immutable_paths"
+
+enable_ssot_ledger:
+  type: bool
+  default: false
+  help: "Enable strict SSOT Markdown register rendering from evidence/entries/*.yaml"
+
+_tasks:
+  - >-
+    python harness/cli.py init
+    --name "{{ project_name }}"
+    --profiles "{{ profiles | join(',') }}"
+    --ci-provider "{{ ci_provider }}"
+    {% if project_description %}--description "{{ project_description }}"{% endif %}
+    {% if immutable_extra_paths %}--immutable-extra "{{ immutable_extra_paths }}"{% endif %}
+    {% if enable_ssot_ledger %}--enable-ssot-ledger{% endif %}
+
+_message_after_copy: |
+  Harness files copied and initialized. Next steps (under 15 minutes):
+    1. python harness/cli.py check --full
+    2. python harness/cli.py audit --strict
+    3. Re-run with overrides if needed:
+       python harness/cli.py init --name "{{ project_name }}" --profiles "{{ profiles | join(',') }}" --ci-provider {{ ci_provider }}

@@ -1,0 +1,78 @@
+schema_version: 1
+
+anti_tamper:
+  immutable_paths:
+    - "harness/core/**"
+    - "harness/profiles/**"
+    - "harness/VERSION"
+    - "harness/cli.py"
+    - "harness.yaml"
+    - "harness/project/exceptions.yaml"
+    - ".cursor/hooks.json"
+    - ".agents/hooks.json"
+    - ".github/workflows/**"
+    - "azure-pipelines*.yml"
+  protected_baseline_paths: []
+  confirm_bash_patterns:
+    - 'git\s+push\s+.*(main|master|release)'
+  deny_bash_patterns:
+    - 'git\s+push\s+.*(--force|--force-with-lease|\s-f(\s|$))'
+    - 'git\s+commit\s+.*--no-verify'
+
+layer2_static:
+  secrets_hygiene:
+    deny_read_write_globs:
+      - ".env"
+      - "**/.env"
+      - "**/*.pem"
+      - "**/*.key"
+      - "**/*_rsa"
+      - "**/id_rsa*"
+    allow_example_globs:
+      - "**/example.env"
+      - "**/.env.example"
+      - "**/.env.sample"
+    forbid_temp_globs:
+      - "tmp_*"
+      - "debug_*"
+      - "*.tmp"
+      - "*.bak"
+  escape_hatches:
+    forbid_patterns:
+      - "# noqa"
+      - "# type: ignore"
+      - "@ts-ignore"
+      - "@ts-expect-error"
+      - "eslint-disable"
+    require_exception_id: true
+  comments_slop:
+    require_ticket_for_todo: true
+    ticket_pattern: '(AB#\d+|GH#\d+|#\d+|[A-Z]+-\d+)'
+
+layer4_prose:
+  agents_md:
+    path: AGENTS.md
+    max_lines: 100
+    max_tokens_approx: 1800
+  exceptions_file: harness/project/exceptions.yaml
+  incidents_file: harness/project/incidents.jsonl
+  max_exception_days: 90
+
+risk_tiers:
+  tier1_globs:
+    - "docs/manual/**"
+    - ".scratch/**"
+  tier2_globs:
+    - "src/**"
+    - "scripts/**"
+    - "tests/**"
+    - "docs/research/**"
+    - "docs/design/**"
+    - "docs/reports/**"
+  tier3_globs:
+    - "harness/**"
+    - "harness.yaml"
+
+hooks:
+  targets: [antigravity, git, ci]
+  ci_provider: github

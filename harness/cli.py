@@ -1,0 +1,385 @@
+"""Single stdlib CLI entrypoint for the portable 4-layer harness."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+from pathlib import Path
+import sys
+from typing import Iterable, Literal, Sequence
+
+_HARNESS_PARENT = str(Path(__file__).resolve().parent.parent)
+if _HARNESS_PARENT not in sys.path:
+    sys.path.insert(0, _HARNESS_PARENT)
+
+from harness import __version__ as HARNESS_VERSION
+from harness.core.config import (
+    DEFAULT_CONFIG_FILENAMES,
+    ConfigError,
+    compile_policy_json,
+    load_config,
+)
+from harness.core.runner import HarnessRunnerError, run_checks
+from harness.core.schema import (
+    RiskTier,
+    SchemaValidationError,
+    SubcommandPlugin,
+    render_result,
+)
+
+SUBCOMMAND_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "verify": (
+        "Run Layer 3 runtime, differential, and formal verification contracts",
+        (
+            "harness.core.layer3_verify.cli",
+            "harness.core.layer3_verify.contract",
+            "harness.core.layer3_verify",
+        ),
+    ),
+    "audit": (
+        "Run Layer 4 governance, waiver, and hygiene audit",
+        (
+            "harness.core.layer4_prose.garden",
+            "harness.core.layer4_prose.cli",
+            "harness.core.layer4_prose",
+        ),
+    ),
+    "graduate": (
+        "Log incidents and promote recurring failures into structural checks",
+        (
+            "harness.core.layer4_prose.graduate",
+            "harness.core.layer4_prose.cli",
+            "harness.core.layer4_prose",
+        ),
+    ),
+    "hook": (
+        "Evaluate PreToolUse, PostToolUse, or Git hooks from stdin",
+        ("harness.core.hook_runtime",),
+    ),
+    "sync-hooks": (
+        "Compile policy.json and sync cross-agent, Git, and CI hook shims",
+        (
+            "harness.core.sync.cli",
+            "harness.core.sync",
+            "harness.core.hook_runtime",
+        ),
+    ),
+    "render": (
+        "Render Layer 1 SSOT documents and verify zero drift",
+        (
+            "harness.core.layer1_arch.ssot_render",
+            "harness.core.layer4_prose.agents_gen",
+        ),
+    ),
+    "init": (
+        "Detect repository stack and scaffold harness configuration",
+        ("harness.core.init_scaffold",),
+    ),
+}
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _extract_subcommand_plugins(module: object, name: str) -> SubcommandPlugin | None:
+    single = getattr(module, "CLI_COMMAND", None)
+    if single is not None and isinstance(single, SubcommandPlugin) and single.name == name:
+        return single
+
+    multiple = getattr(module, "CLI_COMMANDS", None)
+    if multiple is not None and isinstance(multiple, Iterable):
+        for item in multiple:
+            if isinstance(item, SubcommandPlugin) and item.name == name:
+                return item
+    return None
+
+
+def discover_subcommand(
+    name: str,
+    specs: dict[str, tuple[str, tuple[str, ...]]] = SUBCOMMAND_SPECS,
+) -> SubcommandPlugin | None:
+    """Dynamically load a SubcommandPlugin for `name` from its candidate modules."""
+    spec = specs.get(name)
+    if spec is None:
+        return None
+    _, candidates = spec
+    for module_name in candidates:
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == module_name or module_name.startswith(f"{exc.name}."):
+                continue
+            raise
+        plugin = _extract_subcommand_plugins(module, name)
+        if plugin is not None:
+            return plugin
+    return None
+
+
+def _has_top_level_version(argv: Sequence[str]) -> bool:
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ("--repo-root",):
+            skip_next = True
+            continue
+        if token == "--version":
+            return True
+        if not token.startswith("-"):
+            return False
+    return False
+
+
+def _detect_invoked_command(argv: Sequence[str]) -> str | None:
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ("--repo-root",):
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        return token
+    return None
+
+
+def _resolve_repo_root(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    cwd = Path.cwd().resolve()
+    if any((cwd / fname).is_file() for fname in DEFAULT_CONFIG_FILENAMES):
+        return cwd
+    return Path(__file__).resolve().parent.parent
+
+
+def _configure_check_parser(parser: argparse.ArgumentParser) -> None:
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--fast",
+        action="store_const",
+        const="fast",
+        dest="mode",
+        help="Run only fast static checks (default).",
+    )
+    mode_group.add_argument(
+        "--full",
+        action="store_const",
+        const="full",
+        dest="mode",
+        help="Run all discovered static checks including slow adapters.",
+    )
+    parser.set_defaults(mode="fast")
+
+    parser.add_argument(
+        "--scope",
+        choices=("code", "docs", "harness", "all"),
+        default="all",
+        help="Limit checks to a specific scope (default: all).",
+    )
+    parser.add_argument(
+        "--tier",
+        choices=("1", "2", "3", "auto"),
+        default="auto",
+        help="Risk tier override or auto-classification from changed paths (default: auto).",
+    )
+    parser.add_argument(
+        "--changed-only",
+        action="store_true",
+        help="Scope checks to git-modified and untracked files.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings as failures (exit 1).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "sarif"),
+        default="text",
+        dest="output_format",
+        help="Output diagnostic format (default: text).",
+    )
+    parser.add_argument(
+        "--max-per-rule",
+        type=int,
+        default=5,
+        help="Maximum findings rendered per rule in text format (0 = unlimited, default: 5).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Explicit path to harness.yaml or harness.json.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        dest="check_repo_root",
+        help="Repository root directory override.",
+    )
+    parser.add_argument(
+        "--compile-policy",
+        default=None,
+        metavar="PATH",
+        help="Write compiled policy JSON to PATH (no file written unless specified).",
+    )
+
+
+def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
+    effective_root = _resolve_repo_root(args.check_repo_root) if args.check_repo_root else repo_root
+    config_path = Path(args.config) if args.config else None
+
+    config = load_config(effective_root, config_path=config_path)
+
+    if args.compile_policy:
+        out_path = Path(args.compile_policy)
+        if not out_path.is_absolute():
+            out_path = effective_root / out_path
+        compile_policy_json(config, out_path)
+
+    tier_arg: RiskTier | Literal["auto"]
+    if args.tier == "auto":
+        tier_arg = "auto"
+    else:
+        tier_int = int(args.tier)
+        if tier_int == 1:
+            tier_arg = 1
+        elif tier_int == 2:
+            tier_arg = 2
+        else:
+            tier_arg = 3
+
+    result = run_checks(
+        effective_root,
+        config,
+        mode=args.mode,
+        scope=args.scope,
+        tier=tier_arg,
+        changed_only=bool(args.changed_only),
+        strict=bool(args.strict),
+    )
+
+    max_per_rule = None if args.max_per_rule <= 0 else args.max_per_rule
+    rendered = render_result(result, fmt=args.output_format, max_per_rule=max_per_rule)
+    print(rendered)
+    return result.exit_code
+
+
+def _make_uninstalled_handler(cmd_name: str, candidates: tuple[str, ...]):
+    def _handler(_args: argparse.Namespace, _repo_root: Path) -> int:
+        locs = ", ".join(candidates)
+        print(
+            f"Subcommand '{cmd_name}' is not yet installed "
+            f"(expected CLI_COMMAND plugin in: {locs}).",
+            file=sys.stderr,
+        )
+        return 2
+
+    return _handler
+
+
+def build_parser(
+    invoked_command: str | None = None,
+    specs: dict[str, tuple[str, tuple[str, ...]]] = SUBCOMMAND_SPECS,
+    *,
+    resolved_plugin: SubcommandPlugin | None = None,
+) -> argparse.ArgumentParser:
+    """Build top-level CLI parser with dynamic plugin loading for the invoked subcommand."""
+    parser = argparse.ArgumentParser(
+        prog="harness",
+        description="Portable 4-layer guardrail harness CLI.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"harness {HARNESS_VERSION}",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root directory (defaults to current repo containing harness.yaml).",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    check_parser = subparsers.add_parser(
+        "check",
+        help="Run Layer 1 and Layer 2 static checks.",
+    )
+    _configure_check_parser(check_parser)
+    check_parser.set_defaults(_handler=_run_check_command)
+
+    for cmd_name, (default_help, candidates) in specs.items():
+        if cmd_name == invoked_command:
+            plugin = (
+                resolved_plugin
+                if resolved_plugin is not None
+                else discover_subcommand(cmd_name, specs=specs)
+            )
+        else:
+            plugin = None
+        if plugin is not None:
+            sub = subparsers.add_parser(cmd_name, help=plugin.help)
+            plugin.configure_parser(sub)
+            sub.set_defaults(_handler=plugin.run)
+        else:
+            sub = subparsers.add_parser(cmd_name, help=default_help)
+            sub.set_defaults(_handler=_make_uninstalled_handler(cmd_name, candidates))
+
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    specs: dict[str, tuple[str, tuple[str, ...]]] = SUBCOMMAND_SPECS,
+) -> int:
+    """CLI entrypoint returning process exit code (0 pass, 1 fail, 2 error/uninstalled)."""
+    _configure_stdio()
+    arg_list = list(sys.argv[1:] if argv is None else argv)
+    invoked = _detect_invoked_command(arg_list)
+
+    try:
+        plugin = discover_subcommand(invoked, specs=specs) if invoked in specs else None
+        if (
+            invoked in specs
+            and plugin is None
+            and not _has_top_level_version(arg_list)
+            and not any(tok in ("-h", "--help") for tok in arg_list)
+        ):
+            return _make_uninstalled_handler(invoked, specs[invoked][1])(
+                argparse.Namespace(),
+                _resolve_repo_root(None),
+            )
+
+        parser = build_parser(
+            invoked_command=invoked,
+            specs=specs,
+            resolved_plugin=plugin,
+        )
+        args = parser.parse_args(arg_list)
+        repo_root = _resolve_repo_root(args.repo_root)
+        handler = getattr(args, "_handler", None)
+        if handler is None:
+            parser.print_help()
+            return 2
+        return int(handler(args, repo_root))
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    except (ConfigError, HarnessRunnerError, SchemaValidationError) as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

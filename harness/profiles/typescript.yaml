@@ -1,0 +1,12 @@
+schema_version: 1
+
+layer2_static:
+  typescript:
+    enabled: true
+    paths: ["src", "tests"]
+    linter: "oxlint"
+    tsc_cmd: "tsc --noEmit"
+    oxlint_cmd: "oxlint --format json src tests"
+    eslint_cmd: "eslint --format json src tests"
+    depcruise_enabled: false
+    knip_enabled: false

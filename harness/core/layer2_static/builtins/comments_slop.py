@@ -1,0 +1,574 @@
+"""Layer 2 built-in comment hygiene, dead-code block, and empty-stub checks."""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+from harness.core.layer2_static.builtins.escape_hatches import (
+    extract_jsts_comments_and_code,
+    extract_python_comments_cached,
+)
+from harness.core.layer2_static.builtins.secrets_hygiene import (
+    begin_check_context,
+    get_cached_code_files,
+    get_cached_diff_added_lines,
+    get_cached_untracked_set,
+    has_git_dir,
+    read_cached_text,
+)
+from harness.core.schema import (
+    CheckContext,
+    Finding,
+    Layer,
+    Scope,
+    normalize_posix_path,
+)
+
+PYTHON_EXTS: frozenset[str] = frozenset({".py", ".pyi"})
+JS_TS_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+CODE_EXTS: frozenset[str] = PYTHON_EXTS | JS_TS_EXTS
+
+_DEFAULT_TICKET_PATTERN = r"(AB#\d+|GH#\d+|#\d+|[A-Z]+-\d+)"
+_TODO_MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK)\b")
+
+_WORKAROUND_RE = re.compile(
+    r"(?i)\b(?:"
+    r"temporary\s+workaround|"
+    r"temp\s+workaround|"
+    r"quick\s+fix|"
+    r"quick\s+hack|"
+    r"hack\s+to\s+make\s+(?:the\s+)?tests?\s+pass|"
+    r"to\s+make\s+(?:the\s+)?tests?\s+pass|"
+    r"workaround\s+for\s+now|"
+    r"dirty\s+hack|"
+    r"band-?aid\s+fix|"
+    r"bypass(?:ing)?\s+(?:the\s+)?(?:check|lint|linter|typecheck|validation|test)"
+    r")\b"
+)
+
+_PY_CODE_COMMENT_RE = re.compile(
+    r"^(?:"
+    r"(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|"
+    r"class\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s*:|"
+    r"(?:if|elif|while)\s+.+:|"
+    r"(?:else|try|finally)\s*:|"
+    r"except(?:\s+.+)?\s*:|"
+    r"for\s+.+\s+in\s+.+:|"
+    r"with\s+.+:|"
+    r"(?:return|raise|assert|yield|del)\b.*|"
+    r"pass\s*$|"
+    r"(?:import\s+[A-Za-z_]|from\s+[A-Za-z_.]+?\s+import\s+)|"
+    r"@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)]*\))?\s*$|"
+    r"[A-Za-z_][A-Za-z0-9_.\[\]]*\s*[+\-*/]?=\s*[^=].*|"
+    r"[A-Za-z_][A-Za-z0-9_.]*\([^)]*\)\s*,?\s*$|"
+    r"[A-Za-z_][A-Za-z0-9_.]*\(\s*$|"
+    r"[\{\[\(\}\]\)]+,?\s*$|"
+    r"['\"][^'\"]+['\"]\s*:\s*.+"
+    r")"
+)
+
+_JS_CODE_COMMENT_RE = re.compile(
+    r"^(?:"
+    r"(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$]|"
+    r"(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$]|"
+    r"(?:import|export)\s+.+(?:from\s+|[{;])|"
+    r"(?:if|for|while|switch|catch)\s*\(.*\)\s*\{?|"
+    r"(?:else|try|finally)\s*\{?|"
+    r"(?:class|interface|type)\s+[A-Za-z_$]|"
+    r"return(?:\s+.+)?;?\s*$|"
+    r"[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*[^=].*|"
+    r"[A-Za-z_$][A-Za-z0-9_$.]*\(.*\);?\s*$|"
+    r"[\}\]\)]+;?,?\s*$|"
+    r".*[;{}]$"
+    r")"
+)
+
+_COMMENTED_BLOCK_MIN_LINES = 4
+_STMT_BLOCK_ATTRS: tuple[str, ...] = ("body", "orelse", "finalbody")
+
+
+def _configured_code_roots(ctx: CheckContext) -> tuple[str, ...] | None:
+    roots: set[str] = set()
+    for section in ("python", "typescript"):
+        cfg = ctx.config.layer2_static.get(section, {})
+        if isinstance(cfg, dict):
+            paths = cfg.get("paths")
+            if isinstance(paths, list):
+                for item in paths:
+                    norm = normalize_posix_path(str(item))
+                    if norm:
+                        roots.add(norm)
+    return tuple(sorted(roots)) if roots else None
+
+
+def _is_test_file(rel_path: str) -> bool:
+    name = Path(rel_path).name.lower()
+    parts = rel_path.lower().split("/")
+    return (
+        "tests" in parts
+        or "test" in parts
+        or name == "conftest.py"
+        or name.startswith("test_")
+        or name.endswith(("_test.py", ".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx", ".test.js", ".spec.js"))
+    )
+
+
+def _strip_comment_prefix(raw: str, *, is_python: bool) -> str:
+    s = raw.strip()
+    if is_python:
+        return s.lstrip("#").strip()
+    if s.startswith("//"):
+        return s[2:].strip()
+    if s.startswith("/*"):
+        s = s[2:]
+    if s.endswith("*/"):
+        s = s[:-2]
+    if s.startswith("*"):
+        s = s[1:]
+    return s.strip()
+
+
+def _looks_like_code(body: str, *, is_python: bool) -> bool:
+    if not body:
+        return False
+    if set(body) <= {"-", "=", "*", "#", "/", " "}:
+        return False
+    rx = _PY_CODE_COMMENT_RE if is_python else _JS_CODE_COMMENT_RE
+    return rx.match(body) is not None
+
+
+def _find_commented_code_blocks(
+    comments: list[tuple[int, str, bool]],
+    *,
+    is_python: bool,
+    allowed_lines: set[int] | None,
+) -> list[int]:
+    """Return start line numbers of consecutive >=4-line commented-out code blocks."""
+    code_lines: list[int] = []
+    for line_no, raw, standalone in comments:
+        if not standalone:
+            continue
+        if allowed_lines is not None and line_no not in allowed_lines:
+            continue
+        body = _strip_comment_prefix(raw, is_python=is_python)
+        if _looks_like_code(body, is_python=is_python):
+            code_lines.append(line_no)
+
+    if len(code_lines) < _COMMENTED_BLOCK_MIN_LINES:
+        return []
+
+    block_starts: list[int] = []
+    run_start = code_lines[0]
+    run_len = 1
+    prev = code_lines[0]
+    for ln in code_lines[1:]:
+        if ln == prev + 1:
+            run_len += 1
+        else:
+            if run_len >= _COMMENTED_BLOCK_MIN_LINES:
+                block_starts.append(run_start)
+            run_start = ln
+            run_len = 1
+        prev = ln
+    if run_len >= _COMMENTED_BLOCK_MIN_LINES:
+        block_starts.append(run_start)
+    return block_starts
+
+
+def _is_abstract_or_protocol_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        try:
+            rendered = ast.unparse(base)
+        except Exception:
+            continue
+        if any(tok in rendered for tok in ("Protocol", "ABC", "ABCMeta")):
+            return True
+    for kw in node.keywords:
+        if kw.arg == "metaclass":
+            try:
+                if "ABCMeta" in ast.unparse(kw.value):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _has_abstract_or_overload_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        try:
+            rendered = ast.unparse(dec)
+        except Exception:
+            continue
+        if any(tok in rendered for tok in ("abstractmethod", "overload")):
+            return True
+    return False
+
+
+def _empty_body_reason(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    body = node.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return "docstring-only empty body"
+    if len(body) != 1:
+        return None
+    stmt = body[0]
+    if isinstance(stmt, ast.Pass):
+        return "`pass` stub body"
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and stmt.value.value is Ellipsis
+    ):
+        return "`...` ellipsis stub body"
+    if isinstance(stmt, ast.Raise) and stmt.exc is not None:
+        try:
+            if "NotImplementedError" in ast.unparse(stmt.exc):
+                return "`raise NotImplementedError` stub body"
+        except Exception:
+            return None
+    return None
+
+
+_STUB_TOKEN_RE = re.compile(
+    r"(?:^[ \t]*(?:pass|\.\.\.)|:[ \t]*(?:pass|\.\.\.)|NotImplementedError)",
+    re.MULTILINE,
+)
+_ONE_LINE_DOC_DEF_RE = re.compile(
+    r"^[ \t]*(?:async[ \t]+)?def\b[^\n]*:[ \t]*[rRuUbBfF]{0,2}['\"]",
+    re.MULTILINE,
+)
+_DEF_LINE_RE = re.compile(r"^([ \t]*)(?:async[ \t]+)?def\b")
+_QUOTED_START_RE = re.compile(r"^[rRuUbBfF]{0,2}('''|\"\"\"|'|\")")
+
+
+def _leading_indent(line: str) -> int:
+    ws = line[: len(line) - len(line.lstrip())]
+    return len(ws.expandtabs(4))
+
+
+def _has_empty_stub_candidate(text: str) -> bool:
+    if "def" not in text:
+        return False
+    if _STUB_TOKEN_RE.search(text):
+        return True
+    if '"' not in text and "'" not in text:
+        return False
+    if _ONE_LINE_DOC_DEF_RE.search(text):
+        return True
+    lines = text.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        match = _DEF_LINE_RE.match(lines[i])
+        if not match:
+            i += 1
+            continue
+        def_indent = len(match.group(1).expandtabs(4))
+        j = i
+        while j < n:
+            if lines[j].split("#", 1)[0].rstrip().endswith(":"):
+                break
+            j += 1
+        k = j + 1
+        while k < n:
+            stripped = lines[k].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            k += 1
+        if k >= n:
+            return True
+        body_first = lines[k].lstrip()
+        q_match = _QUOTED_START_RE.match(body_first)
+        if not q_match:
+            i = k
+            continue
+        delim = q_match.group(1)
+        end_line = k
+        if delim in ('"""', "'''"):
+            rest = body_first[q_match.end() :]
+            if delim not in rest:
+                end_line = k + 1
+                while end_line < n and delim not in lines[end_line]:
+                    end_line += 1
+        m = end_line + 1
+        while m < n:
+            stripped = lines[m].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            m += 1
+        if m >= n or _leading_indent(lines[m]) <= def_indent:
+            return True
+        i = m
+    return False
+
+
+def _find_empty_production_functions(
+    text: str,
+    *,
+    allowed_lines: set[int] | None,
+) -> list[tuple[int, str, str]]:
+    if not _has_empty_stub_candidate(text):
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+
+    hits: list[tuple[int, str, str]] = []
+
+    def _walk_stmts(stmts: list[ast.stmt], in_abstract_cls: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                cls_abstract = in_abstract_cls or _is_abstract_or_protocol_class(stmt)
+                _walk_stmts(stmt.body, cls_abstract)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not in_abstract_cls and not _has_abstract_or_overload_decorator(stmt):
+                    reason = _empty_body_reason(stmt)
+                    if reason is not None:
+                        end_ln = stmt.end_lineno or stmt.lineno
+                        if allowed_lines is None or any(
+                            ln in allowed_lines for ln in range(stmt.lineno, end_ln + 1)
+                        ):
+                            hits.append((stmt.lineno, stmt.name, reason))
+                _walk_stmts(stmt.body, False)
+            else:
+                for attr in _STMT_BLOCK_ATTRS:
+                    sub = getattr(stmt, attr, None)
+                    if isinstance(sub, list):
+                        _walk_stmts(sub, in_abstract_cls)
+                handlers = getattr(stmt, "handlers", None)
+                if isinstance(handlers, list):
+                    for handler in handlers:
+                        _walk_stmts(handler.body, in_abstract_cls)
+                cases = getattr(stmt, "cases", None)
+                if isinstance(cases, list):
+                    for case in cases:
+                        _walk_stmts(case.body, in_abstract_cls)
+
+    _walk_stmts(tree.body, False)
+    return hits
+
+
+def _ticket_config(ctx: CheckContext) -> tuple[bool, re.Pattern[str]]:
+    cfg = ctx.config.layer2_static.get("comments_slop", {})
+    require_ticket = True
+    raw_pattern = _DEFAULT_TICKET_PATTERN
+    if isinstance(cfg, dict):
+        if isinstance(cfg.get("require_ticket_for_todo"), bool):
+            require_ticket = cfg["require_ticket_for_todo"]
+        if isinstance(cfg.get("ticket_pattern"), str) and cfg["ticket_pattern"].strip():
+            raw_pattern = cfg["ticket_pattern"]
+    try:
+        compiled = re.compile(raw_pattern)
+    except re.error:
+        compiled = re.compile(_DEFAULT_TICKET_PATTERN)
+    return require_ticket, compiled
+
+
+def _has_candidate_comment_run(text: str, *, is_python: bool) -> bool:
+    """Fast pre-filter before full tokenization to skip files without >=4 consecutive comment lines."""
+    run = 0
+    if is_python:
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                run += 1
+                if run >= _COMMENTED_BLOCK_MIN_LINES:
+                    return True
+            else:
+                run = 0
+        return False
+    for line in text.splitlines():
+        s = line.lstrip()
+        if s.startswith(("//", "/*", "*")):
+            run += 1
+            if run >= _COMMENTED_BLOCK_MIN_LINES:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def _may_have_workaround_phrase(text: str) -> bool:
+    low = text.lower()
+    return (
+        "workaround" in low
+        or "quick " in low
+        or "hack" in low
+        or "band" in low
+        or "bypass" in low
+        or "pass" in low
+    )
+
+
+class CommentsSlopCheck:
+    """Detect bare TODO/FIXME/HACK markers, commented-out code, workaround slop, and empty stubs."""
+
+    id: str = "comments_slop"
+    layer: Layer = "L2_STATIC"
+    scope: Scope = "code"
+    fast: bool = True
+
+    def run(self, ctx: CheckContext) -> list[Finding]:
+        begin_check_context(ctx, self.id)
+        require_ticket, ticket_re = _ticket_config(ctx)
+        target_files = get_cached_code_files(ctx, _configured_code_roots(ctx), CODE_EXTS)
+        has_git = has_git_dir(ctx)
+
+        diff_lines: dict[str, list[tuple[int, str]]] = {}
+        untracked: set[str] = set()
+        if ctx.changed_only and has_git and target_files:
+            target_rels = [rel for rel, _ in target_files]
+            diff_lines = get_cached_diff_added_lines(ctx, targets=target_rels)
+            missing = [rel for rel in target_rels if rel not in diff_lines]
+            if missing:
+                untracked = get_cached_untracked_set(ctx, targets=missing)
+
+        findings: list[Finding] = []
+        for rel_path, full_path in target_files:
+            ext = full_path.suffix.lower()
+            is_python = ext in PYTHON_EXTS
+            check_empty = ext == ".py" and not _is_test_file(rel_path)
+
+            allowed_lines: set[int] | None = None
+            if ctx.changed_only and has_git:
+                if rel_path in diff_lines:
+                    added_entries = diff_lines[rel_path]
+                    allowed_lines = {ln for ln, _ in added_entries}
+                    added_joined = "\n".join(txt for _, txt in added_entries)
+                    has_c_cand = (
+                        ("#" in added_joined)
+                        if is_python
+                        else ("//" in added_joined or "/*" in added_joined or "*" in added_joined)
+                    )
+                    has_e_cand = check_empty and (
+                        "pass" in added_joined
+                        or "..." in added_joined
+                        or "NotImplementedError" in added_joined
+                        or '"' in added_joined
+                        or "'" in added_joined
+                        or "def" in added_joined
+                    )
+                    if not has_c_cand and not has_e_cand:
+                        continue
+                elif rel_path in untracked:
+                    allowed_lines = None
+                else:
+                    # Tracked file with 0 added lines (e.g., deletion-only edit): scan nothing.
+                    continue
+
+            text = read_cached_text(ctx, rel_path, full_path)
+            if text is None:
+                continue
+
+            # Quick pre-filter so files without matching markers skip full tokenization.
+            has_comment_marker = ("#" in text) if is_python else ("//" in text or "/*" in text)
+            need_todo = require_ticket and ("TODO" in text or "FIXME" in text or "HACK" in text)
+            need_workaround = _may_have_workaround_phrase(text) and (_WORKAROUND_RE.search(text) is not None)
+            need_comment_scan = has_comment_marker and (
+                need_todo or need_workaround or _has_candidate_comment_run(text, is_python=is_python)
+            )
+            if need_comment_scan:
+                comments = (
+                    extract_python_comments_cached(ctx, rel_path, text, need_code=False)[0]
+                    if is_python
+                    else extract_jsts_comments_and_code(text)[0]
+                )
+                for line_no, raw_comment, _standalone in comments:
+                    if allowed_lines is not None and line_no not in allowed_lines:
+                        continue
+                    if require_ticket:
+                        todo_match = _TODO_MARKER_RE.search(raw_comment)
+                        if todo_match and ticket_re.search(raw_comment) is None:
+                            marker = todo_match.group(1)
+                            findings.append(
+                                Finding(
+                                    rule_id="L2.SLOP.BARE_TODO",
+                                    layer="L2_STATIC",
+                                    scope="code",
+                                    severity="error",
+                                    path=rel_path,
+                                    line=line_no,
+                                    message=f"Bare `{marker}` comment lacks a tracking ticket ID (for example `AB#1234` or `#123`).",
+                                    invariant="Every deferred TODO/FIXME/HACK comment must reference a tracked ticket ID.",
+                                    fix_hint=(
+                                        f"Resolve the `{marker}` now or attach a ticket reference such as `{marker}(AB#7842): ...`."
+                                    ),
+                                )
+                            )
+
+                    workaround_match = _WORKAROUND_RE.search(raw_comment)
+                    if workaround_match:
+                        phrase = workaround_match.group(0)
+                        findings.append(
+                            Finding(
+                                rule_id="L2.SLOP.WORKAROUND_COMMENT",
+                                layer="L2_STATIC",
+                                scope="code",
+                                severity="error",
+                                path=rel_path,
+                                line=line_no,
+                                message=f"Workaround-justification comment detected (`{phrase}`).",
+                                invariant="Code must fix root causes instead of adding temporary hacks or workaround comments.",
+                                fix_hint=(
+                                    "Fix the underlying root cause instead of keeping a workaround.\n"
+                                    "Remove the workaround comment once the real fix is implemented."
+                                ),
+                            )
+                        )
+
+                for start_line in _find_commented_code_blocks(
+                    comments,
+                    is_python=is_python,
+                    allowed_lines=allowed_lines,
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id="L2.SLOP.COMMENTED_CODE",
+                            layer="L2_STATIC",
+                            scope="code",
+                            severity="error",
+                            path=rel_path,
+                            line=start_line,
+                            message="Commented-out code block (>= 4 consecutive lines) left in source.",
+                            invariant="Dead or commented-out code must be deleted; git history preserves prior versions.",
+                            fix_hint=(
+                                "Delete the commented-out code block.\n"
+                                "Rely on git history if you ever need to recover removed logic."
+                            ),
+                        )
+                    )
+
+            if check_empty:
+                for line_no, fn_name, reason in _find_empty_production_functions(
+                    text,
+                    allowed_lines=allowed_lines,
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id="L2.SLOP.EMPTY_BODY",
+                            layer="L2_STATIC",
+                            scope="code",
+                            severity="error",
+                            path=rel_path,
+                            line=line_no,
+                            message=f"Production function `{fn_name}` has an empty {reason}.",
+                            invariant="Production functions outside Protocol/ABC interfaces and tests must implement real behavior.",
+                            fix_hint=(
+                                f"Implement `{fn_name}` or remove the unused stub.\n"
+                                "If defining an interface contract, inherit from `typing.Protocol` or `abc.ABC` / `@abstractmethod`."
+                            ),
+                        )
+                    )
+
+        return findings
+
+
+CHECKS = (CommentsSlopCheck(),)
