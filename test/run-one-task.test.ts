@@ -101,14 +101,14 @@ describe("one task end to end with a fake Implementer", () => {
     expect(path.relative(repo.root, call.cwd).split(path.sep)).toEqual([".sandcastle", "worktrees", "turbo-greet-01-add-greeting"]);
   });
 
-  it("sends a task whose commit fails the guardrail to ready-for-human, keeping the branch", async () => {
+  it("sends a task whose commit keeps failing the guardrail to ready-for-human, keeping the branch", async () => {
     const repo = buildTargetRepo([ready]);
 
     const r = await turbo(repo, { writes: { "bad.py": "x = 1  # noqa\n" } });
 
     expect(r.exitCode).toBe(2);
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** ready-for-human");
-    expect(repo.readTask("greet", "01-add-greeting")).toMatch(/- \d{4}-\d{2}-\d{2}: ready-for-human: guardrail failed/);
+    expect(repo.readTask("greet", "01-add-greeting")).toMatch(/- \d{4}-\d{2}-\d{2}: ready-for-human: still failing after 3 fix rounds: turbo guardrail failed/);
     expect(repo.git("show", "turbo/greet/01-add-greeting:bad.py")).toContain("noqa");
     const [file] = readdirSync(runFolder(repo)).filter((f) => f.endsWith(".json"));
     const record = JSON.parse(readFileSync(path.join(runFolder(repo), file!), "utf8"));

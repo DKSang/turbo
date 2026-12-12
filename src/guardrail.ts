@@ -72,3 +72,11 @@ export async function runGuardrail(worktreePath: string, options: GuardrailOptio
     return { layer: "turbo", status: "error", exit_code: exitCode, findings: [], error: stderr.trim() || "guardrail engine produced no JSON" };
   }
 }
+
+/**
+ * Run every guardrail layer against a worktree. The gate passes only when every returned result passes, so a
+ * further layer is one more entry in this list.
+ */
+export async function runGuardrails(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult[]> {
+  return [await runGuardrail(worktreePath, options)];
+}

@@ -26,11 +26,25 @@ const BLOCKED_LINE = /^\*\*Blocked by:\*\*[ \t]*(.*?)[ \t]*$/m;
 const TITLE_LINE = /^#[ \t]+(.+?)[ \t]*$/m;
 const COMMENTS_HEADING = /^## Comments[ \t]*$/m;
 
+/**
+ * What Turbo last read or wrote for each task file. Turbo rewrites from this copy, never from the disk, so an agent
+ * that edits the task file behind Turbo's back cannot change the status or damage the task: its edit is replaced
+ * by Turbo's next write.
+ */
+const known = new WeakMap<Task, string>();
+
+const knownText = (task: Task): string => known.get(task) ?? readFileSync(task.path, "utf8");
+
+function write(task: Task, text: string): void {
+  writeFileSync(task.path, text);
+  known.set(task, text);
+}
+
 export function parseTask(repoRoot: string, file: string, text: string): Task {
   const feature = path.basename(path.dirname(path.dirname(file)));
   const slug = path.basename(file, ".md");
   const blocked = BLOCKED_LINE.exec(text)?.[1] ?? "";
-  return {
+  const task: Task = {
     id: `${feature}/${slug}`,
     feature,
     title: TITLE_LINE.exec(text)?.[1] ?? slug,
@@ -40,6 +54,8 @@ export function parseTask(repoRoot: string, file: string, text: string): Task {
     blockedBy: blocked.split(/[\s,]+/).filter((t) => t && !/^(none|-)$/i.test(t)),
     text,
   };
+  known.set(task, text);
+  return task;
 }
 
 /** Every `.scratch/<feature>/issues/*.md` file in the target repo, in path order. */
@@ -62,21 +78,21 @@ export function selectReady(tasks: Task[]): Task[] {
   return tasks.filter((t) => t.status === READY);
 }
 
-/** Rewrite only the `**Status:**` line of the task file. Everything else stays byte for byte. */
+/** Rewrite only the `**Status:**` line of the task file. Everything else stays byte for byte (as Turbo last saw it). */
 export function setStatus(task: Task, status: TurboStatus): void {
-  const text = readFileSync(task.path, "utf8");
+  const text = knownText(task);
   if (!STATUS_LINE.test(text)) throw new Error(`No **Status:** line in ${task.relPath}`);
-  writeFileSync(task.path, text.replace(STATUS_LINE, (_m, head: string) => head + status));
+  write(task, text.replace(STATUS_LINE, (_m, head: string) => head + status));
 }
 
 /** Append `- YYYY-MM-DD: <note>` under the `## Comments` heading (created at the end if missing). */
 export function appendComment(task: Task, note: string, date: Date = new Date()): void {
-  const original = readFileSync(task.path, "utf8");
+  const original = knownText(task);
   const eol = original.includes("\r\n") ? "\r\n" : "\n";
   let text = original.replace(/\s+$/, "");
   if (!COMMENTS_HEADING.test(text)) text += `${eol}${eol}## Comments`;
   const lastLine = text.split(/\r?\n/).at(-1) ?? "";
   if (COMMENTS_HEADING.test(lastLine)) text += eol;
   text += `${eol}- ${date.toISOString().slice(0, 10)}: ${note.replace(/\s*\r?\n\s*/g, " ")}${eol}`;
-  writeFileSync(task.path, text);
+  write(task, text);
 }

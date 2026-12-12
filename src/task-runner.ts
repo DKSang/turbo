@@ -1,11 +1,11 @@
 import path from "node:path";
-import { createSandbox } from "@ai-hero/sandcastle";
+import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
-import { runGuardrail, type GuardrailResult } from "./guardrail.js";
+import { runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
-import { implementerPrompt } from "./prompts.js";
+import { fixPrompt, implementerPrompt } from "./prompts.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
 export interface TaskRunContext {
@@ -29,11 +29,79 @@ export interface TaskResult {
 export const taskBranch = (task: Task): string =>
   "turbo/" + task.id.split("/").map((s) => s.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")).join("/");
 
+/** Fix rounds a task gets in total, whichever agent's commit failed the guardrails. */
+export const MAX_FIX_ROUNDS = 3;
+
 const describeGuardrail = (g: GuardrailResult): string => {
   if (g.status === "error") return `guardrail error: ${g.error ?? "unknown"}`;
   const rules = [...new Set(g.findings.filter((f) => !f.waived_by).map((f) => f.rule_id))].slice(0, 5).join(", ");
-  return `guardrail failed: ${g.summary?.errors ?? 0} error(s)${rules ? ` (${rules})` : ""}`;
+  return `${g.layer} guardrail failed: ${g.summary?.errors ?? 0} error(s)${rules ? ` (${rules})` : ""}`;
 };
+
+const describeGate = (results: GuardrailResult[]): string =>
+  results.filter((g) => g.status !== "pass").map(describeGuardrail).join("; ");
+
+/** What the gate-and-fix loop works on: one task's sandbox, its record and its safety session. */
+interface Build {
+  task: Task;
+  ctx: TaskRunContext;
+  sandbox: Sandbox;
+  session: SafetySession;
+  record: TaskRunRecord;
+}
+
+/** Run the Implementer once in the task's worktree and record the iteration. Returns why the work cannot be gated, if so. */
+async function implement(b: Build, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number }> {
+  const agent = b.ctx.agents.implementer;
+  const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.implementer${fixRound ? `.fix-${fixRound}` : ""}.log`);
+  const result = await b.sandbox.run({
+    agent: providerFor(agent, b.session),
+    prompt,
+    maxIterations: 1,
+    completionSignal: COMPLETION_SIGNAL,
+    idleTimeoutSeconds: b.ctx.idleTimeoutSeconds,
+    logging: { type: "file", path: logFile },
+  });
+  b.record.iterations.push({
+    role: "implementer",
+    ...(fixRound ? { fix_round: fixRound } : {}),
+    agent: agent.name,
+    model: agent.model,
+    completion_signal: result.completionSignal !== undefined,
+    commits: result.commits.map((c) => c.sha),
+    log_file: logFile,
+  });
+  const dirty = (await b.sandbox.exec("git status --porcelain")).stdout.trim();
+  const who = fixRound ? `the Implementer in fix round ${fixRound}` : "the Implementer";
+  if (result.completionSignal === undefined) return { problem: `${who} ended without the completion signal`, commits: result.commits.length };
+  if (dirty) return { problem: `${who} left uncommitted changes`, commits: result.commits.length };
+  return { commits: result.commits.length };
+}
+
+/**
+ * Gate the worktree with every guardrail layer; while a layer fails, send its findings back to the Implementer as a
+ * fresh fix iteration, up to MAX_FIX_ROUNDS fix rounds per task (counted in `record.fix_rounds`, so a later caller,
+ * such as one gating a Reviewer's commit, shares the same budget). Returns why the task cannot be handed off, or
+ * undefined when every layer passes.
+ */
+async function gateAndFix(b: Build, after: "implementer" | "fix"): Promise<string | undefined> {
+  const gate = async (stage: "implementer" | "fix") => {
+    const results = await runGuardrails(b.sandbox.worktreePath);
+    for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
+    return results;
+  };
+  let results = await gate(after);
+  while (results.some((g) => g.status !== "pass")) {
+    // An engine error has no findings to hand back: a fix round cannot help.
+    if (results.some((g) => g.status === "error")) return describeGate(results);
+    if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGate(results)}`;
+    const round = ++b.record.fix_rounds;
+    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS), round);
+    if (problem) return problem;
+    results = await gate("fix");
+  }
+  return undefined;
+}
 
 /** Run one task: Implementer in its own worktree, then the Turbo guardrail. Never throws for a task failure. */
 export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResult> {
@@ -63,34 +131,11 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
     try {
       // No agent starts without the safety hooks: if the policy cannot be compiled, the task fails here.
       session = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
-      const agent = ctx.agents.implementer;
-      const logFile = path.join(ctx.run.dir, `${fileSafe(task.id)}.implementer.log`);
-      const result = await sandbox.run({
-        agent: providerFor(agent, session),
-        prompt: implementerPrompt(task),
-        maxIterations: 1,
-        completionSignal: COMPLETION_SIGNAL,
-        idleTimeoutSeconds: ctx.idleTimeoutSeconds,
-        logging: { type: "file", path: logFile },
-      });
-      record.iterations.push({
-        role: "implementer",
-        agent: agent.name,
-        model: agent.model,
-        completion_signal: result.completionSignal !== undefined,
-        commits: result.commits.map((c) => c.sha),
-        log_file: logFile,
-      });
-
-      const dirty = (await sandbox.exec("git status --porcelain")).stdout.trim();
-      if (result.completionSignal === undefined) reason = "the Implementer ended without the completion signal";
-      else if (dirty) reason = "the Implementer left uncommitted changes";
-      else if (result.commits.length === 0) reason = "the Implementer made no commits";
-      else {
-        const guardrail = await runGuardrail(sandbox.worktreePath);
-        record.guardrail_runs.push({ ...guardrail, after: "implementer" });
-        if (guardrail.status !== "pass") reason = describeGuardrail(guardrail);
-      }
+      const build: Build = { task, ctx, sandbox, session, record };
+      const { problem, commits } = await implement(build, implementerPrompt(task));
+      if (problem) reason = problem;
+      else if (commits === 0) reason = "the Implementer made no commits";
+      else reason = await gateAndFix(build, "implementer");
     } finally {
       await sandbox.close();
     }
@@ -111,6 +156,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   const evidencePath = writeTaskRecord(ctx.run, record);
 
   setStatus(task, outcome);
-  appendComment(task, reason === undefined ? `handed-off on branch ${branch}; guardrail passed.` : `ready-for-human: ${reason}. Branch ${branch} kept.`);
+  const rounds = record.fix_rounds === 0 ? "" : ` after ${record.fix_rounds} fix round${record.fix_rounds === 1 ? "" : "s"}`;
+  appendComment(task, reason === undefined ? `handed-off on branch ${branch}; guardrails passed${rounds}.` : `ready-for-human: ${reason}. Branch ${branch} kept.`);
   return { task, outcome, branch, reason, evidencePath };
 }

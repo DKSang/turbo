@@ -18,13 +18,15 @@ export interface TaskRunRecord {
   reason?: string;
   iterations: {
     role: "implementer";
+    /** Set on a fix iteration: which of the task's fix rounds it was (1-based). */
+    fix_round?: number;
     agent: string;
     model: string;
     completion_signal: boolean;
     commits: string[];
     log_file?: string;
   }[];
-  guardrail_runs: (GuardrailResult & { after: "implementer" })[];
+  guardrail_runs: (GuardrailResult & { after: "implementer" | "fix"; fix_round?: number })[];
   hook_denials: HookDenial[];
   fix_rounds: number;
   open_items: string[];
