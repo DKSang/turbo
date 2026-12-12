@@ -1,0 +1,6 @@
+table 'Sales Order'
+	column 'Order Amount'
+		dataType: double
+		sourceColumn: Order Amount
+
+	measure 'Total Order Amount' = SUM('Sales Order'[Order Amount])

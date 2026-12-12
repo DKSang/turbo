@@ -1,0 +1,13 @@
+/// Dynamic row-level security, shaped after a real production role: VAR/RETURN, a
+/// LOOKUPVALUE across two tables, and an unqualified column that only resolves against the
+/// table being filtered.
+role DynamicRLS
+	modelPermission: read
+
+	tablePermission UserRegion = [Email] = USERPRINCIPALNAME()
+
+	tablePermission Region =
+		VAR CurrentUser = USERPRINCIPALNAME()
+		VAR HomeRegion = LOOKUPVALUE(UserRegion[RegionCode], UserRegion[Email], CurrentUser)
+		RETURN
+		Region[RegionCode] = HomeRegion

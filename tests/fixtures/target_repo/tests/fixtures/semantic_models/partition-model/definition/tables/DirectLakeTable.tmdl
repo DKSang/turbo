@@ -1,0 +1,11 @@
+table DirectLakeTable
+	column Id
+		dataType: int64
+		sourceColumn: Id
+
+	partition DirectLakeTable = entity
+		mode: directLake
+		source
+			entityName: fact_thing
+			schemaName: dbo
+			expressionSource: DatabaseQuery

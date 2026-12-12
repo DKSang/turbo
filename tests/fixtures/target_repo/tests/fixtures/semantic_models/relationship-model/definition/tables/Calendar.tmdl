@@ -1,0 +1,17 @@
+table Calendar
+	dataCategory: Time
+	column DateKey
+		dataType: int64
+		sourceColumn: DateKey
+		isKey
+	column MonthName
+		dataType: string
+		sourceColumn: MonthName
+
+	hierarchy 'Calendar Drilldown'
+		level Year
+			ordinal: 0
+			column: MonthName
+		level Month
+			ordinal: 1
+			column: MonthName

@@ -1,0 +1,6 @@
+table 'It''s Data'
+	column 'It''s Value'
+		dataType: double
+		sourceColumn: Value
+
+	measure QuotedRef = SUM('It''s Data'[It's Value])

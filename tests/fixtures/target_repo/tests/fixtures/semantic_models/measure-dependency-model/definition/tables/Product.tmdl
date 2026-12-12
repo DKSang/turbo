@@ -1,0 +1,7 @@
+table Product
+	column Category
+		dataType: string
+		sourceColumn: Category
+
+	/// Same name as a column on Sales, which is legal - measures are model-wide.
+	measure Ambiguous = 1

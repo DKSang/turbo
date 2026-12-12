@@ -1,0 +1,34 @@
+id: intended-vs-live-audit
+scope: live_lab
+risk_tier: 2
+description: "Audit each version's intended change list against live Fabric TMDL and PBIR definitions before visual regression."
+exclusive_lock: null
+required_env_scoped: {}
+preflight:
+  - kind: path_exists
+    target: docs/design/126-version-assignment-rule.md
+    description: "Version assignment and intended-vs-live audit rule document exists."
+  - kind: path_exists
+    target: scripts/fabric/export_definition.py
+    description: "Fabric definition exporter script exists."
+  - kind: path_exists
+    target: scripts/fabric/compare_exports.py
+    description: "Export tree comparison script exists."
+  - kind: path_exists
+    target: scripts/analyse/parse_semantic_model.py
+    description: "Semantic model TMDL parser exists."
+  - kind: path_exists
+    target: scripts/analyse/parse_report.py
+    description: "Report PBIR parser exists."
+command:
+  - python
+  - scripts/fabric/compare_exports.py
+oracle:
+  expected_exit_codes: [0]
+  verdict_values: [pass, fail, inconclusive]
+  description: "Every intended model TMDL and report PBIR/bookmark change is verified present and effective on Fabric."
+benchmark_checklist_required: false
+required_before:
+  - report-compare-regression
+spec_ref: docs/design/126-version-assignment-rule.md
+timeout_seconds: 300

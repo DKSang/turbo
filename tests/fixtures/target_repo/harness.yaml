@@ -1,0 +1,212 @@
+schema_version: 1
+
+project:
+  name: fabric-model-analyzer
+  description: Fabric CU optimization toolkit, Playwright E2E harness, and Dynam benchmark research
+  default_base_branch: main
+
+extends:
+  - harness/profiles/base.yaml
+
+layer1_arch:
+  dependency_graph:
+    engine: python_ast
+    root: src
+    package: fabric_analyzer
+    modules:
+      api: { allow: [env] }
+      tmdl: { allow: [env] }
+      pbir: { allow: [env, tmdl] }
+      cleanup: { allow: [tmdl] }
+      dependency: { allow: [tmdl, pbir] }
+      measure: { allow: [env, api] }
+      workload: { allow: [env, api, pbir, measure] }
+      report_compare: { allow: [env, workload] }
+      summary_table: { allow: [tmdl, cleanup] }
+    extra_rules:
+      - id: L1.DEP.SCRIPTS_THIN
+        from_glob: "src/fabric_analyzer/**/*.py"
+        forbid_import: ["scripts.*"]
+        fix_hint: "Move shared logic into src/fabric_analyzer/; scripts/ are thin CLI entrypoints only."
+      - id: L1.DEP.UNIT_OFFLINE
+        from_glob: "tests/unit/**/*.py"
+        forbid_import: ["playwright", "playwright.*"]
+        fix_hint: "tests/unit/ must stay 100% offline. Put browser tests in tests/e2e/."
+      - id: L1.DEP.SCIPY_ISOLATED
+        from_glob: "src/fabric_analyzer/**/*.py"
+        exclude_glob: "src/fabric_analyzer/report_compare/_ndimage.py"
+        forbid_import: ["scipy", "scipy.*"]
+        fix_hint: "Import scipy only via report_compare/_ndimage.py (scipy ships no type stubs)."
+
+  banned_patterns:
+    - id: L1.BAN.HARDCODED_DRIVE
+      paths: [".mcp.json", "config/**", "src/**", "scripts/**"]
+      regex: '(?i)[A-Z]:\\mcp-tools\\'
+      fix_hint: "Use an env var or relative path instead of a machine-specific drive path."
+    - id: L1.BAN.RAW_SQL_CONCAT
+      paths: ["src/**/*.py", "scripts/seed/**/*.py"]
+      regex: '(?i)(SELECT|INSERT|UPDATE|DELETE)\s+.+\+\s*\w+'
+      fix_hint: "Parameterize SQL queries instead of concatenating strings."
+
+  doc_taxonomy:
+    root: docs
+    allowed_subdirs: [research, design, manual, reports, assets, agents]
+    filename_pattern: '^(?:[0-9]+-[a-z0-9-]+|lab-results-register|manual_run|blob-structure)\.md$'
+    forbid_committed_globs: ["docs/**/_wip-*.md", "tmp_*", "debug_*", "*.tmp", "*.bak"]
+
+  ssot_renders:
+    - id: L1.SSOT.AGENTS_MD
+      generator: agents_matrix
+      output: AGENTS.md
+      max_lines: 100
+    - id: L1.SSOT.LAB_REGISTER
+      generator: markdown_table
+      source_glob: "verify/register_entries/*.yaml"
+      template: "harness/project/templates/lab-results-register.md.tmpl"
+      output: "docs/reports/lab-results-register.md"
+      enabled: false
+
+layer2_static:
+  python:
+    paths: ["src", "scripts", "tests"]
+    ruff_cmd: "python -m ruff check src scripts tests"
+    mypy_strict_paths: ["src/fabric_analyzer"]
+    mypy_cmd: "python -m mypy src/fabric_analyzer"
+    unit_test_cmd: "python -m pytest -q tests/unit"
+    e2e_collect_cmd: "python -m pytest -q --collect-only tests/e2e"
+    allowed_untyped_imports: ["msal", "yaml"]
+
+  fabric_bi:
+    model_roots: ["fabric-items", "fabric-items-variant"]
+    semantic_model_parser: "scripts/analyse/parse_semantic_model.py"
+    report_parser: "scripts/analyse/parse_report.py"
+    dax_checks_enabled: true
+    nameof_checks_enabled: true
+    bookmark_checks_enabled: true
+
+  secrets_hygiene:
+    deny_read_write_globs:
+      - ".env"
+      - "**/.env"
+      - "**/msal_cache.json"
+      - "**/.msal_cache.json"
+      - "customer/**"
+      - "docs/assets/payload-customer/**"
+      - "**/*.pem"
+      - "**/*.key"
+    allow_example_globs: ["config/example.env", "**/example.env", "**/.env.example"]
+
+  doc_evidence:
+    paths: ["docs/reports/**/*.md", "docs/research/**/*.md", "docs/design/**/*.md"]
+    require_units_for_metrics:
+      cu: ["CU-s", "CU-ms"]
+      latency: ["AS ms", "Execute DAX Query ms", "ms", "s"]
+    require_tags_pattern: '(\[n=\d+\]|\[ESTIMATE\]|\[cited\]|verify/runs/|tests/e2e/results/)'
+    canonical_model_names:
+      register_path: "docs/reports/lab-results-register.md"
+      allowed_models: ["PS設定データ", "商圏客数データ（タイプ）", "稼働玉利データ"]
+      forbid_abbreviations_in_model_col: ["PS", "商圏", "稼働"]
+    append_only_tables:
+      - path: "docs/reports/lab-results-register.md"
+        immutable_columns: ["ID", "Ngày", "Model", "Versions", "Số chính"]
+        supersede_token: "superseded →"
+    lab_vs_customer_guard:
+      lab_paths: ["docs/reports/**/*.md"]
+      forbid_lab_savings_claim_without_estimate_tag: true
+
+  markdown_links:
+    roots: ["docs", "README.md", "AGENT_CONTEXT.md"]
+    require_relative_links: true
+    verify_backticked_repo_paths: true
+
+layer3_verify:
+  feature_map: harness/project/feature_map.yaml
+  contracts_dir: harness/project/verify_contracts
+  evidence_dir: verify/evidence_packets
+  approved_external_skills:
+    - ".claude/skills/fabric-interactive-cu-test"
+    - ".claude/skills/fabric-report-compare"
+  contracts:
+    - id: offline-unit-parity
+      scope: offline
+      command: "python -m pytest -q tests/unit"
+    - id: intended-vs-live-audit
+      scope: live_lab
+      spec_ref: "docs/design/126-version-assignment-rule.md"
+      required_before: ["report-compare-regression"]
+    - id: report-compare-regression
+      scope: live_lab
+      exclusive_lock: "chrome-cdp-9222"
+      required_env_scoped: { RUN_LIVE_E2E: "1" }
+      verdict_values: ["pass", "fail", "inconclusive"]
+    - id: interactive-cu-replay
+      scope: live_lab
+      exclusive_lock: "chrome-cdp-9222"
+      required_env_scoped: { RUN_LIVE_E2E: "1" }
+      benchmark_checklist_required: true
+      require_workspace_cu_filter: true
+      require_phase_split: ["preflight", "replay_change"]
+
+layer4_prose:
+  agents_md:
+    path: AGENTS.md
+    max_lines: 100
+    max_tokens_approx: 1800
+    context_pointers:
+      - { topic: "Domain glossary & versions", path: "GLOSSARY.md" }
+      - { topic: "Version assignment & audit", path: "docs/design/126-version-assignment-rule.md" }
+      - { topic: "Lab results register", path: "docs/reports/lab-results-register.md" }
+      - { topic: "Script catalog", path: "scripts/README.md" }
+  exceptions_file: harness/project/exceptions.yaml
+  incidents_file: harness/project/incidents.jsonl
+
+anti_tamper:
+  immutable_paths:
+    - ".claude/**"
+    - "harness/core/**"
+    - "harness/profiles/**"
+    - "harness/VERSION"
+    - "harness/cli.py"
+    - "harness.yaml"
+    - "harness/project/exceptions.yaml"
+    - "fabric-items/**"
+    - "fabric-items-variant/**"
+    - ".cursor/hooks.json"
+    - ".agents/hooks.json"
+    - ".github/workflows/**"
+    - "azure-pipelines*.yml"
+  protected_baseline_paths:
+    - "fabric-items/**"
+    - "fabric-items-variant/**"
+    - "tests/fixtures/golden/**"
+  confirm_bash_patterns:
+    - 'scripts/fabric/deploy_definition\.py'
+    - 'scripts/seed/(build_dynam_seed|clone_fact_dates|clone_stores_machines|rollback_scale_up)\.py'
+    - 'git\s+push\s+.*(main|release)'
+  deny_bash_patterns:
+    - 'git\s+push\s+.*(--force|--force-with-lease|\s-f(\s|$))'
+    - 'git\s+commit\s+.*--no-verify'
+
+risk_tiers:
+  tier1_globs:
+    - "docs/manual/**"
+    - ".scratch/**"
+  tier2_globs:
+    - "src/fabric_analyzer/**"
+    - "scripts/**"
+    - "tests/**"
+    - "docs/research/**"
+    - "docs/design/**"
+    - "docs/reports/**"
+  tier3_globs:
+    - ".claude/**"
+    - "harness/**"
+    - "harness.yaml"
+    - "src/fabric_analyzer/api/definition_deployer.py"
+    - "scripts/fabric/deploy_definition.py"
+    - "scripts/seed/**"
+    - "docs/reports/*customer-summary*"
+
+hooks:
+  targets: [antigravity, git, ci]
+  ci_provider: ado

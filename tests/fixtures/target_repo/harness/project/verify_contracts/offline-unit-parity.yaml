@@ -1,0 +1,34 @@
+id: offline-unit-parity
+scope: offline
+risk_tier: 2
+description: "Run fast offline unit tests and offline Fabric BI TMDL/PBIR/DAX parity checks without live credentials."
+exclusive_lock: null
+required_env_scoped: {}
+preflight:
+  - kind: path_exists
+    target: tests/unit/harness/test_fabric_bi_adapter.py
+    description: "Offline Fabric BI adapter unit test suite exists."
+  - kind: path_exists
+    target: scripts/analyse/parse_semantic_model.py
+    description: "Offline TMDL semantic model parser CLI exists."
+  - kind: path_exists
+    target: scripts/analyse/parse_report.py
+    description: "Offline PBIR report parser CLI exists."
+command:
+  - python
+  - -m
+  - unittest
+  - discover
+  - -s
+  - tests/unit/harness
+  - -p
+  - test_fabric_bi_adapter.py
+oracle:
+  expected_exit_codes: [0]
+  verdict_values: [pass, fail, inconclusive]
+  max_duration_seconds: 30
+  description: "Offline BI adapter and unit parity suite exits 0 with zero live credentials."
+benchmark_checklist_required: false
+required_before: []
+spec_ref: README.md
+timeout_seconds: 60

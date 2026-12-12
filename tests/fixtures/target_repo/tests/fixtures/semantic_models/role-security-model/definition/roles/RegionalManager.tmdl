@@ -1,0 +1,5 @@
+/// Sees only their own region.
+role RegionalManager
+	modelPermission: read
+
+	tablePermission Sales = Sales[Region] = USERNAME()

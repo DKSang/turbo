@@ -1,0 +1,7 @@
+model Model
+	culture: en-US
+
+	ref table 'Sales Order'
+	ref table 'It''s Data'
+	ref table SUM
+	ref table 'Doanh thu'

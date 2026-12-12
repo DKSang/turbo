@@ -1,0 +1,7 @@
+table Sales
+	column Region
+		dataType: string
+		sourceColumn: Region
+	column Amount
+		dataType: double
+		sourceColumn: Amount

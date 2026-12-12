@@ -1,0 +1,33 @@
+id: pre-deploy-sql-and-dax-parity
+scope: live_lab
+risk_tier: 3
+description: "Read-only pre-deploy SQL query/column/key validation, slicer dimension parity, and XMLA DAX profiling."
+exclusive_lock: fabric-a2-capacity
+required_env_scoped: {}
+preflight:
+  - kind: path_exists
+    target: scripts/seed/verify_dynam_queries.py
+    description: "Read-only SQL query verifier exists."
+  - kind: path_exists
+    target: scripts/seed/verify_dynam_columns.py
+    description: "Read-only SQL column verifier exists."
+  - kind: path_exists
+    target: scripts/seed/verify_dynam_keys.py
+    description: "Read-only SQL key verifier exists."
+  - kind: path_exists
+    target: scripts/fabric/verify_slicer_dim_parity.py
+    description: "Read-only slicer dimension parity verifier exists."
+  - kind: path_exists
+    target: scripts/measure/xmla_profile.py
+    description: "Read-only XMLA DAX profiler exists."
+command:
+  - python
+  - scripts/seed/verify_dynam_queries.py
+oracle:
+  expected_exit_codes: [0]
+  verdict_values: [pass, fail, inconclusive]
+  description: "SQL schema/key/query checks, slicer parity, and XMLA DAX timings match baseline with zero schema regressions."
+benchmark_checklist_required: false
+required_before: []
+spec_ref: docs/reports/lab-results-register.md
+timeout_seconds: 900

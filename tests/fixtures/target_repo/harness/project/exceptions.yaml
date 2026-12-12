@@ -1,0 +1,11 @@
+schema_version: 1
+max_ttl_days: 90
+exceptions:
+  - id: EXC-2026-001
+    rule_id: L2.ESC.UNAPPROVED_SUPPRESSION
+    path_glob: "src/fabric_analyzer/api/auth.py"
+    owner: "sanbo"
+    reason: "msal ships no py.typed stubs; explicit import-untyped boundary ignore documented in pyproject.toml"
+    ticket: "HARNESS-08"
+    created_on: "2026-12-09"
+    expires_on: "2027-03-01"

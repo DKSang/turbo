@@ -1,0 +1,13 @@
+table ImportTable
+	column Id
+		dataType: int64
+		sourceColumn: Id
+
+	partition ImportTable = m
+		mode: import
+		source =
+			let
+				Source = Sql.Database("server", "db"),
+				Rows = Source{[Schema="dbo", Item="Thing"]}[Data]
+			in
+				Rows

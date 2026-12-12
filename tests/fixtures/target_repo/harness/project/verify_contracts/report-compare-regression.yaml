@@ -1,0 +1,29 @@
+id: report-compare-regression
+scope: live_lab
+risk_tier: 2
+description: "Visual and text differential regression comparing candidate Power BI report versions against v0 baseline via approved read-only skill wrapper."
+external_skill_ref: .claude/skills/fabric-report-compare
+exclusive_lock: chrome-cdp-9222
+required_env_scoped:
+  RUN_LIVE_E2E: "1"
+preflight:
+  - kind: path_exists
+    target: .claude/skills/fabric-report-compare/SKILL.md
+    description: "Approved report compare skill exists (read-only pointer)."
+  - kind: path_exists
+    target: .claude/skills/fabric-report-compare/scripts/run.py
+    description: "Report compare driver script exists."
+  - kind: path_exists
+    target: docs/manual/58-report-compare-e2e.md
+    description: "Report compare manual exists."
+command:
+  - python
+  - .claude/skills/fabric-report-compare/scripts/run.py
+oracle:
+  expected_exit_codes: [0]
+  verdict_values: [pass, fail, inconclusive]
+  description: "All report pages and filter states match v0 baseline with explicit pass, fail, or inconclusive verdict."
+benchmark_checklist_required: false
+required_before: []
+spec_ref: docs/manual/58-report-compare-e2e.md
+timeout_seconds: 1800
