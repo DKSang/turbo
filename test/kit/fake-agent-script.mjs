@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import path from "node:path";
 
 const prompt = readFileSync(0, "utf8");
-const spec = JSON.parse(process.env.FAKE_AGENT_SPEC ?? "{}");
+const spec = JSON.parse(process.argv[2] ? readFileSync(process.argv[2], "utf8") : (process.env.FAKE_AGENT_SPEC ?? "{}"));
 
 if (spec.recordTo) {
   appendFileSync(
@@ -37,6 +37,8 @@ for (const call of spec.toolCalls ?? []) {
   }
 }
 
+for (const [file, content] of Object.entries(spec.rawWrites ?? {})) writeFileSync(file, content);
+
 for (const [rel, content] of Object.entries(spec.writes ?? {})) {
   mkdirSync(path.dirname(rel) === "." ? "." : path.dirname(rel), { recursive: true });
   writeFileSync(rel, content);
@@ -45,7 +47,9 @@ for (const [rel, content] of Object.entries(spec.writes ?? {})) {
 if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolWrites > 0)) {
   const git = (...a) => execFileSync("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a], { stdio: "ignore" });
   git("add", "-A");
-  git("commit", "-m", spec.commitMessage ?? "fake agent work");
+  // An agent that rewrites a file with the same content has nothing to commit.
+  const nothingStaged = spawnSync("git", ["diff", "--cached", "--quiet"]).status === 0;
+  if (!nothingStaged) git("commit", "-m", spec.commitMessage ?? "fake agent work");
 }
 
 if (spec.stderr) process.stderr.write(spec.stderr + "\n");

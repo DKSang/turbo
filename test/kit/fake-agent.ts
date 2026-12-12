@@ -1,3 +1,5 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentProvider } from "@ai-hero/sandcastle";
@@ -27,15 +29,34 @@ export interface FakeAgentSpec {
   toolCalls?: { tool_name: string; tool_input: Record<string, unknown> }[];
   /** Append one JSON line {tool_name, decision} per tool call to this file. */
   toolLogTo?: string;
+  /** Files written straight to disk, by absolute path and without the hook: an agent that bypasses its tools. */
+  rawWrites?: Record<string, string>;
 }
 
-/** A scripted agent behind Sandcastle's public AgentProvider interface (one simple command, prompt on stdin). */
-export function fakeAgent(spec: FakeAgentSpec = {}, settings?: SafetySession["settings"]): AgentProvider {
+/** Which invocation this is (0 for the first) and the prompt it was given. */
+export interface FakeInvocation {
+  index: number;
+  prompt: string;
+}
+
+/**
+ * A scripted agent behind Sandcastle's public AgentProvider interface (one simple command, prompt on stdin).
+ * Give a function to script each invocation separately (for example: fail the first round, fix the second).
+ */
+export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}, settings?: SafetySession["settings"]): AgentProvider {
+  let index = 0;
+  const specDir = typeof spec === "function" ? mkdtempSync(path.join(tmpdir(), "turbo-fake-spec-")) : undefined;
   return {
     name: "fake",
-    env: { FAKE_AGENT_SPEC: JSON.stringify(spec), ...(settings ? { FAKE_AGENT_SETTINGS: JSON.stringify(settings) } : {}) },
+    env: { ...(typeof spec === "function" ? {} : { FAKE_AGENT_SPEC: JSON.stringify(spec) }), ...(settings ? { FAKE_AGENT_SETTINGS: JSON.stringify(settings) } : {}) },
     captureSessions: false,
-    buildPrintCommand: ({ prompt }) => ({ command: `node ${q(script)}`, stdin: prompt }),
+    buildPrintCommand: ({ prompt }) => {
+      if (typeof spec !== "function") return { command: `node ${q(script)}`, stdin: prompt };
+      // A per-invocation spec travels in a file named on the command line, so the command stays one simple command.
+      const file = path.join(specDir!, `spec-${index}.json`);
+      writeFileSync(file, JSON.stringify(spec({ index: index++, prompt })));
+      return { command: `node ${q(script)} ${q(file)}`, stdin: prompt };
+    },
     parseStreamLine(line) {
       try {
         const e = JSON.parse(line);
@@ -50,4 +71,4 @@ export function fakeAgent(spec: FakeAgentSpec = {}, settings?: SafetySession["se
 }
 
 /** Like `fakeAgent`, but receives the session's safety settings the way Claude Code would, so its tool calls hit the real hook. */
-export const fakeAgentUnderHooks = (spec: FakeAgentSpec = {}) => (session: SafetySession): AgentProvider => fakeAgent(spec, session.settings);
+export const fakeAgentUnderHooks = (spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}) => (session: SafetySession): AgentProvider => fakeAgent(spec, session.settings);
