@@ -1,9 +1,10 @@
 import path from "node:path";
 import { createSandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
-import { COMPLETION_SIGNAL, type Agents } from "./agents.js";
+import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import { runGuardrail, type GuardrailResult } from "./guardrail.js";
+import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { implementerPrompt } from "./prompts.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
@@ -56,13 +57,16 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
 
   setStatus(task, "in-progress");
   let reason: string | undefined;
+  let session: SafetySession | undefined;
   try {
     const sandbox = await createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot });
     try {
+      // No agent starts without the safety hooks: if the policy cannot be compiled, the task fails here.
+      session = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
       const agent = ctx.agents.implementer;
       const logFile = path.join(ctx.run.dir, `${fileSafe(task.id)}.implementer.log`);
       const result = await sandbox.run({
-        agent: agent.provider,
+        agent: providerFor(agent, session),
         prompt: implementerPrompt(task),
         maxIterations: 1,
         completionSignal: COMPLETION_SIGNAL,
@@ -91,8 +95,11 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       await sandbox.close();
     }
   } catch (e) {
-    reason = `agent run failed: ${(e as Error).message.split(/\r?\n/)[0]}`;
+    const message = (e as Error).message.split(/\r?\n/)[0]!;
+    reason = message.startsWith("safety hooks") ? message : `agent run failed: ${message}`;
   }
+
+  if (session) record.hook_denials = readDenials(session);
 
   const outcome: Outcome = reason === undefined ? "handed-off" : "ready-for-human";
   record.outcome = outcome;

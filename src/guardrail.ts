@@ -29,7 +29,7 @@ export interface GuardrailResult {
 }
 
 /** Turbo's package root: the nearest ancestor of this file that holds `harness/cli.py`. */
-function turboRoot(): string {
+export function turboRoot(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
   while (!existsSync(path.join(dir, "harness", "cli.py"))) {
     const up = path.dirname(dir);

@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { GuardrailResult } from "./guardrail.js";
+import type { HookDenial } from "./hooks.js";
 
 export type Outcome = "handed-off" | "ready-for-human";
 
@@ -24,7 +25,7 @@ export interface TaskRunRecord {
     log_file?: string;
   }[];
   guardrail_runs: (GuardrailResult & { after: "implementer" })[];
-  hook_denials: unknown[];
+  hook_denials: HookDenial[];
   fix_rounds: number;
   open_items: string[];
 }

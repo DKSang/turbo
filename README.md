@@ -38,6 +38,17 @@ tree stay untouched; Turbo never pushes), then the Turbo guardrail runs on it. E
 start; 2: at least one task went to `ready-for-human`. Turbo adds `.sandcastle/` and `.turbo/` to the target's
 `.git/info/exclude`; the evidence record for each task is `.turbo/runs/<run id>/<feature>__<task>.json`.
 
+## Safety hooks
+
+Every agent session runs in Claude Code's `auto` permission mode (never skip-permissions) with a Turbo-installed
+PreToolUse hook, `harness/core/turbo_hook.py`, passed per session as `--settings` (exec form: no shell, so the same on
+Windows and POSIX). For each task Turbo compiles a session policy into `.turbo/runs/<run id>/hooks/` (outside the
+worktree) from its own layer plus the target's `harness.yaml`. The hook denies `.env` files, MSAL token caches, key
+files and `customer/**`; writes outside the task's worktree; edits to Turbo's engine, policy and hooks; and any call
+naming a Customer Fabric workspace. A target repo lists those under `turbo.customer_workspaces` (ids or names) in its
+`harness.yaml`; Lab workspaces are not listed and stay allowed. A missing, corrupt or tampered policy, or any error in
+the hook, blocks (exit 2). Each denial is appended to the task's evidence record under `hook_denials`.
+
 Run the engine against a target repo:
 
 ```

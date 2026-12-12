@@ -1,6 +1,6 @@
 // Scripted stand-in for a coding agent. Runs with cwd = the task worktree.
 // Behaviour comes from the JSON in env FAKE_AGENT_SPEC (see fake-agent.ts). Must drain stdin (Sandcastle 0.19.0).
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -14,12 +14,35 @@ if (spec.recordTo) {
   );
 }
 
+// Tool calls go through the session's PreToolUse hook first, as Claude Code does: JSON on stdin, exec form (no shell).
+// A hook that exits with anything but 0 blocks the call (the hook is installed with onFailure "block").
+const settings = process.env.FAKE_AGENT_SETTINGS ? JSON.parse(process.env.FAKE_AGENT_SETTINGS) : undefined;
+let toolWrites = 0;
+for (const call of spec.toolCalls ?? []) {
+  let decision = "allowed";
+  for (const group of settings?.hooks?.PreToolUse ?? []) {
+    if (!new RegExp(`^(?:${group.matcher === "*" ? ".*" : group.matcher})$`).test(call.tool_name)) continue;
+    for (const hook of group.hooks) {
+      const payload = { session_id: "fake", cwd: process.cwd(), hook_event_name: "PreToolUse", tool_name: call.tool_name, tool_input: call.tool_input };
+      const r = spawnSync(hook.command, hook.args, { input: JSON.stringify(payload), encoding: "utf8" });
+      if (r.status !== 0) decision = `denied (exit ${r.status}): ${r.stderr.trim()}`;
+    }
+  }
+  if (spec.toolLogTo) appendFileSync(spec.toolLogTo, JSON.stringify({ tool_name: call.tool_name, decision }) + "\n");
+  if (decision === "allowed" && call.tool_name === "Write") {
+    const file = path.resolve(call.tool_input.file_path);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, call.tool_input.content ?? "");
+    toolWrites++;
+  }
+}
+
 for (const [rel, content] of Object.entries(spec.writes ?? {})) {
   mkdirSync(path.dirname(rel) === "." ? "." : path.dirname(rel), { recursive: true });
   writeFileSync(rel, content);
 }
 
-if (spec.commit !== false && Object.keys(spec.writes ?? {}).length > 0) {
+if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolWrites > 0)) {
   const git = (...a) => execFileSync("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a], { stdio: "ignore" });
   git("add", "-A");
   git("commit", "-m", spec.commitMessage ?? "fake agent work");
