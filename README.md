@@ -33,6 +33,20 @@ Run Turbo against a target repo (it needs `.scratch/<feature>/issues/*.md` tasks
 npm run turbo -- <target-repo-path>
 ```
 
+With more than one ready task, an Orchestrator (Claude Code, `claude-opus-5-5`, effort `medium`, `auto` permission mode,
+Turbo's safety hooks, read-only in a throwaway worktree) reads them all and returns a `<plan>`: ordered batches of task
+ids. The tasks of a batch run in parallel, each in its own worktree; the next batch starts when the previous one has
+finished. The Orchestrator judges shared resources (for example two tasks deploying to the same Fabric Lab workspace)
+and respects `Blocked by:` lines. The plan is validated (JSON, known task ids, every ready task exactly once, a
+blocked task after its prerequisite); an unusable plan stops the run with exit code 1 before any task changes. One
+ready task needs no Orchestrator. The plan, the Orchestrator's reply and the tasks held back are recorded in
+`.turbo/runs/<run id>/orchestrator/plan.json`.
+
+One task failing does not cancel the others. A task whose prerequisite (`Blocked by:`, matched by id, file name or number
+prefix within the feature) failed, was held back, or is still `ready-for-human` from an earlier run is not started: it is
+listed as `held back` in the run summary and keeps `ready-for-agent`. A task with one prerequisite built in the same run
+forks from that prerequisite's branch, so it builds on its work.
+
 Each ready task gets its own worktree and branch `turbo/<feature>/<task>` (the target's checked-out branch and working
 tree stay untouched; Turbo never pushes), then the Turbo guardrail runs on it. Exit code 0: nothing failed; 1: refused to
 start; 2: at least one task went to `ready-for-human`. Turbo adds `.sandcastle/` and `.turbo/` to the target's
@@ -55,9 +69,10 @@ The Implementer is Claude Code (`claude-sonnet-5-5`, effort `high`, `auto` permi
 `claude.cmd` shim itself; the prompt goes in on stdin, so multi-line task text survives the shim. An agent that prints
 nothing for `idleTimeoutSeconds` (default 900) fails its task (`ready-for-human`, reason "Agent idle for N seconds").
 Sandcastle 0.19.0 leaves the agent and its children running after that (upstream issue #766), so when a task ends Turbo
-kills every process that started below it and is still running. This works while the chain of parent processes is
-unbroken; a child orphaned by an agent that already exited is not found. Tasks run one at a time, so nothing else of
-Turbo's is running at that point.
+kills every process that task itself started (tracked per task through `child_process.spawn`, so a parallel sibling's
+agent is never touched) and is still running, with everything below them. This works while the chain of parent
+processes is unbroken; a child orphaned by an agent that already exited is not found. Parallel tasks share the
+target's `.git`, so worktrees are created and removed one at a time.
 
 ## Two-layer guardrail
 

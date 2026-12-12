@@ -4,6 +4,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+const startedAt = Date.now();
 const prompt = readFileSync(0, "utf8");
 const spec = JSON.parse(process.argv[2] ? readFileSync(process.argv[2], "utf8") : (process.env.FAKE_AGENT_SPEC ?? "{}"));
 
@@ -60,9 +61,19 @@ if (spec.hang) {
   await new Promise(() => {});
 }
 
+if (spec.busyMs) {
+  const until = Date.now() + spec.busyMs;
+  while (Date.now() < until) {
+    process.stdout.write(JSON.stringify({ type: "text", text: "working" }) + "\n");
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+if (spec.windowTo) appendFileSync(spec.windowTo, JSON.stringify({ cwd: process.cwd(), start: startedAt, end: Date.now() }) + "\n");
+
 if (spec.stderr) process.stderr.write(spec.stderr + "\n");
 if (spec.exitCode) process.exit(spec.exitCode);
 
-const text = spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>";
+const text = spec.say ?? (spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>");
 process.stdout.write(JSON.stringify({ type: "text", text }) + "\n");
 process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");

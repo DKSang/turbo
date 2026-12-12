@@ -33,6 +33,12 @@ export interface FakeAgentSpec {
   rawWrites?: Record<string, string>;
   /** After its other work: say nothing and never exit, with a child process left running. Writes [agent pid, child pid] to `pidsTo`. */
   hang?: { pidsTo: string };
+  /** The agent's final reply instead of the completion signal (an Orchestrator prints its `<plan>` here). */
+  say?: string;
+  /** When it finishes: append one JSON line {cwd, start, end} (epoch ms) to this file, to show which runs overlapped. */
+  windowTo?: string;
+  /** After its other work: keep printing a line every 200 ms for this long (an agent that is busy, not silent). */
+  busyMs?: number;
 }
 
 /** Which invocation this is (0 for the first) and the prompt it was given. */
