@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { defaultAgents, providerFor } from "../src/agents.js";
 import { installSafetyHooks } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
-import { fakeAgentUnderHooks, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -26,7 +26,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
   const lines: string[] = [];
   const result = await runTurbo({
     targetRepo: repo.root,
-    agents: { implementer: { provider: fakeAgentUnderHooks(spec), name: "fake", model: "fake-model" } },
+    agents: fakeAgents(fakeAgentUnderHooks(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
   });

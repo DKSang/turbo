@@ -89,6 +89,6 @@ if (spec.windowTo) appendFileSync(spec.windowTo, JSON.stringify({ cwd: process.c
 if (spec.stderr) process.stderr.write(spec.stderr + "\n");
 if (spec.exitCode) process.exit(spec.exitCode);
 
-const text = spec.say ?? (spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>");
+const text = spec.say ?? (spec.text ? spec.text + "\n" : "") + (spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>");
 process.stdout.write(JSON.stringify({ type: "text", text }) + "\n");
 process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");

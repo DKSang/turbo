@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
 import { runTurbo } from "../src/turbo.js";
-import { fakeAgent, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -15,7 +15,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
   const lines: string[] = [];
   const result = await runTurbo({
     targetRepo: repo.root,
-    agents: { implementer: { provider: fakeAgent(spec), name: "fake", model: "fake-model" } },
+    agents: fakeAgents(fakeAgent(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
   });
@@ -59,7 +59,10 @@ describe("one task end to end with a fake Implementer", () => {
       task: { id: "greet/01-add-greeting", title: "Add a greeting" },
       branch,
       outcome: "handed-off",
-      iterations: [{ role: "implementer", agent: "fake", model: "fake-model", completion_signal: true }],
+      iterations: [
+        { role: "implementer", agent: "fake", model: "fake-model", completion_signal: true },
+        { role: "reviewer", agent: "fake-reviewer", model: "fake-reviewer-model", completion_signal: true },
+      ],
       guardrail_runs: [{ layer: "turbo", status: "pass", exit_code: 0 }],
       fix_rounds: 0,
     });

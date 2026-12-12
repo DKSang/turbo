@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { defaultAgents } from "../src/agents.js";
 import { runTurbo } from "../src/turbo.js";
-import { fakeAgent, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -13,7 +13,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec, idleTimeoutSeconds: 
   const lines: string[] = [];
   const result = await runTurbo({
     targetRepo: repo.root,
-    agents: { implementer: { provider: fakeAgent(spec), name: "fake", model: "fake-model" } },
+    agents: fakeAgents(fakeAgent(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds,
   });
@@ -98,11 +98,18 @@ describe.runIf(process.platform === "win32")("Claude Code installed as a Windows
 
     expect(r.exitCode).toBe(0);
     expect(repo.git("show", "turbo/greet/01-add-greeting:greeting.txt")).toBe("hello\n");
-    const [call] = readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const [call, reviewCall, ...rest] = readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(rest).toEqual([]);
     expect(call.argv).toEqual(expect.arrayContaining(["--print", "--permission-mode", "auto", "--model", "claude-sonnet-5-5", "--effort", "high"]));
     expect(call.argv).not.toContain("--dangerously-skip-permissions");
     expect(call.stdin).toContain('Second line with "quotes" and 100% of %PATH%.');
     const settings = JSON.parse(call.argv[call.argv.indexOf("--settings") + 1]);
     expect(settings.hooks.PreToolUse[0].hooks[0]).toMatchObject({ type: "command", onFailure: "block" });
+    // the Reviewer is the second, separate claude invocation: Opus 5.5, medium effort, auto mode, hooks, a prompt of its own
+    expect(reviewCall.argv).toEqual(expect.arrayContaining(["--print", "--permission-mode", "auto", "--model", "claude-opus-5-5", "--effort", "medium"]));
+    expect(reviewCall.argv).not.toContain("--dangerously-skip-permissions");
+    expect(reviewCall.argv).toContain("--settings");
+    expect(reviewCall.stdin).toContain("You are the Reviewer");
+    expect(reviewCall.stdin).toContain('Second line with "quotes" and 100% of %PATH%.');
   });
 });

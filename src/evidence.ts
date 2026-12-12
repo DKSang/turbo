@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { GuardrailResult } from "./guardrail.js";
 import type { HookDenial } from "./hooks.js";
+import type { ReviewRecord } from "./review.js";
 
 export type Outcome = "handed-off" | "ready-for-human";
 
@@ -17,7 +18,7 @@ export interface TaskRunRecord {
   outcome: Outcome;
   reason?: string;
   iterations: {
-    role: "implementer";
+    role: "implementer" | "reviewer";
     /** Set on a fix iteration: which of the task's fix rounds it was (1-based). */
     fix_round?: number;
     agent: string;
@@ -26,7 +27,9 @@ export interface TaskRunRecord {
     commits: string[];
     log_file?: string;
   }[];
-  guardrail_runs: (GuardrailResult & { after: "implementer" | "fix"; fix_round?: number })[];
+  guardrail_runs: (GuardrailResult & { after: "implementer" | "reviewer" | "fix"; fix_round?: number })[];
+  /** Present once the Reviewer has run. */
+  review?: ReviewRecord;
   hook_denials: HookDenial[];
   fix_rounds: number;
   open_items: string[];

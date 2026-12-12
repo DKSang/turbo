@@ -85,6 +85,22 @@ A target cannot switch a Turbo layer off wholesale: an exception with `rule_id: 
 on a section the Turbo layer enforces are rejected with an error, and the task goes to `ready-for-human`. Each layer's
 result is a separate entry under `guardrail_runs` in the evidence record (`layer`: `turbo` or `repo`).
 
+## Reviewer
+
+When both guardrail layers pass after the Implementer, a Reviewer runs: a separate Claude Code invocation (`claude-opus-5-5`,
+effort `medium`, `auto` permission mode, the same safety hooks, no shared or resumed session) in the same worktree. Its
+prompt carries the task and points at the target's `AGENTS.md`, `CLAUDE.md`, `GLOSSARY.md` and `docs/adr/`. It runs the
+Standards-and-Spec review (`mattpocock-skills:code-review`) first, then the correctness review with fixing
+(`code-review medium --fix`), commits any fixes to the task branch and ends with the completion signal. If it commits, both
+guardrail layers run again; a failure goes back to the Implementer and uses one of the three fix rounds, shared with the
+rounds after the Implementer's own work. The Reviewer is not run again after a fix round. A Reviewer that ends without the
+completion signal or leaves uncommitted changes sends the task to `ready-for-human` (branch kept).
+
+The Reviewer lists its findings between `<review-findings>` and `</review-findings>` as JSON (`{"findings": [...]}` with
+`review`, `severity`, `path`, `line`, `message`, `status` of `fixed` or `open`). They are kept under `review` in the
+evidence record; `open` ones, or an unreadable block (then `review.output_tail` keeps the end of its output), are added
+to `open_items`.
+
 Run the engine against a target repo:
 
 ```

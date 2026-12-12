@@ -171,14 +171,14 @@ describe("the Orchestrator's plan is part of the run's evidence", () => {
 describe("the Orchestrator's own prompt", () => {
   it("carries every ready task in full, the Blocked by lines and the Fabric rule", async () => {
     const repo = buildTargetRepo([A, { ...B, blockedBy: "01", body: "Deploy to the Fabric Lab workspace." }]);
-    const { fakeAgent } = await import("./kit/fake-agent.js");
+    const { fakeAgent, fakeAgents } = await import("./kit/fake-agent.js");
     const { runTurbo } = await import("../src/turbo.js");
     const recordTo = path.join(scratch(), "calls.jsonl");
 
     await runTurbo({
       targetRepo: repo.root,
       agents: {
-        implementer: { provider: fakeAgent({ writes: { "x.txt": "x\n" } }), name: "fake", model: "m" },
+        ...fakeAgents(fakeAgent({ writes: { "x.txt": "x\n" } })),
         orchestrator: { provider: fakeAgent({ say: plan(["demo/01-alpha"], ["demo/02-beta"]), recordTo }), name: "fake", model: "m" },
       },
       out: () => {},

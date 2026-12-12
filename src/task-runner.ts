@@ -6,7 +6,8 @@ import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRe
 import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { withRepoLock } from "./lock.js";
-import { fixPrompt, implementerPrompt } from "./prompts.js";
+import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
+import { openReviewItems, parseReview } from "./review.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
 export interface TaskRunContext {
@@ -54,6 +55,40 @@ interface Build {
   record: TaskRunRecord;
 }
 
+/**
+ * Run the Reviewer once in the task's worktree, as a fresh invocation of its own, and record the iteration and its
+ * findings. Returns why the review cannot be accepted, if so, and whether the Reviewer committed anything.
+ */
+async function review(b: Build): Promise<{ problem?: string; commits: number }> {
+  const agent = b.ctx.agents.reviewer;
+  const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.reviewer.log`);
+  const result = await b.sandbox.run({
+    agent: providerFor(agent, b.session),
+    prompt: reviewerPrompt(b.task, b.ctx.baseBranch),
+    maxIterations: 1,
+    completionSignal: COMPLETION_SIGNAL,
+    idleTimeoutSeconds: b.ctx.idleTimeoutSeconds,
+    logging: { type: "file", path: logFile },
+  });
+  b.record.iterations.push({
+    role: "reviewer",
+    agent: agent.name,
+    model: agent.model,
+    completion_signal: result.completionSignal !== undefined,
+    commits: result.commits.map((c) => c.sha),
+    log_file: logFile,
+  });
+  b.record.review = parseReview(result.stdout);
+  b.record.open_items.push(
+    ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
+    ...openReviewItems(b.record.review),
+  );
+  const dirty = (await b.sandbox.exec("git status --porcelain")).stdout.trim();
+  if (result.completionSignal === undefined) return { problem: "the Reviewer ended without the completion signal", commits: result.commits.length };
+  if (dirty) return { problem: "the Reviewer left uncommitted changes", commits: result.commits.length };
+  return { commits: result.commits.length };
+}
+
 /** Run the Implementer once in the task's worktree and record the iteration. Returns why the work cannot be gated, if so. */
 async function implement(b: Build, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number }> {
   const agent = b.ctx.agents.implementer;
@@ -88,8 +123,8 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
  * such as one gating a Reviewer's commit, shares the same budget). Returns why the task cannot be handed off, or
  * undefined when every layer passes.
  */
-async function gateAndFix(b: Build, after: "implementer" | "fix"): Promise<string | undefined> {
-  const gate = async (stage: "implementer" | "fix") => {
+async function gateAndFix(b: Build, after: "implementer" | "reviewer"): Promise<string | undefined> {
+  const gate = async (stage: "implementer" | "reviewer" | "fix") => {
     const results = await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot });
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;
@@ -107,7 +142,7 @@ async function gateAndFix(b: Build, after: "implementer" | "fix"): Promise<strin
   return undefined;
 }
 
-/** Run one task: Implementer in its own worktree, then the Turbo guardrail and the repo guardrail. Never throws for a task failure. */
+/** Run one task: Implementer in its own worktree, both guardrail layers, then the Reviewer and the guardrails again. Never throws for a task failure. */
 export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResult> {
   const branch = taskBranch(task);
   const startedAt = new Date();
@@ -141,6 +176,12 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");
+      if (reason === undefined) {
+        const reviewed = await review(build);
+        if (reviewed.problem) reason = reviewed.problem;
+        // The Reviewer's own commit is gated too; a failure goes back to the Implementer on the same fix budget.
+        else if (reviewed.commits > 0) reason = await gateAndFix(build, "reviewer");
+      }
     } finally {
       await withRepoLock(ctx.repoRoot, () => sandbox.close());
     }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { guardrailsPassed, runGuardrails } from "../src/guardrail.js";
 import { runTurbo } from "../src/turbo.js";
-import { fakeAgent, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const HEADER = "schema_version: 1\nproject:\n  name: sample-target\nextends:\n  - builtin:base\n";
@@ -132,7 +132,7 @@ function targetWithConfig(config: { yaml: string; exceptions?: string }): Target
 async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
   return runTurbo({
     targetRepo: repo.root,
-    agents: { implementer: { provider: fakeAgent(spec), name: "fake", model: "fake-model" } },
+    agents: fakeAgents(fakeAgent(spec)),
     out: () => undefined,
     idleTimeoutSeconds: 60,
   });

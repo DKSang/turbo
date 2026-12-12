@@ -1,7 +1,7 @@
 import { readdirSync } from "node:fs";
 import path from "node:path";
 import { runTurbo } from "../../src/turbo.js";
-import { fakeAgent, type FakeAgentSpec, type FakeInvocation } from "./fake-agent.js";
+import { fakeAgent, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./fake-agent.js";
 import type { TargetRepo, TaskFixture } from "./target-repo.js";
 
 export const A: TaskFixture = { feature: "demo", slug: "01-alpha", title: "Alpha", status: "ready-for-agent" };
@@ -18,7 +18,7 @@ export async function turbo(repo: TargetRepo, o: { orchestrator?: FakeAgentSpec;
   const result = await runTurbo({
     targetRepo: repo.root,
     agents: {
-      implementer: { provider: fakeAgent(o.implementer ?? { writes: { "x.txt": "x\n" } }), name: "fake", model: "fake-model" },
+      ...fakeAgents(fakeAgent(o.implementer ?? { writes: { "x.txt": "x\n" } })),
       ...(o.orchestrator ? { orchestrator: { provider: fakeAgent(o.orchestrator), name: "fake-orchestrator", model: "fake-opus" } } : {}),
     },
     out: (l) => lines.push(l),
