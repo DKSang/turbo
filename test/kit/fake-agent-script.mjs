@@ -1,7 +1,7 @@
 // Scripted stand-in for a coding agent. Runs with cwd = the task worktree.
 // Behaviour comes from the JSON in env FAKE_AGENT_SPEC (see fake-agent.ts). Must drain stdin (Sandcastle 0.19.0).
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const startedAt = Date.now();
@@ -51,6 +51,21 @@ if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolW
   // An agent that rewrites a file with the same content has nothing to commit.
   const nothingStaged = spawnSync("git", ["diff", "--cached", "--quiet"]).status === 0;
   if (!nothingStaged) git("commit", "-m", spec.commitMessage ?? "fake agent work");
+}
+
+if (spec.barrier) {
+  const { dir, count, timeoutMs = 90_000 } = spec.barrier;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `agent-${process.pid}`), "");
+  const until = Date.now() + timeoutMs;
+  while (readdirSync(dir).length < count) {
+    if (Date.now() > until) {
+      process.stderr.write("the other agents never started alongside this one\n");
+      process.exit(4);
+    }
+    process.stdout.write(JSON.stringify({ type: "text", text: "waiting" }) + "\n");
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 // A silent agent that never finishes and has left a child process of its own behind (like a stuck `claude`).

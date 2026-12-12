@@ -35,6 +35,11 @@ export interface FakeAgentSpec {
   hang?: { pidsTo: string };
   /** The agent's final reply instead of the completion signal (an Orchestrator prints its `<plan>` here). */
   say?: string;
+  /**
+   * Rendezvous: drop a marker file into `dir`, then keep printing until `count` markers are there (an agent
+   * that is not running alongside the others waits here until it gives up after `timeoutMs` and fails).
+   */
+  barrier?: { dir: string; count: number; timeoutMs?: number };
   /** When it finishes: append one JSON line {cwd, start, end} (epoch ms) to this file, to show which runs overlapped. */
   windowTo?: string;
   /** After its other work: keep printing a line every 200 ms for this long (an agent that is busy, not silent). */

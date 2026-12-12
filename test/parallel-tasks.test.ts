@@ -14,11 +14,13 @@ const record = (repo: ReturnType<typeof buildTargetRepo>, id: string) => JSON.pa
 describe("independent tasks in one batch", () => {
   it("run in separate worktrees at the same time and all reach handed-off", async () => {
     const repo = buildTargetRepo([A, B, C]);
+    const barrier = { dir: path.join(scratch(), "barrier"), count: 3 };
     const windowTo = path.join(scratch(), "windows.jsonl");
 
+    // Each agent waits until all three are running: only parallel runs get past that.
     const r = await turbo(repo, {
       orchestrator: { say: plan(ALL) },
-      implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "x\n" }, busyMs: 1500, windowTo }),
+      implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "x\n" }, barrier, windowTo }),
     });
 
     expect(r.exitCode).toBe(0);
@@ -29,10 +31,8 @@ describe("independent tasks in one batch", () => {
       expect(repo.git("log", "--format=%s", `main..${branch}`).trim().split("\n")).toHaveLength(1);
     }
     for (const t of [A, B, C]) expect(repo.readTask(t.feature, t.slug)).toMatch(/\*\*Status:\*\* handed-off[\s\S]*## Comments\n\n- \d{4}-\d{2}-\d{2}: handed-off on branch turbo\/demo\//);
-    // three agents, three worktrees, and every run overlapped with every other
-    const windows = lines(windowTo);
-    expect(new Set(windows.map((w) => w.cwd)).size).toBe(3);
-    expect(Math.max(...windows.map((w) => w.start))).toBeLessThan(Math.min(...windows.map((w) => w.end)));
+    // three agents in three different worktrees
+    expect(new Set(lines(windowTo).map((w) => w.cwd)).size).toBe(3);
     expect(repo.git("status", "--porcelain")).toBe("");
     expect(repo.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
     // the run summary lists every task's outcome and branch
@@ -208,11 +208,12 @@ describe("cleaning up after a task that ends badly", () => {
     const repo = buildTargetRepo([A, B]);
     const pidsTo = path.join(scratch(), "pids.json");
 
-    // Alpha goes silent and is stopped at the 2 s idle timeout, leaving its agent and a child running.
-    // Beta keeps working for 8 s, well past that moment.
+    // Both agents wait for each other first, so both are running when it matters. Then Alpha goes silent and is stopped
+    // at the 2 s idle timeout, leaving its agent and a child running. Beta keeps working for 8 s, well past that moment.
+    const barrier = { dir: path.join(scratch(), "barrier"), count: 2 };
     const r = await turbo(repo, {
       orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
-      implementer: (call) => (taskOf(call) === "Alpha" ? { hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, busyMs: 8000 }),
+      implementer: (call) => (taskOf(call) === "Alpha" ? { barrier, hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, barrier, busyMs: 8000 }),
       idleTimeoutSeconds: 2,
     });
 
