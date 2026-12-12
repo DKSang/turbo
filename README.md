@@ -6,7 +6,8 @@ See `GLOSSARY.md` and `docs/adr/` for the domain language and decisions.
 
 ## Layout
 
-- `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest.
+- `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest; `test/kit/` builds throwaway target repos and scripted fake agents.
+- `guardrail/turbo-layer.yaml`: the Turbo guardrail's config (layer one), applied to every target repo.
 - `harness/`: the guardrail engine (Python 3.12, standard library only): core, profiles, CLI, hook runtime.
 - `evidence/schema/`: the evidence entry JSON Schema.
 - `tests/unit/harness/`: the engine's unit tests. `tests/fixtures/target_repo/` is a stand-in target repo
@@ -25,6 +26,17 @@ npm run test:py   # Python guardrail tests (unittest, no third-party installs ne
 npm run test:all  # both
 npm run build     # type-check and compile
 ```
+
+Run Turbo against a target repo (it needs `.scratch/<feature>/issues/*.md` tasks with `**Status:** ready-for-agent`):
+
+```
+npm run turbo -- <target-repo-path>
+```
+
+Each ready task gets its own worktree and branch `turbo/<feature>/<task>` (the target's checked-out branch and working
+tree stay untouched; Turbo never pushes), then the Turbo guardrail runs on it. Exit code 0: nothing failed; 1: refused to
+start; 2: at least one task went to `ready-for-human`. Turbo adds `.sandcastle/` and `.turbo/` to the target's
+`.git/info/exclude`; the evidence record for each task is `.turbo/runs/<run id>/<feature>__<task>.json`.
 
 Run the engine against a target repo:
 

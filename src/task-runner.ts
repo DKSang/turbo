@@ -80,8 +80,8 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
 
       const dirty = (await sandbox.exec("git status --porcelain")).stdout.trim();
       if (result.completionSignal === undefined) reason = "the Implementer ended without the completion signal";
-      else if (result.commits.length === 0) reason = "the Implementer made no commits";
       else if (dirty) reason = "the Implementer left uncommitted changes";
+      else if (result.commits.length === 0) reason = "the Implementer made no commits";
       else {
         const guardrail = await runGuardrail(sandbox.worktreePath);
         record.guardrail_runs.push({ ...guardrail, after: "implementer" });
