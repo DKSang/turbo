@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harness.local/schemas/task-run-record.schema.json",
+  "title": "Turbo Task Run Record",
+  "description": "The evidence record of one Turbo task: iterations, guardrail runs per layer, review, hook denials, fix rounds and open items. Separate from evidence-entry.schema.json, which stays the benchmark ledger entry schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "task",
+    "branch",
+    "base_branch",
+    "started_at",
+    "finished_at",
+    "outcome",
+    "iterations",
+    "guardrail_runs",
+    "hook_denials",
+    "fix_rounds",
+    "open_items"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "path"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "path": { "type": "string", "minLength": 1 }
+      }
+    },
+    "branch": { "type": "string", "minLength": 1 },
+    "base_branch": { "type": "string", "minLength": 1 },
+    "started_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": "string", "format": "date-time" },
+    "outcome": { "enum": ["handed-off", "ready-for-human"] },
+    "reason": { "type": "string", "minLength": 1 },
+    "iterations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "agent", "model", "completion_signal", "commits"],
+        "properties": {
+          "role": { "enum": ["implementer", "reviewer"] },
+          "fix_round": { "type": "integer", "minimum": 1 },
+          "agent": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "minLength": 1 },
+          "completion_signal": { "type": "boolean" },
+          "commits": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" } },
+          "log_file": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "guardrail_runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["layer", "status", "exit_code", "findings", "after"],
+        "properties": {
+          "layer": { "enum": ["turbo", "repo"] },
+          "status": { "enum": ["pass", "fail", "error"] },
+          "exit_code": { "type": "integer" },
+          "summary": { "type": "object" },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["rule_id", "severity", "message"],
+              "properties": {
+                "rule_id": { "type": "string", "minLength": 1 },
+                "severity": { "type": "string", "minLength": 1 },
+                "message": { "type": "string" }
+              }
+            }
+          },
+          "error": { "type": "string" },
+          "after": { "enum": ["implementer", "reviewer", "fix"] },
+          "fix_round": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["parsed", "findings"],
+      "properties": {
+        "parsed": { "type": "boolean" },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["review", "message"],
+            "properties": {
+              "review": { "type": "string", "minLength": 1 },
+              "severity": { "type": "string" },
+              "path": { "type": "string" },
+              "line": { "type": "integer" },
+              "message": { "type": "string", "minLength": 1 },
+              "status": { "type": "string" }
+            }
+          }
+        },
+        "output_tail": { "type": "string" }
+      }
+    },
+    "hook_denials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "tool", "rule_id", "reason", "target"],
+        "properties": {
+          "at": { "type": "string", "minLength": 1 },
+          "tool": { "type": "string" },
+          "rule_id": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string" },
+          "target": { "type": "string" }
+        }
+      }
+    },
+    "fix_rounds": { "type": "integer", "minimum": 0 },
+    "open_items": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "handoff_commit": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" },
+    "summary": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["outcome"], "properties": { "outcome": { "const": "handed-off" } } },
+      "then": { "required": ["handoff_commit", "summary"] }
+    },
+    {
+      "if": { "required": ["outcome"], "properties": { "outcome": { "const": "ready-for-human" } } },
+      "then": { "required": ["reason"], "properties": { "open_items": { "minItems": 1 } } }
+    }
+  ]
+}
