@@ -850,15 +850,22 @@ def load_config(
     config_path: Path | None = None,
     *,
     force_stdlib_yaml: bool = False,
+    config_root: Path | None = None,
 ) -> HarnessConfig:
-    """Parse, merge profiles, validate, and return a typed HarnessConfig."""
+    """Parse, merge profiles, validate, and return a typed HarnessConfig.
+
+    `config_root` is where the configuration's own files (`extends` entries, the exceptions file)
+    are resolved; it defaults to the repo root. Turbo points it at the target repo's main checkout
+    while `repo_root` is a task worktree the agent can edit.
+    """
     root = Path(repo_root).resolve()
-    main_path = resolve_config_path(root, config_path)
+    cfg_root = Path(config_root).resolve() if config_root is not None else root
+    main_path = resolve_config_path(cfg_root if config_root is not None else root, config_path)
 
     loaded_files: list[Path] = []
     merged = _load_with_extends(
         main_path,
-        root,
+        cfg_root,
         set(),
         loaded_files,
         force_stdlib_yaml=force_stdlib_yaml,
@@ -879,13 +886,13 @@ def load_config(
     layer4_raw = _dict_section(merged, "layer4_prose")
 
     exceptions_rel = layer4_raw.get("exceptions_file", "harness/project/exceptions.yaml")
-    exceptions_path = (root / exceptions_rel).resolve() if isinstance(exceptions_rel, str) else None
+    exceptions_path = (cfg_root / exceptions_rel).resolve() if isinstance(exceptions_rel, str) else None
     exceptions: tuple[ExceptionRecord, ...] = ()
     if exceptions_path is not None and exceptions_path.is_file():
         exceptions = load_exceptions(exceptions_path, force_stdlib_yaml=force_stdlib_yaml)
         loaded_files.append(exceptions_path)
 
-    source_sha = compute_config_hash(loaded_files, root)
+    source_sha = compute_config_hash(loaded_files, cfg_root)
 
     ci_provider = hooks_raw.get("ci_provider", "github")
     if not isinstance(ci_provider, str) or not ci_provider.strip():
@@ -932,7 +939,7 @@ def load_config(
                 ci_provider=ci_provider,
             ),
             exceptions=exceptions,
-            source_path=normalize_posix_path(main_path, root),
+            source_path=normalize_posix_path(main_path, cfg_root),
             source_sha256=source_sha,
             raw=merged,
         )

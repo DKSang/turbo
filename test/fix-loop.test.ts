@@ -134,7 +134,7 @@ describe("outcome notes under ## Comments", () => {
 
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task.match(/## Comments/g)).toHaveLength(1);
-    expect(task).toMatch(/## Comments\n\n- \d{4}-\d{2}-\d{2}: ready-for-human: still failing after 3 fix rounds: turbo guardrail failed.*Branch turbo\/greet\/01-add-greeting kept\.\n$/);
+    expect(task).toMatch(/## Comments\n\n- \d{4}-\d{2}-\d{2}: ready-for-human: still failing after 3 fix rounds: guardrail failed: turbo layer.*Branch turbo\/greet\/01-add-greeting kept\.\n$/);
   });
 });
 

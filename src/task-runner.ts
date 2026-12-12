@@ -3,7 +3,7 @@ import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
-import { runGuardrails, type GuardrailResult } from "./guardrail.js";
+import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { fixPrompt, implementerPrompt } from "./prompts.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
@@ -32,14 +32,17 @@ export const taskBranch = (task: Task): string =>
 /** Fix rounds a task gets in total, whichever agent's commit failed the guardrails. */
 export const MAX_FIX_ROUNDS = 3;
 
-const describeGuardrail = (g: GuardrailResult): string => {
-  if (g.status === "error") return `guardrail error: ${g.error ?? "unknown"}`;
+const describeLayer = (g: GuardrailResult): string => {
+  if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;
   const rules = [...new Set(g.findings.filter((f) => !f.waived_by).map((f) => f.rule_id))].slice(0, 5).join(", ");
-  return `${g.layer} guardrail failed: ${g.summary?.errors ?? 0} error(s)${rules ? ` (${rules})` : ""}`;
+  return `${g.layer} layer ${g.summary?.errors ?? 0} error(s)${rules ? ` (${rules})` : ""}`;
 };
 
-const describeGate = (results: GuardrailResult[]): string =>
-  results.filter((g) => g.status !== "pass").map(describeGuardrail).join("; ");
+/** One line naming every layer that did not pass. */
+const describeGuardrails = (results: GuardrailResult[]): string => {
+  const bad = results.filter((g) => g.status !== "pass");
+  return `guardrail ${bad.every((g) => g.status === "error") ? "error" : "failed"}: ${bad.map(describeLayer).join("; ")}`;
+};
 
 /** What the gate-and-fix loop works on: one task's sandbox, its record and its safety session. */
 interface Build {
@@ -86,15 +89,15 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
  */
 async function gateAndFix(b: Build, after: "implementer" | "fix"): Promise<string | undefined> {
   const gate = async (stage: "implementer" | "fix") => {
-    const results = await runGuardrails(b.sandbox.worktreePath);
+    const results = await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot });
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;
   };
   let results = await gate(after);
-  while (results.some((g) => g.status !== "pass")) {
+  while (!guardrailsPassed(results)) {
     // An engine error has no findings to hand back: a fix round cannot help.
-    if (results.some((g) => g.status === "error")) return describeGate(results);
-    if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGate(results)}`;
+    if (results.some((g) => g.status === "error")) return describeGuardrails(results);
+    if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
     const round = ++b.record.fix_rounds;
     const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS), round);
     if (problem) return problem;
@@ -103,7 +106,7 @@ async function gateAndFix(b: Build, after: "implementer" | "fix"): Promise<strin
   return undefined;
 }
 
-/** Run one task: Implementer in its own worktree, then the Turbo guardrail. Never throws for a task failure. */
+/** Run one task: Implementer in its own worktree, then the Turbo guardrail and the repo guardrail. Never throws for a task failure. */
 export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResult> {
   const branch = taskBranch(task);
   const startedAt = new Date();

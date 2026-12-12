@@ -17,14 +17,16 @@ export interface Finding {
   [key: string]: unknown;
 }
 
+/** The two layers of the guardrail: Turbo's own, then the target repo's. */
+export type GuardrailLayer = "turbo" | "repo";
+
 export interface GuardrailResult {
-  /** Which layer ran: Turbo's own guardrail today; the repo's layer comes later. */
-  layer: "turbo";
+  layer: GuardrailLayer;
   status: "pass" | "fail" | "error";
   exit_code: number;
   summary?: { errors: number; warnings: number; info: number; waived: number; checks_run: number; checks_skipped: number };
   findings: Finding[];
-  /** Set when the engine itself failed (exit 2, no JSON). */
+  /** Set when the engine itself failed (exit 2, no JSON), for example when the repo's configuration was rejected. */
   error?: string;
 }
 
@@ -42,18 +44,22 @@ export function turboRoot(): string {
 export interface GuardrailOptions {
   /** Python executable; defaults to `$TURBO_PYTHON` or `python`. */
   python?: string;
+  /**
+   * The target repo's main checkout. Its guardrail configuration and declared exceptions are read from here, never
+   * from the task worktree (which the agent can edit). Without it only the Turbo layer runs, with no repo exceptions.
+   */
+  repoRoot?: string;
 }
 
-/** Run Turbo's guardrail engine (JSON CLI, fast mode) against a worktree. */
-export async function runGuardrail(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult> {
+/** The target repo's own guardrail configuration file in its main checkout, if it has one. */
+export function repoGuardrailConfig(repoRoot: string): string | undefined {
+  return ["harness.yaml", "harness.yml", "harness.json"].map((n) => path.join(repoRoot, n)).find((p) => existsSync(p));
+}
+
+async function runEngine(layer: GuardrailLayer, worktreePath: string, extraArgs: string[], options: GuardrailOptions): Promise<GuardrailResult> {
   const root = turboRoot();
   const python = options.python ?? process.env.TURBO_PYTHON ?? "python";
-  const args = [
-    path.join(root, "harness", "cli.py"),
-    "--repo-root", worktreePath,
-    "check", "--fast", "--format", "json",
-    "--config", path.join(root, "guardrail", "turbo-layer.yaml"),
-  ];
+  const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...extraArgs];
   let stdout = "";
   let stderr = "";
   let exitCode = 0;
@@ -61,22 +67,45 @@ export async function runGuardrail(worktreePath: string, options: GuardrailOptio
     ({ stdout } = await execFileAsync(python, args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } }));
   } catch (e) {
     const err = e as { code?: unknown; stdout?: string; stderr?: string; message: string };
-    if (typeof err.code !== "number") return { layer: "turbo", status: "error", exit_code: -1, findings: [], error: err.message };
+    if (typeof err.code !== "number") return { layer, status: "error", exit_code: -1, findings: [], error: err.message };
     ({ stdout = "", stderr = "" } = err);
     exitCode = err.code;
   }
   try {
     const json = JSON.parse(stdout) as { status: "pass" | "fail"; exit_code: number; summary: GuardrailResult["summary"]; findings: Finding[] };
-    return { layer: "turbo", status: json.status, exit_code: json.exit_code, summary: json.summary, findings: json.findings };
+    return { layer, status: json.status, exit_code: json.exit_code, summary: json.summary, findings: json.findings };
   } catch {
-    return { layer: "turbo", status: "error", exit_code: exitCode, findings: [], error: stderr.trim() || "guardrail engine produced no JSON" };
+    return { layer, status: "error", exit_code: exitCode, findings: [], error: stderr.trim() || "guardrail engine produced no JSON" };
   }
 }
 
 /**
- * Run every guardrail layer against a worktree. The gate passes only when every returned result passes, so a
- * further layer is one more entry in this list.
+ * Run Turbo's guardrail layer against a worktree. Its configuration is Turbo's own and its files resolve against
+ * Turbo, so nothing in the worktree can waive a finding. When `repoRoot` has a guardrail configuration, the
+ * exceptions it declares also apply here (a repo can waive specific rules, never switch the layer off).
  */
-export async function runGuardrails(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult[]> {
-  return [await runGuardrail(worktreePath, options)];
+export async function runGuardrail(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult> {
+  const root = turboRoot();
+  const repoConfig = options.repoRoot ? repoGuardrailConfig(options.repoRoot) : undefined;
+  return runEngine(
+    "turbo",
+    worktreePath,
+    ["--config", path.join(root, "guardrail", "turbo-layer.yaml"), "--config-root", root, ...(repoConfig ? ["--repo-config", repoConfig] : [])],
+    options,
+  );
 }
+
+/** Run the target repo's own guardrail layer on the same engine; undefined when the repo has no guardrail configuration. */
+export async function runRepoGuardrail(worktreePath: string, repoRoot: string, options: GuardrailOptions = {}): Promise<GuardrailResult | undefined> {
+  const config = repoGuardrailConfig(repoRoot);
+  if (!config) return undefined;
+  return runEngine("repo", worktreePath, ["--config", config, "--config-root", repoRoot, "--repo-config", config], options);
+}
+
+/** Both layers, in order: `[turbo]` when there is no `repoRoot` or the repo has no guardrail configuration of its own, else `[turbo, repo]`. All must pass. */
+export async function runGuardrails(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult[]> {
+  const [turbo, repo] = await Promise.all([runGuardrail(worktreePath, options), options.repoRoot ? runRepoGuardrail(worktreePath, options.repoRoot, options) : undefined]);
+  return repo ? [turbo, repo] : [turbo];
+}
+
+export const guardrailsPassed = (results: GuardrailResult[]): boolean => results.every((r) => r.status === "pass");

@@ -20,6 +20,7 @@ from harness.core.config import (
     load_config,
 )
 from harness.core.runner import HarnessRunnerError, run_checks
+from harness.core.turbo_layers import load_repo_config, with_repo_exceptions
 from harness.core.schema import (
     RiskTier,
     SchemaValidationError,
@@ -228,6 +229,20 @@ def _configure_check_parser(parser: argparse.ArgumentParser) -> None:
         help="Repository root directory override.",
     )
     parser.add_argument(
+        "--config-root",
+        default=None,
+        metavar="DIR",
+        help="Directory the configuration's own files (extends, exceptions file) resolve against "
+        "(default: the repo root).",
+    )
+    parser.add_argument(
+        "--repo-config",
+        default=None,
+        metavar="PATH",
+        help="A target repo's guardrail configuration. Validated so it cannot switch off a Turbo "
+        "layer, and the exceptions it declares apply to this run too (two-layer guardrail).",
+    )
+    parser.add_argument(
         "--compile-policy",
         default=None,
         metavar="PATH",
@@ -239,7 +254,13 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
     effective_root = _resolve_repo_root(args.check_repo_root) if args.check_repo_root else repo_root
     config_path = Path(args.config) if args.config else None
 
-    config = load_config(effective_root, config_path=config_path)
+    config = load_config(
+        effective_root,
+        config_path=config_path,
+        config_root=Path(args.config_root) if args.config_root else None,
+    )
+    if args.repo_config:
+        config = with_repo_exceptions(config, load_repo_config(Path(args.repo_config).resolve()))
 
     if args.compile_policy:
         out_path = Path(args.compile_policy)

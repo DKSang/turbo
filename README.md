@@ -59,6 +59,17 @@ kills every process that started below it and is still running. This works while
 unbroken; a child orphaned by an agent that already exited is not found. Tasks run one at a time, so nothing else of
 Turbo's is running at that point.
 
+## Two-layer guardrail
+
+After the Implementer finishes, the guardrail runs twice on the same engine, and both layers must pass for a task to be
+handed off. Layer one is Turbo's own (`guardrail/turbo-layer.yaml`). Layer two is the target repo's own `harness.yaml`
+rules, read from the target's main checkout (never from the task worktree, which the agent can edit); a target without a
+`harness.yaml` runs layer one only. Exceptions the target declares (`layer4_prose.exceptions_file`, default
+`harness/project/exceptions.yaml`) apply to both layers, so a recorded waiver suppresses the matching Turbo-layer finding.
+A target cannot switch a Turbo layer off wholesale: an exception with `rule_id: "*"` (or any glob) and `enabled: false`
+on a section the Turbo layer enforces are rejected with an error, and the task goes to `ready-for-human`. Each layer's
+result is a separate entry under `guardrail_runs` in the evidence record (`layer`: `turbo` or `repo`).
+
 Run the engine against a target repo:
 
 ```
