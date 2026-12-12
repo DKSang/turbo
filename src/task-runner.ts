@@ -5,6 +5,7 @@ import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
+import { withRepoLock } from "./lock.js";
 import { fixPrompt, implementerPrompt } from "./prompts.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
@@ -130,7 +131,8 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   let reason: string | undefined;
   let session: SafetySession | undefined;
   try {
-    const sandbox = await createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot });
+    // Parallel tasks share the target's .git: worktrees are created and removed one at a time.
+    const sandbox = await withRepoLock(ctx.repoRoot, () => createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot }));
     try {
       // No agent starts without the safety hooks: if the policy cannot be compiled, the task fails here.
       session = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
@@ -140,7 +142,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");
     } finally {
-      await sandbox.close();
+      await withRepoLock(ctx.repoRoot, () => sandbox.close());
     }
   } catch (e) {
     const message = (e as Error).message.split(/\r?\n/)[0]!;

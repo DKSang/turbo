@@ -1,4 +1,6 @@
-import { execFile } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -20,14 +22,14 @@ async function snapshot(): Promise<Map<number, number>> {
   return tree;
 }
 
-/** Every process below `root`, children and grandchildren alike, as long as the chain of parents is unbroken. */
-async function descendantsOf(root: number): Promise<Set<number>> {
+/** Every process below the given roots, children and grandchildren alike, as long as the chain of parents is unbroken. */
+async function descendantsOf(roots: Set<number>): Promise<Set<number>> {
   const tree = await snapshot();
   const found = new Set<number>();
   for (let grew = true; grew; ) {
     grew = false;
     for (const [pid, parent] of tree) {
-      if (!found.has(pid) && (parent === root || found.has(parent))) {
+      if (!found.has(pid) && (roots.has(parent) || found.has(parent))) {
         found.add(pid);
         grew = true;
       }
@@ -51,18 +53,51 @@ async function killAll(pids: number[]): Promise<void> {
   }
 }
 
+/** The processes started (and still running) inside the `reapAgentProcesses` call whose async context we are in. */
+const scope = new AsyncLocalStorage<Set<number>>();
+let tracking = false;
+
 /**
- * Run `fn` (an agent run), then kill every process it started that is still running, however `fn` ended.
- * Sandcastle 0.19.0 leaves the agent and its children alive after an idle timeout or an abort (upstream issue
- * #766). Only processes that are new descendants of this process are killed; the ones that existed before are
- * left alone. Tasks run one at a time, so everything new below Turbo belongs to this agent run.
+ * Sandcastle starts every agent with `child_process.spawn` from inside the task's own async call chain, so a
+ * wrapper around `spawn` can tell which task started which process, even with several tasks running at once.
+ * A process is dropped from its scope when it exits, so a reused pid is never mistaken for one of ours.
+ */
+function trackSpawns(): void {
+  if (tracking) return;
+  tracking = true;
+  const original = childProcess.spawn;
+  (childProcess as { spawn: unknown }).spawn = function (this: unknown, ...args: unknown[]) {
+    const child = (original as (...a: unknown[]) => ReturnType<typeof original>).apply(this, args);
+    const pids = scope.getStore();
+    if (pids && child.pid !== undefined) {
+      const pid = child.pid;
+      pids.add(pid);
+      child.once("exit", () => pids.delete(pid));
+    }
+    return child;
+  };
+  // Sandcastle imports `spawn` by name: make its binding see the wrapper.
+  syncBuiltinESMExports();
+}
+
+/**
+ * Run `fn` (one agent run, or one task's whole run), then kill every process that `fn` itself started and that is
+ * still running, with everything below it, however `fn` ended. Sandcastle 0.19.0 leaves the agent and its children
+ * alive after an idle timeout or an abort (upstream issue #766).
+ *
+ * Only the processes started inside this call's own async context are killed, so it is safe with several tasks
+ * running at once: a sibling task's agent is never touched, whatever else is running below Turbo. A child orphaned
+ * by an agent that already exited is not found.
  */
 export async function reapAgentProcesses<T>(fn: () => Promise<T>): Promise<T> {
-  const before = await descendantsOf(process.pid);
+  trackSpawns();
+  const started = new Set<number>();
   try {
-    return await fn();
+    return await scope.run(started, fn);
   } finally {
-    const leftover = [...(await descendantsOf(process.pid))].filter((pid) => !before.has(pid));
-    await killAll(leftover);
+    if (started.size > 0) {
+      const roots = new Set(started);
+      await killAll([...roots, ...(await descendantsOf(roots))]);
+    }
   }
 }
