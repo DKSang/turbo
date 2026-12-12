@@ -1204,6 +1204,7 @@ class TestTicket10HardeningRegressions(unittest.TestCase):
 
         allowed_exact = {
             "evidence/schema/evidence-entry.schema.json",
+            "evidence/schema/task-run-record.schema.json",
             "harness/README.md",
             "harness/VERSION",
             "harness/__init__.py",
