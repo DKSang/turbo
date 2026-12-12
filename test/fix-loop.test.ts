@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runTurbo } from "../src/turbo.js";
-import { fakeAgent, fakeAgentUnderHooks, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
+import { fakeAgent, fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -16,7 +16,7 @@ async function turbo(repo: TargetRepo, script: (call: FakeInvocation) => FakeAge
   const lines: string[] = [];
   const result = await runTurbo({
     targetRepo: repo.root,
-    agents: { implementer: { provider: fakeAgent(script), name: "fake", model: "fake-model" } },
+    agents: fakeAgents(fakeAgent(script)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
   });
@@ -44,7 +44,7 @@ describe("the fix loop", () => {
     expect(record.outcome).toBe("handed-off");
     expect(record.fix_rounds).toBe(1);
     expect(record.guardrail_runs.map((g: { status: string }) => g.status)).toEqual(["fail", "pass"]);
-    expect(record.iterations.map((i: { role: string }) => i.role)).toEqual(["implementer", "implementer"]);
+    expect(record.iterations.map((i: { role: string }) => i.role)).toEqual(["implementer", "implementer", "reviewer"]);
   });
 
   it("gives up after exactly three fix rounds when the Implementer never fixes it, keeping the branch", async () => {
@@ -147,17 +147,13 @@ describe("task status belongs to Turbo", () => {
     const toolLogTo = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-tools-"))), "tools.jsonl");
     const result = await runTurbo({
       targetRepo: repo.root,
-      agents: {
-        implementer: {
-          provider: fakeAgentUnderHooks({
-            writes: BAD,
-            toolLogTo,
-            toolCalls: [{ tool_name: "Write", tool_input: { file_path: HOST_TASK(repo), content: "**Status:** handed-off\n" } }],
-          }),
-          name: "fake",
-          model: "fake-model",
-        },
-      },
+      agents: fakeAgents(
+        fakeAgentUnderHooks({
+          writes: BAD,
+          toolLogTo,
+          toolCalls: [{ tool_name: "Write", tool_input: { file_path: HOST_TASK(repo), content: "**Status:** handed-off\n" } }],
+        }),
+      ),
       out: (l) => lines.push(l),
       idleTimeoutSeconds: 60,
     });

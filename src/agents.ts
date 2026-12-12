@@ -16,18 +16,28 @@ export const providerFor = (agent: AgentConfig, session: SafetySession): AgentPr
 
 export interface Agents {
   implementer: AgentConfig;
+  reviewer: AgentConfig;
 }
 
 export const COMPLETION_SIGNAL = "<promise>COMPLETE</promise>";
 
-/** Default agents: Claude Code, always in auto permission mode, always with the session's safety hooks. */
+/**
+ * Default agents: Claude Code, always in auto permission mode, always with the session's safety hooks. Neither role
+ * captures or resumes a session, so every invocation (the Reviewer's included) starts in a fresh context.
+ */
 export function defaultAgents(): Agents {
-  const model = "claude-sonnet-5-5";
+  const implementerModel = "claude-sonnet-5-5";
+  const reviewerModel = "claude-opus-5-5";
   return {
     implementer: {
-      provider: (session) => claudeCode(model, { effort: "high", permissionMode: "auto", captureSessions: false, config: session.settings }),
+      provider: (session) => claudeCode(implementerModel, { effort: "high", permissionMode: "auto", captureSessions: false, config: session.settings }),
       name: "claude-code",
-      model,
+      model: implementerModel,
+    },
+    reviewer: {
+      provider: (session) => claudeCode(reviewerModel, { effort: "medium", permissionMode: "auto", captureSessions: false, config: session.settings }),
+      name: "claude-code",
+      model: reviewerModel,
     },
   };
 }

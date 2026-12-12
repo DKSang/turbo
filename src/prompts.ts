@@ -1,5 +1,6 @@
 import { COMPLETION_SIGNAL } from "./agents.js";
 import type { GuardrailResult } from "./guardrail.js";
+import { FINDINGS_CLOSE, FINDINGS_OPEN } from "./review.js";
 import type { Task } from "./task-source.js";
 
 /**
@@ -57,6 +58,35 @@ export function fixPrompt(task: Task, results: GuardrailResult[], round: number,
     "----- GUARDRAIL FINDINGS -----",
     blocks.join("\n\n"),
     "----- END GUARDRAIL FINDINGS -----",
+    "",
+    `Task: ${task.title}`,
+    "",
+    "----- TASK -----",
+    task.text,
+    "----- END TASK -----",
+  ].join("\n");
+}
+
+/**
+ * Reviewer prompt: a separate Claude Code invocation in a fresh context on the same worktree. Runs the Standards-and-Spec
+ * review, then the correctness review with fixing, commits its fixes, and reports its findings in a parseable block.
+ * Plain text only (no shell expressions), like the other prompts.
+ */
+export function reviewerPrompt(task: Task, baseBranch: string): string {
+  return [
+    "You are the Reviewer for one task in this repository. A different agent implemented the task and its work is committed on the current branch. You review that work; you are not the one who wrote it.",
+    "",
+    "Do these steps in order:",
+    "1. Read this repository's own instructions where they exist: AGENTS.md, CLAUDE.md, GLOSSARY.md and the decisions in docs/adr/.",
+    `2. Standards-and-Spec review: invoke the skill mattpocock-skills:code-review with the Skill tool. The changes to review are the commits on the current branch since branch ${baseBranch} (the range ${baseBranch}...HEAD). It checks them against this repository's documented standards and against the task below, which is the spec.`,
+    `3. Correctness review with fixing: invoke the skill code-review with the Skill tool, typed as code-review medium --fix (arguments: medium --fix), on the same commits (the range ${baseBranch}...HEAD). It finds correctness bugs and applies the fixes.`,
+    "4. Fix what the reviews found, within the scope of the task. Commit all of your fixes to the current branch in one or more commits. Leave nothing uncommitted. Do not switch branches, push, or open a pull request. If the work needs no fixes, make no commit.",
+    "",
+    "Rules:",
+    "- Do not look for or edit the task file or any .scratch folder; the task is given below in full.",
+    "- Do not weaken, disable or work around the guardrails or this repository's rules to make a finding go away.",
+    `- Before your final message, write one block listing every finding of both reviews, starting with the line ${FINDINGS_OPEN} and ending with the line ${FINDINGS_CLOSE}. Between them put only JSON of this shape: {"findings": [{"review": "standards-and-spec", "severity": "error", "path": "src/example.ts", "line": 12, "message": "what is wrong", "status": "fixed"}]}. The review field is "standards-and-spec" or "correctness". The status field is "fixed" when you fixed and committed it, or "open" when you left it for a human. Use an empty findings list when there are none.`,
+    `- End your final message with ${COMPLETION_SIGNAL}`,
     "",
     `Task: ${task.title}`,
     "",

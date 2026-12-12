@@ -63,6 +63,6 @@ if (spec.hang) {
 if (spec.stderr) process.stderr.write(spec.stderr + "\n");
 if (spec.exitCode) process.exit(spec.exitCode);
 
-const text = spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>";
+const text = (spec.text ? spec.text + "\n" : "") + (spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>");
 process.stdout.write(JSON.stringify({ type: "text", text }) + "\n");
 process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");

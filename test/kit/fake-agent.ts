@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentProvider } from "@ai-hero/sandcastle";
+import type { Agents } from "../../src/agents.js";
 import type { SafetySession } from "../../src/hooks.js";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agent-script.mjs");
@@ -31,6 +32,8 @@ export interface FakeAgentSpec {
   toolLogTo?: string;
   /** Files written straight to disk, by absolute path and without the hook: an agent that bypasses its tools. */
   rawWrites?: Record<string, string>;
+  /** Extra text emitted before the completion signal (for example a Reviewer's findings block). */
+  text?: string;
   /** After its other work: say nothing and never exit, with a child process left running. Writes [agent pid, child pid] to `pidsTo`. */
   hang?: { pidsTo: string };
 }
@@ -74,3 +77,12 @@ export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeA
 
 /** Like `fakeAgent`, but receives the session's safety settings the way Claude Code would, so its tool calls hit the real hook. */
 export const fakeAgentUnderHooks = (spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}) => (session: SafetySession): AgentProvider => fakeAgent(spec, session.settings);
+
+/** The agents of a run: the given Implementer provider plus a Reviewer (by default one that finds nothing and commits nothing). */
+export const fakeAgents = (
+  implementer: AgentProvider | ((session: SafetySession) => AgentProvider),
+  reviewer: AgentProvider | ((session: SafetySession) => AgentProvider) = fakeAgent({}),
+): Agents => ({
+  implementer: { provider: implementer, name: "fake", model: "fake-model" },
+  reviewer: { provider: reviewer, name: "fake-reviewer", model: "fake-reviewer-model" },
+});
