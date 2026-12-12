@@ -31,6 +31,8 @@ export interface FakeAgentSpec {
   toolLogTo?: string;
   /** Files written straight to disk, by absolute path and without the hook: an agent that bypasses its tools. */
   rawWrites?: Record<string, string>;
+  /** After its other work: say nothing and never exit, with a child process left running. Writes [agent pid, child pid] to `pidsTo`. */
+  hang?: { pidsTo: string };
 }
 
 /** Which invocation this is (0 for the first) and the prompt it was given. */

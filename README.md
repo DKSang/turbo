@@ -49,6 +49,16 @@ naming a Customer Fabric workspace. A target repo lists those under `turbo.custo
 `harness.yaml`; Lab workspaces are not listed and stay allowed. A missing, corrupt or tampered policy, or any error in
 the hook, blocks (exit 2). Each denial is appended to the task's evidence record under `hook_denials`.
 
+## Real Claude Code on Windows
+
+The Implementer is Claude Code (`claude-sonnet-5-5`, effort `high`, `auto` permission mode). Sandcastle starts the npm
+`claude.cmd` shim itself; the prompt goes in on stdin, so multi-line task text survives the shim. An agent that prints
+nothing for `idleTimeoutSeconds` (default 900) fails its task (`ready-for-human`, reason "Agent idle for N seconds").
+Sandcastle 0.19.0 leaves the agent and its children running after that (upstream issue #766), so when a task ends Turbo
+kills every process that started below it and is still running. This works while the chain of parent processes is
+unbroken; a child orphaned by an agent that already exited is not found. Tasks run one at a time, so nothing else of
+Turbo's is running at that point.
+
 Run the engine against a target repo:
 
 ```
