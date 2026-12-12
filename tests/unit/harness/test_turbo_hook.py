@@ -251,6 +251,8 @@ class TestFailClosed(SessionCase):
 class TestLegacyHookSubcommand(unittest.TestCase):
     def test_an_uncaught_exception_exits_two_not_one(self) -> None:
         import argparse
+        import contextlib
+        import io
 
         from harness.core import hook_runtime
 
@@ -258,8 +260,10 @@ class TestLegacyHookSubcommand(unittest.TestCase):
         parser = argparse.ArgumentParser()
         sub.configure_parser(parser)
         args = parser.parse_args(["--agent", "claude", "--event", "pre-tool-use"])
-        with patch.object(hook_runtime, "evaluate_hook_request", side_effect=RuntimeError("boom")):
+        stderr = io.StringIO()
+        with patch.object(hook_runtime, "evaluate_hook_request", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(stderr), patch("sys.stdin", io.StringIO("")):
             self.assertEqual(sub.run(args, ENGINE_ROOT), 2)
+        self.assertIn("boom", stderr.getvalue())
 
 
 class TestAsAScript(SessionCase):
