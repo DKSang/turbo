@@ -1,0 +1,69 @@
+# Turbo
+
+Turbo is a software factory that turns ready-to-build tasks in a target repo into handoff branches a human can open a PR from. It is built on Sandcastle.
+
+## Language
+
+### The factory
+
+**Turbo**:
+The software factory as a whole: everything from picking up a task to leaving a handoff branch.
+_Avoid_: Harness (on its own), pipeline, bot
+
+**Target repo**:
+A repository Turbo works on. It is separate from Turbo's own repository.
+_Avoid_: Project, workspace, host repo
+
+**Build loop**:
+The loop that takes a task, runs agent iterations against it, checks the result with the guardrails, and ends in a handoff branch.
+_Avoid_: Ralph loop, run
+
+### Work
+
+**Task**:
+One unit of work in a target repo, written as a markdown issue labelled `ready-for-agent`.
+_Avoid_: Ticket, job, story
+
+**Iteration**:
+One invocation of an agent in a fresh context, working on one task.
+_Avoid_: Run, loop, attempt
+
+**Agent**:
+The coding CLI that Turbo drives in an iteration, for example Claude Code or Antigravity.
+_Avoid_: Bot, worker, Ralph
+
+**Handoff branch**:
+The branch Turbo leaves for one task: the agent's commits, the guardrail results, and an evidence record. A human opens the PR from it.
+_Avoid_: PR, feature branch, output branch
+
+### Agent roles
+
+**Orchestrator**:
+The agent role that reads the ready tasks and decides which of them may run in parallel and which must wait.
+_Avoid_: Planner, scheduler, manager
+
+**Implementer**:
+The agent role that writes the code for one task.
+_Avoid_: Coder, builder, worker
+
+**Reviewer**:
+The agent role that judges an implementer's diff in a separate, fresh context, against the target repo's standards, against what the task asked for, and for correctness bugs, then commits its own fixes to the handoff branch. It is never the agent that wrote the code under review.
+_Avoid_: Self-review, checker, judge
+
+### Verification
+
+**Guardrail harness**:
+The layered set of deterministic checks (architecture, static, verify, governance) that decides whether a handoff branch is acceptable.
+_Avoid_: Harness (on its own), linter, CI
+
+**Turbo guardrail**:
+The guardrail harness that ships with Turbo and runs on every target repo.
+_Avoid_: Default harness, base harness
+
+**Repo guardrail**:
+A target repo's own guardrail rules and declared exceptions, run by Turbo's guardrail engine as a second layer after the Turbo guardrail. Both layers must pass. The target repo holds configuration only, never its own copy of the engine.
+_Avoid_: Local harness, project harness
+
+**Evidence record**:
+The written account of one task: what the agents did, which checks ran with what result, and what is left open. It is kept on the developer's machine, outside the handoff branch, and summarised in the branch's final commit message.
+_Avoid_: Report, log, summary
