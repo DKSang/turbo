@@ -16,18 +16,26 @@ export const providerFor = (agent: AgentConfig, session: SafetySession): AgentPr
 
 export interface Agents {
   implementer: AgentConfig;
+  /** Needed when more than one task is ready. */
+  orchestrator?: AgentConfig;
 }
 
 export const COMPLETION_SIGNAL = "<promise>COMPLETE</promise>";
 
-/** Default agents: Claude Code, always in auto permission mode, always with the session's safety hooks. */
+/** Default agents: Claude Code (Sonnet 5.5 builds, Opus 5.5 orchestrates), always in auto permission mode, always with the session's safety hooks. */
 export function defaultAgents(): Agents {
   const model = "claude-sonnet-5-5";
+  const orchestratorModel = "claude-opus-5-5";
   return {
     implementer: {
       provider: (session) => claudeCode(model, { effort: "high", permissionMode: "auto", captureSessions: false, config: session.settings }),
       name: "claude-code",
       model,
+    },
+    orchestrator: {
+      provider: (session) => claudeCode(orchestratorModel, { effort: "medium", permissionMode: "auto", captureSessions: false, config: session.settings }),
+      name: "claude-code",
+      model: orchestratorModel,
     },
   };
 }

@@ -1,10 +1,11 @@
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
-import { createRunFolder } from "./evidence.js";
+import { createRunFolder, writeOrchestratorRecord } from "./evidence.js";
+import { orchestrate } from "./orchestrator.js";
 import { reapAgentProcesses } from "./process-tree.js";
 import { ensureExcluded, inspectTarget, PreflightError } from "./target-repo.js";
 import { runTask, type TaskResult } from "./task-runner.js";
-import { loadTasks, selectReady } from "./task-source.js";
+import { loadTasks, resolveBlockers, selectReady, type Task } from "./task-source.js";
 
 export interface TurboOptions {
   targetRepo: string;
@@ -14,13 +15,39 @@ export interface TurboOptions {
   idleTimeoutSeconds?: number;
 }
 
-export interface TurboResult {
-  /** 0: nothing failed. 1: refused to start. 2: at least one task went to ready-for-human. */
-  exitCode: 0 | 1 | 2;
-  results: TaskResult[];
+export interface HeldBack {
+  task: Task;
+  /** Why Turbo did not start it. Its status stays `ready-for-agent`, so the next run picks it up again. */
+  reason: string;
 }
 
-/** Start Turbo on a target repo: pick the `ready-for-agent` tasks and run each one. */
+export interface TurboResult {
+  /** 0: nothing failed. 1: refused to start. 2: at least one task went to ready-for-human or was held back. */
+  exitCode: 0 | 1 | 2;
+  /** Every task that ran, in plan order. */
+  results: TaskResult[];
+  /** Tasks not started because a prerequisite failed. */
+  heldBack: HeldBack[];
+}
+
+/** Where a task that ran after its prerequisite forks from, or why it must not start. */
+function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>): { heldBack: string } | { baseBranch?: string } {
+  const built: TaskResult[] = [];
+  for (const blocker of resolveBlockers(task, all)) {
+    const outcome = done.get(blocker.id);
+    if (outcome && "reason" in outcome && !("outcome" in outcome)) return { heldBack: `prerequisite ${blocker.id} was held back` };
+    if (outcome && "outcome" in outcome) {
+      if (outcome.outcome !== "handed-off") return { heldBack: `prerequisite ${blocker.id} failed (${outcome.outcome})` };
+      built.push(outcome);
+    } else if (blocker.status === "ready-for-human") {
+      return { heldBack: `prerequisite ${blocker.id} is ready-for-human` };
+    }
+  }
+  if (built.length > 1) return { heldBack: `it has several prerequisites built in this run (${built.map((r) => r.task.id).join(", ")}) and Turbo cannot build on more than one` };
+  return built[0] ? { baseBranch: built[0].branch } : {};
+}
+
+/** Start Turbo on a target repo: pick the `ready-for-agent` tasks, let the Orchestrator plan them, and run them. */
 export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
   const out = options.out ?? ((l: string) => console.log(l));
   try {
@@ -30,31 +57,65 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     const ready = selectReady(tasks);
     if (ready.length === 0) {
       out(`No ready-for-agent tasks in ${target.root} (${tasks.length} task file(s) found). Nothing to do.`);
-      return { exitCode: 0, results: [] };
+      return { exitCode: 0, results: [], heldBack: [] };
     }
 
     await ensureExcluded(target.root, [".sandcastle/", ".turbo/"]);
     const run = createRunFolder(target.root);
     const agents = options.agents ?? defaultAgents();
-    const results: TaskResult[] = [];
-    for (const task of ready) {
-      const ctx = { repoRoot: target.root, baseBranch: target.baseBranch, run, agents, idleTimeoutSeconds: options.idleTimeoutSeconds ?? 900 };
-      // Whatever agent process the task leaves running (idle timeout, abort) is killed when the task ends.
-      results.push(await reapAgentProcesses(() => runTask(task, ctx)));
+    const idleTimeoutSeconds = options.idleTimeoutSeconds ?? 900;
+    // A malformed or missing plan stops the run here, before any task changes.
+    const { plan, record: planRecord } = await orchestrate({ agent: agents.orchestrator, ready, all: tasks, repoRoot: target.root, baseBranch: target.baseBranch, run, idleTimeoutSeconds });
+
+    const byId = new Map(ready.map((t) => [t.id, t]));
+    const done = new Map<string, TaskResult | HeldBack>();
+    const order: string[] = [];
+    for (const batch of plan.batches) {
+      const starting: { task: Task; baseBranch: string }[] = [];
+      for (const id of batch.tasks) {
+        const task = byId.get(id)!;
+        order.push(id);
+        const check = checkPrerequisites(task, tasks, done);
+        if ("heldBack" in check) done.set(id, { task, reason: check.heldBack });
+        else starting.push({ task, baseBranch: check.baseBranch ?? target.baseBranch });
+      }
+      // The tasks of a batch run in parallel; one failing does not cancel the others.
+      const settled = await Promise.allSettled(
+        starting.map(({ task, baseBranch }) => {
+          const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds };
+          // Whatever agent process this task leaves running (idle timeout, abort) is killed when it ends; no other task's.
+          return reapAgentProcesses(() => runTask(task, ctx));
+        }),
+      );
+      settled.forEach((s, i) => {
+        if (s.status === "fulfilled") done.set(starting[i]!.task.id, s.value);
+      });
+      const crashed = settled.find((s) => s.status === "rejected");
+      if (crashed) throw (crashed as PromiseRejectedResult).reason;
     }
 
+    const results = order.map((id) => done.get(id)!).filter((r): r is TaskResult => "outcome" in r);
+    const heldBack = order.map((id) => done.get(id)!).filter((r): r is HeldBack => !("outcome" in r));
+    writeOrchestratorRecord(run, { ...planRecord, held_back: heldBack.map((h) => ({ task: h.task.id, reason: h.reason })) });
+
     out(`Turbo run ${run.id} on ${target.root}`);
-    for (const r of results) {
+    for (const id of order) {
+      const r = done.get(id)!;
+      if (!("outcome" in r)) {
+        out(`${"held back".padEnd(16)} ${r.task.id}  (not started)`);
+        out(`${"".padEnd(16)} reason: ${r.reason}`);
+        continue;
+      }
       out(`${r.outcome.padEnd(16)} ${r.task.id}  ${r.branch}`);
       out(`${"".padEnd(16)} evidence: ${path.relative(target.root, r.evidencePath)}${r.reason ? `\n${"".padEnd(16)} reason: ${r.reason}` : ""}`);
     }
     const handed = results.filter((r) => r.outcome === "handed-off").length;
-    out(`${handed} handed-off, ${results.length - handed} ready-for-human`);
-    return { exitCode: handed === results.length ? 0 : 2, results };
+    out(`${handed} handed-off, ${results.length - handed} ready-for-human${heldBack.length ? `, ${heldBack.length} held back` : ""}`);
+    return { exitCode: handed === results.length && heldBack.length === 0 ? 0 : 2, results, heldBack };
   } catch (e) {
     if (e instanceof PreflightError) {
       out(`turbo: ${e.message}`);
-      return { exitCode: 1, results: [] };
+      return { exitCode: 1, results: [], heldBack: [] };
     }
     throw e;
   }

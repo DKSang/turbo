@@ -96,3 +96,22 @@ export function appendComment(task: Task, note: string, date: Date = new Date())
   text += `${eol}- ${date.toISOString().slice(0, 10)}: ${note.replace(/\s*\r?\n\s*/g, " ")}${eol}`;
   write(task, text);
 }
+
+/**
+ * The tasks a task's `Blocked by:` line names. An entry matches a task id (`feature/01-name`), a file name (`01-name`,
+ * with or without `.md`) or its number prefix (`01`, `#01`), among the tasks of the same feature. Entries that match
+ * nothing are ignored here; the Orchestrator still reads the raw line.
+ */
+export function resolveBlockers(task: Task, all: Task[]): Task[] {
+  const found = new Set<Task>();
+  for (const raw of task.blockedBy) {
+    const entry = raw.replace(/^#/, "").replace(/\.md$/, "");
+    for (const other of all) {
+      if (other === task) continue;
+      const slug = other.id.slice(other.feature.length + 1);
+      const sameFeature = other.feature === task.feature;
+      if (other.id === entry || (sameFeature && (slug === entry || slug.startsWith(`${entry}-`)))) found.add(other);
+    }
+  }
+  return [...found];
+}

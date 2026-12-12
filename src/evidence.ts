@@ -53,3 +53,32 @@ export function writeTaskRecord(folder: RunFolder, record: TaskRunRecord): strin
   writeFileSync(file, JSON.stringify(record, null, 2) + "\n");
   return file;
 }
+
+/** What the Orchestrator was asked and what it answered. Written whether or not its plan was usable. */
+export interface OrchestratorRecord {
+  schema_version: 1;
+  run_id: string;
+  /** Absent when only one task was ready and there was nothing to decide. */
+  agent?: { name: string; model: string };
+  started_at: string;
+  finished_at: string;
+  tasks: string[];
+  /** The validated plan: batches run one after another, the tasks of one batch in parallel. */
+  plan?: { batches: { tasks: string[]; reason?: string }[] };
+  /** The Orchestrator's final reply, as it printed it. */
+  reply?: string;
+  /** Why the plan could not be used. */
+  error?: string;
+  log_file?: string;
+  /** Tasks Turbo did not start because a prerequisite failed. Filled in when the run ends. */
+  held_back: { task: string; reason: string }[];
+}
+
+/** `<run>/orchestrator/plan.json`, in a sub-folder so `<run>/<task>.json` stay the only JSON files next to it. */
+export function writeOrchestratorRecord(folder: RunFolder, record: OrchestratorRecord): string {
+  const dir = path.join(folder.dir, "orchestrator");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "plan.json");
+  writeFileSync(file, JSON.stringify(record, null, 2) + "\n");
+  return file;
+}
