@@ -46,6 +46,17 @@ export interface FakeAgentSpec {
   windowTo?: string;
   /** After its other work: keep printing a line every 200 ms for this long (an agent that is busy, not silent). */
   busyMs?: number;
+  /** Claude Code's `result` event fields: token usage, turn count and estimated cost. Without it the agent reports no usage. */
+  usage?: FakeUsage;
+}
+
+export interface FakeUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  turns: number;
+  totalCostUsd: number;
 }
 
 /** Which invocation this is (0 for the first) and the prompt it was given. */

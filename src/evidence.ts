@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Finding, GuardrailLayer, GuardrailResult } from "./guardrail.js";
 import type { HookDenial } from "./hooks.js";
 import type { ReviewRecord } from "./review.js";
+import type { IterationUsage } from "./usage.js";
 
 export type Outcome = "handed-off" | "ready-for-human";
 
@@ -11,6 +12,18 @@ export type Role = "implementer" | "reviewer";
 
 /** What a guardrail run followed: an agent's commit, or a fix round. */
 export type GateStage = Role | "fix";
+
+export type PhaseName = "worktree" | "guardrail_baseline" | "safety_hooks" | "iteration" | "gate" | "handoff" | "cleanup";
+
+/** One stretch of a task's cycle time. `role` and `fix_round` describe an iteration, `after` a gate run. */
+export interface PhaseTiming {
+  phase: PhaseName;
+  started_at: string;
+  duration_ms: number;
+  role?: Role;
+  fix_round?: number;
+  after?: GateStage;
+}
 
 /** One task's evidence record. Validated by `evidence/schema/task-run-record.schema.json`: keep the two in step. */
 export interface TaskRunRecord {
@@ -32,7 +45,10 @@ export interface TaskRunRecord {
     completion_signal: boolean;
     commits: string[];
     log_file?: string;
+    usage: IterationUsage;
   }[];
+  /** The cycle time of the task and where it went. The phase durations sum to within a second of it. */
+  timing: { cycle_time_ms: number; phases: PhaseTiming[] };
   /**
    * Each layer's run on the base commit before the Implementer started: the findings that were already there.
    * Absent on records written before baselines existed.
@@ -53,9 +69,10 @@ export interface TaskRunRecord {
 /**
  * The short evidence summary that is the final commit message of a handoff branch, ready to paste into a PR:
  * task, outcome, fix rounds used, the guardrail layers with no new findings on the last run (compared to the
- * base commit, with the count of findings that were already there), and what is still open.
+ * base commit, with the count of findings that were already there), what is still open, and the cycle time and tokens
+ * so far (the handoff commit and the worktree cleanup that follow are not in them).
  */
-export function handoffSummary(record: TaskRunRecord, maxFixRounds: number): string {
+export function handoffSummary(record: TaskRunRecord, maxFixRounds: number, cycleTimeMs: number): string {
   const latest = new Map<string, TaskRunRecord["guardrail_runs"][number]>();
   for (const g of record.guardrail_runs) latest.set(g.layer, g);
   const passed = [...latest.values()].filter((g) => g.status !== "error" && (g.new_errors ?? (g.status === "pass" ? 0 : 1)) === 0).map((g) => g.layer);
@@ -69,8 +86,28 @@ export function handoffSummary(record: TaskRunRecord, maxFixRounds: number): str
     `Fix rounds: ${record.fix_rounds} of ${maxFixRounds}`,
     `Guardrail layers passed: ${layers}`,
     ...(record.open_items.length ? ["Open items:", ...record.open_items.map((i) => `- ${i}`)] : ["Open items: none"]),
+    `Cycle time: ${formatDuration(cycleTimeMs)}`,
+    `Tokens: ${describeTokens(record.iterations.map((i) => i.usage))}`,
     `Run: ${record.run_id} (evidence record kept outside the branch)`,
   ].join("\n");
+}
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = Math.round(ms / 1000);
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+const count = (n: number): string => n.toLocaleString("en-US");
+
+function describeTokens(usages: IterationUsage[]): string {
+  const sum = (pick: (u: IterationUsage) => number | null): number | undefined => {
+    const values = usages.map(pick);
+    return values.every((v): v is number => v !== null) ? values.reduce((a, b) => a + b, 0) : undefined;
+  };
+  const [input, output, cacheRead, cacheWrite] = [sum((u) => u.input_tokens), sum((u) => u.output_tokens), sum((u) => u.cache_read_tokens), sum((u) => u.cache_write_tokens)];
+  if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return "unavailable (an iteration reported no usage)";
+  return `${count(input + output + cacheRead + cacheWrite)} total (input ${count(input)}, output ${count(output)}, cache read ${count(cacheRead)}, cache write ${count(cacheWrite)})`;
 }
 
 export interface RunFolder {
@@ -120,6 +157,25 @@ export function writeOrchestratorRecord(folder: RunFolder, record: OrchestratorR
   const dir = path.join(folder.dir, "orchestrator");
   mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "plan.json");
+  writeFileSync(file, JSON.stringify(record, null, 2) + "\n");
+  return file;
+}
+
+/** What `<run>/turbo/run.json` holds: the run duration of one Turbo run. */
+export interface TurboRunRecord {
+  schema_version: 1;
+  run_id: string;
+  started_at: string;
+  finished_at: string;
+  run_duration_ms: number;
+  tasks: string[];
+}
+
+/** `<run>/turbo/run.json`, in a sub-folder so `<run>/<task>.json` stay the only JSON files next to it. */
+export function writeTurboRunRecord(folder: RunFolder, record: TurboRunRecord): string {
+  const dir = path.join(folder.dir, "turbo");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "run.json");
   writeFileSync(file, JSON.stringify(record, null, 2) + "\n");
   return file;
 }

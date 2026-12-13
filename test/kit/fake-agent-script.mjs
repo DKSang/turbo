@@ -85,4 +85,12 @@ if (spec.exitCode) process.exit(spec.exitCode);
 
 const text = spec.say ?? (spec.text ? spec.text + "\n" : "") + (spec.signal === false ? "finished without signalling" : "done <promise>COMPLETE</promise>");
 process.stdout.write(JSON.stringify({ type: "text", text }) + "\n");
-process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+const u = spec.usage;
+const usageFields = u
+  ? {
+      num_turns: u.turns,
+      total_cost_usd: u.totalCostUsd,
+      usage: { input_tokens: u.inputTokens, output_tokens: u.outputTokens, cache_read_input_tokens: u.cacheReadTokens, cache_creation_input_tokens: u.cacheWriteTokens },
+    }
+  : {};
+process.stdout.write(JSON.stringify({ type: "result", result: text, ...usageFields }) + "\n");

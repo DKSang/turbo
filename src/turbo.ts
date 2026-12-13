@@ -1,6 +1,6 @@
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
-import { createRunFolder, writeOrchestratorRecord, type RunFolder } from "./evidence.js";
+import { createRunFolder, writeOrchestratorRecord, writeTurboRunRecord, type RunFolder } from "./evidence.js";
 import { git } from "./git.js";
 import { orchestrate } from "./orchestrator.js";
 import { reapAgentProcesses } from "./process-tree.js";
@@ -75,10 +75,20 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     await ensureExcluded(target.root, [".sandcastle/", ".turbo/"]);
     const run = createRunFolder(target.root);
     writeRunLock(run, ready);
+    const startedAt = new Date();
+    const start = performance.now();
     try {
       return await runPlanned(options, out, target, tasks, ready, run, stale);
     } finally {
       removeRunLock(run);
+      writeTurboRunRecord(run, {
+        schema_version: 1,
+        run_id: run.id,
+        started_at: startedAt.toISOString(),
+        finished_at: new Date().toISOString(),
+        run_duration_ms: Math.round(performance.now() - start),
+        tasks: ready.map((t) => t.id),
+      });
     }
   } catch (e) {
     if (e instanceof PreflightError) {
