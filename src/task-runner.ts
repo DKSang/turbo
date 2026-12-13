@@ -8,6 +8,7 @@ import { baselineRecord, gateAgainstBaseline, guardrailsPassed, runBaseline, run
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
+import { prepareWorktree, removeWorktree, worktreePathFor } from "./worktree.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
 import { openReviewItems, parseReview } from "./review.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
@@ -176,8 +177,17 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   let reason: string | undefined;
   let session: SafetySession | undefined;
   try {
-    // Parallel tasks share the target's .git: worktrees are created and removed one at a time.
-    const sandbox = await withRepoLock(ctx.repoRoot, () => createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot }));
+    // Parallel tasks share the target's .git: worktrees are created and removed one at a time. Turbo creates the worktree
+    // (Sandcastle caps creation at 30 s, too short for a big repo); createSandbox then reuses it.
+    const sandbox = await withRepoLock(ctx.repoRoot, async () => {
+      await prepareWorktree(ctx.repoRoot, branch, ctx.baseBranch);
+      try {
+        return await createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot });
+      } catch (e) {
+        await removeWorktree(ctx.repoRoot, worktreePathFor(ctx.repoRoot, branch));
+        throw e;
+      }
+    });
     try {
       // The base commit's own findings, before any agent has touched the worktree.
       const baselines = await runBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot });
@@ -205,7 +215,11 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
         } else reason = "Turbo could not write the handoff summary commit";
       }
     } finally {
-      await withRepoLock(ctx.repoRoot, () => sandbox.close());
+      // Sandcastle swallows a failed removal, so make sure no worktree is left behind (unless it preserved one for uncommitted changes).
+      await withRepoLock(ctx.repoRoot, async () => {
+        const { preservedWorktreePath } = await sandbox.close();
+        if (!preservedWorktreePath) await removeWorktree(ctx.repoRoot, sandbox.worktreePath);
+      });
     }
   } catch (e) {
     const message = (e as Error).message.split(/\r?\n/)[0]!;

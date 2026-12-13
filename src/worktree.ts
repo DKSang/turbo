@@ -1,0 +1,54 @@
+import { rmSync } from "node:fs";
+import path from "node:path";
+import { gitWithin } from "./git.js";
+
+/**
+ * Sandcastle creates a task worktree inside a fixed 30 s cap, and `git worktree add` on a large repo (tens of thousands of
+ * tracked files, Windows) takes longer. So Turbo creates the worktree itself, with a generous cap, at the path Sandcastle
+ * would use; `createSandbox` then finds it and reuses it. Sandcastle's own removal has no cap, but it swallows failures,
+ * so Turbo checks afterwards that nothing is left behind.
+ */
+export const WORKTREE_TIMEOUT_MS = 15 * 60 * 1000;
+
+// `core.longpaths`: target repos may set it, and Turbo's own git calls must not trip over long Windows paths either way.
+// The other two mirror Sandcastle's own worktree commands (no upstream tracking, so no config lock to contend for).
+const FLAGS = ["-c", "core.longpaths=true", "-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
+
+/** Where Sandcastle puts the worktree of `branch`: `<repo>/.sandcastle/worktrees/<branch with "/" replaced by "-">`. */
+export function worktreePathFor(repoRoot: string, branch: string): string {
+  return path.join(repoRoot, ".sandcastle", "worktrees", branch.replaceAll("/", "-"));
+}
+
+const exists = async (repoRoot: string, ref: string) => (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
+
+/**
+ * Create the worktree of `branch` where Sandcastle will look for it: on the existing local branch, or on a new branch from
+ * `baseBranch`. Call inside the repo lock. Throws when git fails or takes longer than WORKTREE_TIMEOUT_MS.
+ */
+export async function prepareWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<string> {
+  const target = worktreePathFor(repoRoot, branch);
+  const registered = (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "list", "--porcelain")).stdout;
+  if (registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`)) return target; // Sandcastle reuses it
+  const args = (await exists(repoRoot, `refs/heads/${branch}`)) ? [target, branch] : ["-b", branch, target, baseBranch];
+  const add = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "add", ...args);
+  if (add.exitCode !== 0) {
+    await removeWorktree(repoRoot, target);
+    throw new Error(`could not create the worktree for branch ${branch}`);
+  }
+  return target;
+}
+
+/**
+ * Make sure the worktree at `target` is gone: unregistered, folder deleted, not locked. A no-op when Sandcastle already
+ * removed it. Call inside the repo lock. Never throws; the branch is left alone.
+ */
+export async function removeWorktree(repoRoot: string, target: string): Promise<void> {
+  try {
+    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
+    // git leaves the folder behind when it stops halfway; delete what is left, then drop the registration.
+    rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
+  } catch {
+    // nothing more to do: a leftover shows up in `git worktree list`
+  }
+}

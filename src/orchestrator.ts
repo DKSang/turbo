@@ -6,6 +6,7 @@ import { writeOrchestratorRecord, type OrchestratorRecord, type RunFolder } from
 import { git } from "./git.js";
 import { installSafetyHooks } from "./hooks.js";
 import { withRepoLock } from "./lock.js";
+import { prepareWorktree, removeWorktree, worktreePathFor } from "./worktree.js";
 import { reapAgentProcesses } from "./process-tree.js";
 import { PreflightError } from "./target-repo.js";
 import { resolveBlockers, type Task } from "./task-source.js";
@@ -133,7 +134,16 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   let reply: string;
   try {
     reply = await reapAgentProcesses(async () => {
-      const sandbox = await withRepoLock(o.repoRoot, () => createSandbox({ branch, baseBranch: o.baseBranch, sandbox: noSandbox(), cwd: o.repoRoot }));
+      // Turbo creates the worktree itself (Sandcastle caps creation at 30 s); createSandbox then reuses it.
+      const sandbox = await withRepoLock(o.repoRoot, async () => {
+        await prepareWorktree(o.repoRoot, branch, o.baseBranch);
+        try {
+          return await createSandbox({ branch, baseBranch: o.baseBranch, sandbox: noSandbox(), cwd: o.repoRoot });
+        } catch (e) {
+          await removeWorktree(o.repoRoot, worktreePathFor(o.repoRoot, branch));
+          throw e;
+        }
+      });
       try {
         const session = await installSafetyHooks({ repoRoot: o.repoRoot, worktreePath: sandbox.worktreePath, runDir: o.run.dir, taskId: "orchestrator" });
         const result = await sandbox.run({
@@ -147,7 +157,7 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
       } finally {
         const { preservedWorktreePath } = await withRepoLock(o.repoRoot, () => sandbox.close());
         await withRepoLock(o.repoRoot, async () => {
-          if (preservedWorktreePath) await git(o.repoRoot, "worktree", "remove", "--force", preservedWorktreePath);
+          await removeWorktree(o.repoRoot, preservedWorktreePath ?? sandbox.worktreePath);
           await git(o.repoRoot, "branch", "-D", branch);
         });
       }
