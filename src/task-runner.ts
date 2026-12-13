@@ -3,7 +3,7 @@ import path from "node:path";
 import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
-import { fileSafe, handoffSummary, writeTaskRecord, type Outcome, type RunFolder, type TaskRunRecord } from "./evidence.js";
+import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
@@ -59,43 +59,12 @@ interface Build {
 }
 
 /**
- * Run the Reviewer once in the task's worktree, as a fresh invocation of its own, and record the iteration and its
- * findings. Returns why the review cannot be accepted, if so, and whether the Reviewer committed anything.
+ * Run one agent once in the task's worktree, as a fresh invocation, and record the iteration. Returns the agent's
+ * output and why its work cannot go on, if so (no completion signal, or uncommitted changes).
  */
-async function review(b: Build): Promise<{ problem?: string; commits: number }> {
-  const agent = b.ctx.agents.reviewer;
-  const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.reviewer.log`);
-  const result = await b.sandbox.run({
-    agent: providerFor(agent, b.session),
-    prompt: reviewerPrompt(b.task, b.ctx.baseBranch),
-    maxIterations: 1,
-    completionSignal: COMPLETION_SIGNAL,
-    idleTimeoutSeconds: b.ctx.idleTimeoutSeconds,
-    logging: { type: "file", path: logFile },
-  });
-  b.record.iterations.push({
-    role: "reviewer",
-    agent: agent.name,
-    model: agent.model,
-    completion_signal: result.completionSignal !== undefined,
-    commits: result.commits.map((c) => c.sha),
-    log_file: logFile,
-  });
-  b.record.review = parseReview(result.stdout);
-  b.record.open_items.push(
-    ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
-    ...openReviewItems(b.record.review),
-  );
-  const dirty = (await b.sandbox.exec("git status --porcelain")).stdout.trim();
-  if (result.completionSignal === undefined) return { problem: "the Reviewer ended without the completion signal", commits: result.commits.length };
-  if (dirty) return { problem: "the Reviewer left uncommitted changes", commits: result.commits.length };
-  return { commits: result.commits.length };
-}
-
-/** Run the Implementer once in the task's worktree and record the iteration. Returns why the work cannot be gated, if so. */
-async function implement(b: Build, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number }> {
-  const agent = b.ctx.agents.implementer;
-  const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.implementer${fixRound ? `.fix-${fixRound}` : ""}.log`);
+async function iterate(b: Build, role: Role, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number; stdout: string; logFile: string }> {
+  const agent = b.ctx.agents[role];
+  const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.${role}${fixRound ? `.fix-${fixRound}` : ""}.log`);
   const result = await b.sandbox.run({
     agent: providerFor(agent, b.session),
     prompt,
@@ -105,7 +74,7 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
     logging: { type: "file", path: logFile },
   });
   b.record.iterations.push({
-    role: "implementer",
+    role,
     ...(fixRound ? { fix_round: fixRound } : {}),
     agent: agent.name,
     model: agent.model,
@@ -114,10 +83,28 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
     log_file: logFile,
   });
   const dirty = (await b.sandbox.exec("git status --porcelain")).stdout.trim();
-  const who = fixRound ? `the Implementer in fix round ${fixRound}` : "the Implementer";
-  if (result.completionSignal === undefined) return { problem: `${who} ended without the completion signal`, commits: result.commits.length };
-  if (dirty) return { problem: `${who} left uncommitted changes`, commits: result.commits.length };
-  return { commits: result.commits.length };
+  const who = `the ${role === "implementer" ? "Implementer" : "Reviewer"}${fixRound ? ` in fix round ${fixRound}` : ""}`;
+  const base = { commits: result.commits.length, stdout: result.stdout, logFile };
+  if (result.completionSignal === undefined) return { ...base, problem: `${who} ended without the completion signal` };
+  if (dirty) return { ...base, problem: `${who} left uncommitted changes` };
+  return base;
+}
+
+/** Run the Reviewer once and record its findings. Returns why the review cannot be accepted, if so, and whether the Reviewer committed anything. */
+async function review(b: Build): Promise<{ problem?: string; commits: number }> {
+  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch));
+  b.record.review = parseReview(stdout);
+  b.record.open_items.push(
+    ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
+    ...openReviewItems(b.record.review),
+  );
+  return outcome;
+}
+
+/** Run the Implementer once. Returns why the work cannot be gated, if so. */
+async function implement(b: Build, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number }> {
+  const { problem, commits } = await iterate(b, "implementer", prompt, fixRound);
+  return { problem, commits };
 }
 
 /**
@@ -126,8 +113,8 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
  * such as one gating a Reviewer's commit, shares the same budget). Returns why the task cannot be handed off, or
  * undefined when every layer passes.
  */
-async function gateAndFix(b: Build, after: "implementer" | "reviewer"): Promise<string | undefined> {
-  const gate = async (stage: "implementer" | "reviewer" | "fix") => {
+async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
+  const gate = async (stage: GateStage) => {
     const results = await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot });
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;

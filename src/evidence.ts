@@ -6,6 +6,12 @@ import type { ReviewRecord } from "./review.js";
 
 export type Outcome = "handed-off" | "ready-for-human";
 
+/** The two agent roles that build and check a task's work. */
+export type Role = "implementer" | "reviewer";
+
+/** What a guardrail run followed: an agent's commit, or a fix round. */
+export type GateStage = Role | "fix";
+
 /** One task's evidence record. Validated by `evidence/schema/task-run-record.schema.json`: keep the two in step. */
 export interface TaskRunRecord {
   schema_version: 1;
@@ -18,7 +24,7 @@ export interface TaskRunRecord {
   outcome: Outcome;
   reason?: string;
   iterations: {
-    role: "implementer" | "reviewer";
+    role: Role;
     /** Set on a fix iteration: which of the task's fix rounds it was (1-based). */
     fix_round?: number;
     agent: string;
@@ -27,7 +33,7 @@ export interface TaskRunRecord {
     commits: string[];
     log_file?: string;
   }[];
-  guardrail_runs: (GuardrailResult & { after: "implementer" | "reviewer" | "fix"; fix_round?: number })[];
+  guardrail_runs: (GuardrailResult & { after: GateStage; fix_round?: number })[];
   /** Present once the Reviewer has run. */
   review?: ReviewRecord;
   hook_denials: HookDenial[];

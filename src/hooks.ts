@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileSafe } from "./evidence.js";
-import { turboRoot } from "./guardrail.js";
+import { pythonExe, turboRoot } from "./guardrail.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -53,7 +53,7 @@ export interface InstallOptions {
  * or cmd. `onFailure: "block"` and the hook's own exit code 2 mean a hook that cannot run blocks the call.
  */
 export async function installSafetyHooks(o: InstallOptions): Promise<SafetySession> {
-  const python = o.python ?? process.env.TURBO_PYTHON ?? "python";
+  const python = pythonExe(o.python);
   const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
   // In a sub-folder, so `<run>/<task>.json` stays the only JSON file next to the task's evidence record.
   const hooksDir = path.join(o.runDir, "hooks");

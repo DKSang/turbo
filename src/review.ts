@@ -1,13 +1,21 @@
+export type ReviewKind = "standards-and-spec" | "correctness" | "unspecified";
+export type FindingSeverity = "error" | "warning" | "info";
+export type FindingStatus = "fixed" | "open";
+
+const REVIEW_KINDS: readonly string[] = ["standards-and-spec", "correctness"];
+const SEVERITIES: readonly string[] = ["error", "warning", "info"];
+const STATUSES: readonly string[] = ["fixed", "open"];
+
 /** One finding from the Reviewer, as it emits it in the `<review-findings>` block and as it is kept in the evidence record. */
 export interface ReviewFinding {
   /** Which review found it: the Standards-and-Spec review or the correctness review. */
-  review: string;
-  severity?: string;
+  review: ReviewKind;
+  severity?: FindingSeverity;
   path?: string;
   line?: number;
   message: string;
   /** `fixed`: the Reviewer fixed it and committed. `open`: left for a human. */
-  status?: string;
+  status?: FindingStatus;
 }
 
 /** What the evidence record keeps of the Reviewer's review. */
@@ -28,12 +36,12 @@ const asFinding = (v: unknown): ReviewFinding | undefined => {
   const o = v as Record<string, unknown>;
   if (typeof o.message !== "string" || o.message.trim() === "") return undefined;
   return {
-    review: typeof o.review === "string" ? o.review : "unspecified",
-    ...(typeof o.severity === "string" ? { severity: o.severity } : {}),
+    review: typeof o.review === "string" && REVIEW_KINDS.includes(o.review) ? (o.review as ReviewKind) : "unspecified",
+    ...(typeof o.severity === "string" && SEVERITIES.includes(o.severity) ? { severity: o.severity as FindingSeverity } : {}),
     ...(typeof o.path === "string" ? { path: o.path } : {}),
     ...(typeof o.line === "number" ? { line: o.line } : {}),
     message: o.message,
-    ...(typeof o.status === "string" ? { status: o.status } : {}),
+    ...(typeof o.status === "string" && STATUSES.includes(o.status) ? { status: o.status as FindingStatus } : {}),
   };
 };
 

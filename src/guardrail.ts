@@ -51,6 +51,9 @@ export interface GuardrailOptions {
   repoRoot?: string;
 }
 
+/** The Python executable that runs the engine and the hooks: the given one, else `$TURBO_PYTHON`, else `python`. */
+export const pythonExe = (explicit?: string): string => explicit ?? process.env.TURBO_PYTHON ?? "python";
+
 /** The target repo's own guardrail configuration file in its main checkout, if it has one. */
 export function repoGuardrailConfig(repoRoot: string): string | undefined {
   return ["harness.yaml", "harness.yml", "harness.json"].map((n) => path.join(repoRoot, n)).find((p) => existsSync(p));
@@ -58,7 +61,7 @@ export function repoGuardrailConfig(repoRoot: string): string | undefined {
 
 async function runEngine(layer: GuardrailLayer, worktreePath: string, extraArgs: string[], options: GuardrailOptions): Promise<GuardrailResult> {
   const root = turboRoot();
-  const python = options.python ?? process.env.TURBO_PYTHON ?? "python";
+  const python = pythonExe(options.python);
   const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...extraArgs];
   let stdout = "";
   let stderr = "";
