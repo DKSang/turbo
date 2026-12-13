@@ -117,7 +117,7 @@ The record of one task (`.turbo/runs/<run id>/<feature>__<task>.json`, kept outs
 (role, agent, model, fix round), every guardrail run per layer with its findings, the review findings, hook denials,
 fix rounds used, open items and, for a handed-off task, the sha and text of the handoff commit. It is validated by
 `evidence/schema/task-run-record.schema.json`; check one with `python harness/validate_run_record.py <record.json>`
-(stdlib only; exit 0 valid, 1 invalid). The run summary prints each task's record path.
+(stdlib only; exit 0 valid, 1 invalid, 2 unreadable). The run summary prints each task's record path.
 
 On a handed-off branch Turbo adds one last empty commit (after the agents' own commits) whose message is the summary:
 task, outcome, fix rounds used, guardrail layers that passed, open items. Paste it into the PR. It skips the target's git

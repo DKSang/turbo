@@ -36,6 +36,26 @@ _Avoid_: Bot, worker, Ralph
 The branch Turbo leaves for one task: the agent's commits, the guardrail results, and an evidence record. A human opens the PR from it.
 _Avoid_: PR, feature branch, output branch
 
+**Plan**:
+The Orchestrator's answer for the ready tasks: which tasks go in which batch, in what order, and why.
+_Avoid_: Schedule, workflow, pipeline
+
+**Batch**:
+A group of tasks in a plan that may be built at the same time. The next batch starts only after the previous one has finished.
+_Avoid_: Wave, stage, queue
+
+**Held back**:
+Said of a ready task Turbo does not start because a task it is blocked by is not handed off. It keeps its status, so Turbo picks it up again next time, and it is reported with the reason.
+_Avoid_: Skipped, blocked, deferred
+
+**Stale task**:
+A task marked in progress that no live Turbo is working on, usually because a run crashed. Turbo reports it and never changes it; a human decides what happens next.
+_Avoid_: Orphan, stuck task, zombie
+
+**Fix round**:
+One return of failing guardrail findings to the Implementer to correct. A task gets a fixed number of them in total, whichever agent's work failed the guardrails.
+_Avoid_: Retry, repair loop, attempt
+
 ### Agent roles
 
 **Orchestrator**:
@@ -63,6 +83,14 @@ _Avoid_: Default harness, base harness
 **Repo guardrail**:
 A target repo's own guardrail rules and declared exceptions, run by Turbo's guardrail engine as a second layer after the Turbo guardrail. Both layers must pass. The target repo holds configuration only, never its own copy of the engine.
 _Avoid_: Local harness, project harness
+
+**Task run record**:
+The structured, schema-checked form of one task's evidence record: its iterations, guardrail results, review findings, safety denials, fix rounds and open items.
+_Avoid_: Run log, result file
+
+**Customer workspace**:
+A Fabric workspace that belongs to a customer, named in the target repo's configuration. Agents may never use one; they may only use Lab workspaces.
+_Avoid_: Client workspace, production workspace
 
 **Evidence record**:
 The written account of one task: what the agents did, which checks ran with what result, and what is left open. It is kept on the developer's machine, outside the handoff branch, and summarised in the branch's final commit message.
