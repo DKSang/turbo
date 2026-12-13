@@ -115,6 +115,33 @@ class TestTaskRunRecordSchema(unittest.TestCase):
     def test_full_run_record_validates(self) -> None:
         self.assertEqual(validate_task_run_record(full_run_record()), [])
 
+    def test_record_with_a_baseline_and_new_findings_validates(self) -> None:
+        rec = full_run_record()
+        rec["guardrail_baseline"] = [
+            {"layer": "turbo", "status": "fail", "errors": 1744, "ran_at": "2026-12-12T10:15:01.000Z"},
+            {"layer": "repo", "status": "error", "errors": 0, "ran_at": "2026-12-12T10:15:01.000Z", "error": "config rejected"},
+        ]
+        rec["guardrail_runs"][0]["new_errors"] = 1
+        rec["guardrail_runs"][0]["new_findings"] = [_finding()]
+        rec["guardrail_runs"][1]["new_errors"] = 0
+        rec["guardrail_runs"][1]["new_findings"] = []
+        self.assertEqual(validate_task_run_record(rec), [])
+
+    def test_record_without_a_baseline_still_validates(self) -> None:
+        rec = full_run_record()
+        self.assertNotIn("guardrail_baseline", rec)
+        self.assertNotIn("new_errors", rec["guardrail_runs"][0])
+        self.assertEqual(validate_task_run_record(rec), [])
+
+    def test_bad_baseline_and_new_finding_shapes_are_rejected(self) -> None:
+        rec = full_run_record()
+        rec["guardrail_baseline"] = [{"layer": "mine", "status": "fail", "errors": -1}]
+        rec["guardrail_runs"][0]["new_errors"] = -1
+        rec["guardrail_runs"][0]["new_findings"] = [{"rule_id": "X"}]
+        errors = "\n".join(validate_task_run_record(rec))
+        for needle in ("guardrail_baseline[0].layer", "guardrail_baseline[0].errors", "ran_at", "guardrail_runs[0].new_errors", "guardrail_runs[0].new_findings[0]"):
+            self.assertIn(needle, errors)
+
     def test_ready_for_human_record_validates(self) -> None:
         self.assertEqual(validate_task_run_record(failed_run_record()), [])
 

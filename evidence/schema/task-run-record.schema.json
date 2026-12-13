@@ -56,6 +56,22 @@
         }
       }
     },
+    "guardrail_baseline": {
+      "description": "Each layer's run on the base commit before the Implementer started; a gate run fails only on unwaived errors beyond these. Absent on records from before baselines.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layer", "status", "errors", "ran_at"],
+        "properties": {
+          "layer": { "enum": ["turbo", "repo"] },
+          "status": { "enum": ["pass", "fail", "error"] },
+          "errors": { "type": "integer", "minimum": 0 },
+          "ran_at": { "type": "string", "format": "date-time" },
+          "error": { "type": "string" }
+        }
+      }
+    },
     "guardrail_runs": {
       "type": "array",
       "items": {
@@ -79,6 +95,19 @@
             }
           },
           "error": { "type": "string" },
+          "new_errors": { "type": "integer", "minimum": 0 },
+          "new_findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["rule_id", "severity", "message"],
+              "properties": {
+                "rule_id": { "type": "string", "minLength": 1 },
+                "severity": { "type": "string", "minLength": 1 },
+                "message": { "type": "string" }
+              }
+            }
+          },
           "after": { "enum": ["implementer", "reviewer", "fix"] },
           "fix_round": { "type": "integer", "minimum": 1 }
         }
