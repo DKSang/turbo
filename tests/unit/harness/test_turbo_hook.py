@@ -196,6 +196,239 @@ class TestWorktreeBoundary(SessionCase):
         self.assertDenied("Write", file_path=str(self.wt / "src" / ".." / ".." / ".." / ".." / "elsewhere" / "x.py"))
 
 
+class TestRealRunHeredocs(SessionCase):
+    """Commands rebuilt from a real run's denial log (22 denials, 12 of them false positives on Bash scripts).
+
+    The log truncates each command at 300 characters, so the first part of every command here is the
+    logged text and the rest is filled in the way the agent wrote it. Paths are mapped onto this test's
+    temporary folders: `self.wt` is the task worktree, `self.outside` is anything else on disk.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.w = self.wt.as_posix()
+        self.lab_results = (self.outside / "fabric-model-analyzer-lab" / "tests" / "e2e" / "results").as_posix()
+        self.scratch = (self.outside / "scratchpad").as_posix()
+        self.brain = (self.outside / "brain" / "scratch" / "refresh_cu_out").as_posix() + "/"
+
+    def bash(self, command: str) -> None:
+        self.assertAllowed("Bash", command=command)
+
+    # -- reads the script never writes ------------------------------------------------------------------
+
+    def test_python_heredoc_that_edits_a_worktree_file_is_allowed_though_it_mentions_a_path_outside(self) -> None:
+        # denials 1 and 2: `p` is the file being edited; the lab results path sits inside the replacement code.
+        script = (
+            f"cd \"{self.w}\" && python - <<'EOF'\n"
+            'p="scripts/review/review_7861_cu.py"\n'
+            's=open(p,encoding="utf-8").read()\n'
+            'a=s.index("            # per-step attribution")\n'
+            'b=s.index("        print(f\\"loaded {rk} {rd}\\"")\n'
+            "new='''            # per-step attribution: first-match over every (page, step, phase) interval\n"
+            f'            RESULTS = Path("{self.lab_results}")\n'
+            "'''\n"
+            "s=s[:a]+new+s[b:]\n"
+            'open(p,"w",encoding="utf-8").write(s)\n'
+            "EOF"
+        )
+        self.bash(script)
+        self.bash(script.split(" && ", 1)[1])
+
+    def test_python_heredoc_that_only_reads_a_variable_path_is_allowed(self) -> None:
+        # denial 3: `p` points outside the worktree but is only read, and `.replace(` is string replacement.
+        self.bash(
+            "python -X utf8 - <<'EOF'\n"
+            "import json\n"
+            f'p="{self.brain}"\n'
+            'runs=json.load(open(p+"runs.json",encoding="utf-8"))\n'
+            'print("key dur_s | refresh_cu | ops(cu,chunks,dur_s) | tables n")\n'
+            "for k, v in runs.items():\n"
+            '    print(k.replace("_", " "), v["refresh_cu"])\n'
+            "EOF"
+        )
+
+    def test_python_heredoc_reading_with_csv_json_glob_and_read_text_is_allowed(self) -> None:
+        self.bash(
+            "python - <<'EOF'\n"
+            "import csv, glob, json\n"
+            "from pathlib import Path\n"
+            f'D = "{self.lab_results}"\n'
+            "rows = list(csv.reader(open(D + '/a.csv')))\n"
+            "meta = json.load(open(D + '/b.json', encoding='utf-8'))\n"
+            "text = Path(D, 'c.txt').read_text(encoding='utf-8')\n"
+            "names = glob.glob(D + '/*/summary.json')\n"
+            "for f in sorted(Path(D).glob('*.json')):\n"
+            "    print(f.name)\n"
+            "with open(D + '/d.txt', 'r') as fh, open(D + '/e.bin', 'rb') as gh:\n"
+            "    print(fh.read(), gh.read())\n"
+            "EOF"
+        )
+
+    def test_python_heredoc_with_odd_literals_is_allowed(self) -> None:
+        # denials 5, 7, 12 and 21: '8:', '1:', '/tests/e2e/results' and backticked report text are not paths.
+        self.bash(
+            "python -X utf8 -I - <<'EOF'\n"
+            "import re, os\n"
+            'P="docs/reports/133-review-7861-7865-number-accuracy.md"\n'
+            'L=open(P,encoding="utf-8").read().split("\\n")\n'
+            "keep=[x for x in L if x.startswith('8:') or x.startswith('1:')]\n"
+            'SUFFIX = "/tests/e2e/results"\n'
+            "reps=[\n"
+            '("cộng `39.8` cho `■月選択 → 直近月` no-op |", "cộng `39.8` cho `■月選択 → 直近月` no-op (bước `2`) |"),\n'
+            "]\n"
+            "s=open(P,encoding='utf-8').read()\n"
+            "for a,b in reps:\n"
+            "    s=s.replace(a,b)\n"
+            'open(P,"w",encoding="utf-8").write(s)\n'
+            "EOF"
+        )
+
+    def test_python_heredoc_that_writes_inside_the_worktree_is_allowed(self) -> None:
+        self.bash(
+            "python - <<'EOF'\n"
+            "from pathlib import Path\n"
+            "import shutil, os\n"
+            "out = Path('docs/assets/out')\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'a.txt').write_text('x')\n"
+            "(out / 'b.bin').write_bytes(b'x')\n"
+            "shutil.copy('docs/a.md', 'docs/assets/out/a.md')\n"
+            "with open(out / 'c.log', 'a') as fh:\n"
+            "    fh.write('x')\n"
+            "EOF"
+        )
+
+    # -- heredocs that are data, not scripts ------------------------------------------------------------
+
+    def test_cat_heredoc_into_a_worktree_file_is_data_not_a_script(self) -> None:
+        # denials 5 and 11: `explore_kd.py <<'EOF'` was read as `py <<`, so the file body was scanned for writes.
+        self.bash(
+            f"cd \"{self.w}\" && cat > scripts/review/_explore/explore_kd.py <<'EOF'\n"
+            "import csv, collections\n"
+            'D = "docs/assets/research-data/133-review-7861-7865/"\n'
+            "rows = list(csv.DictReader(open(D + 'x.csv', encoding='utf-8')))\n"
+            "print('8:', len(rows))\n"
+            f"RESULTS = \"{self.lab_results}\"\n"
+            "open('out.txt', 'w').write('x')\n"
+            "EOF"
+        )
+        self.bash(
+            f"cd {self.w} && cat > _ground.py <<'EOF'\n"
+            'P = r"docs/reports/133-review-7861-7865-number-accuracy.md"\n'
+            'B = "docs/assets/research-data/133-review-7861-7865/"\n'
+            "def s(*names):\n"
+            '  return ", ".join(f"`{B}{n}`" for n in names)\n'
+            "EOF"
+        )
+
+    # -- sed scripts and quoted angle brackets ----------------------------------------------------------
+
+    def test_angle_brackets_inside_a_quoted_sed_script_are_not_redirections(self) -> None:
+        # denial 20: `json>/<versions` inside the quoted script was read as `> /`.
+        self.bash(
+            "sed -i 's/<cu_filter.executing_user trong summary_filtered.json>/<versions.<ver>.cu_filter.executing_user trong summary_filtered.json>/' scripts/review/README.md"
+            " && sed -i 's/(= cu_filter.executing_user in summary_filtered.json)/(= versions.<ver>.cu_filter.executing_user in summary_filtered.json)/' scripts/review/README.md"
+        )
+
+    def test_a_real_redirection_after_a_quoted_angle_bracket_is_still_a_write(self) -> None:
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"echo 'a>b' > {self.outside.as_posix()}/x.txt")
+
+    # -- writes that must still be denied, heredoc or not -----------------------------------------------
+
+    def test_python_heredoc_writes_outside_the_worktree_are_denied_in_every_write_form(self) -> None:
+        out = (self.outside / "x.txt").as_posix()
+        forms = {
+            "open w": f"open('{out}', 'w').write('x')",
+            "open wb mode kw": f"open('{out}', mode='wb').write(b'x')",
+            "open a": f"open('{out}', 'a').write('x')",
+            "open x": f"open('{out}', 'x').write('x')",
+            "open r+": f"open('{out}', 'r+').write('x')",
+            "write_text": f"from pathlib import Path\nPath('{out}').write_text('x')",
+            "write_bytes": f"from pathlib import Path\nPath('{out}').write_bytes(b'x')",
+            "path open w": f"from pathlib import Path\nPath('{out}').open('w').write('x')",
+            "mkdir": f"from pathlib import Path\nPath('{out}').mkdir(parents=True)",
+            "touch via variable": f"from pathlib import Path\np = Path('{out}')\np.touch()",
+            "unlink": f"import os\nos.remove('{out}')",
+            "shutil copy dest": f"import shutil\nshutil.copy('a.txt', '{out}')",
+            "shutil move dest": f"import shutil\nshutil.move('a.txt', '{out}')",
+            "to_csv": f"import pandas as pd\npd.DataFrame().to_csv('{out}')",
+            "to_json kw": f"import pandas as pd\npd.DataFrame().to_json(path_or_buf='{out}')",
+            "variable directory": f"D = '{self.outside.as_posix()}/'\nopen(D + 'x.txt', 'w').write('x')",
+            "f-string path": f"D = '{self.outside.as_posix()}'\nopen(f'{{D}}/x.txt', 'w').write('x')",
+            "with open": f"with open('{out}', 'w') as fh:\n    fh.write('x')",
+        }
+        for name, code in forms.items():
+            with self.subTest(name):
+                self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"python - <<'EOF'\n{code}\nEOF")
+                self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"cd \"{self.w}\" && python -X utf8 - <<'PYEOF'\n{code}\nPYEOF")
+
+    def test_a_heredoc_script_that_writes_outside_is_denied_even_when_it_also_reads_outside(self) -> None:
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=(
+                "python - <<'EOF'\n"
+                f"D = '{self.lab_results}'\n"
+                "rows = open(D + '/a.csv').read()\n"
+                f"open('{self.scratch}/copy.csv', 'w').write(rows)\n"
+                "EOF"
+            ),
+        )
+
+    def test_a_script_that_cannot_be_parsed_keeps_the_conservative_scan(self) -> None:
+        out = (self.outside / "x.txt").as_posix()
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"node - <<'EOF'\nrequire('fs').writeFileSync('{out}', 'x')\nEOF")
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"python - <<'EOF'\nopen('{out}', 'w').write('x'\nEOF")
+
+    def test_shell_and_data_heredocs_that_write_outside_are_denied(self) -> None:
+        out = (self.outside / "x.txt").as_posix()
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"cat > '{out}' <<'EOF'\nhello\nEOF")
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"tee {out} <<'EOF'\nhello\nEOF")
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"bash <<'EOF'\necho hi > {out}\nEOF")
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"cat <<'EOF' | python\nopen('{out}', 'w').write('x')\nEOF")
+
+    def test_heredoc_variants_are_still_checked(self) -> None:
+        out = (self.outside / "x.txt").as_posix()
+        for command in (
+            f"python - <<-EOF\n\topen('{out}', 'w').write('x')\n\tEOF",  # tabs are stripped by `<<-`
+            f"python - <<'EOF'\r\nopen('{out}', 'w').write('x')\r\nEOF\r\n",  # CRLF line endings
+            f"python - <<'EOF'\nopen('{out}', 'w').write('x')\n",  # no closing tag
+            f"cat <<'A' > {self.w}/a.txt && cat <<'B' > {out}\none\nA\ntwo\nB",  # two heredocs on one line
+        ):
+            with self.subTest(command=command):
+                self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=command)
+
+    def test_a_commit_message_heredoc_is_allowed(self) -> None:
+        self.bash("git add -A && git commit -m \"$(cat <<'EOF'\nfix: open(p, 'w') in docs\n\nCo-Authored-By: Someone <a@b.c>\nEOF\n)\"")
+
+    def test_a_heredoc_tag_inside_quotes_does_not_hide_the_lines_after_it(self) -> None:
+        out = (self.outside / "x.txt").as_posix()
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"echo \"cat <<EOF\"\necho hi > {out}\nEOF")
+
+    def test_the_agents_own_scratchpad_outside_the_worktree_stays_denied(self) -> None:
+        # denials 4, 10 and 14.
+        self.assertDenied("Write", "TURBO.WORKTREE.WRITE_OUTSIDE", file_path=f"{self.scratch}/explore_refresh.py", content="print(1)")
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f"cat > \"{self.scratch}/ground.py\" <<'EOF'\nimport sys, io\nP = r\"docs/reports/x.md\"\nEOF",
+        )
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"cat > \"{self.scratch}/spec.md\" <<'EOF'\n# 10: Review\nEOF")
+
+    def test_changing_directory_outside_the_worktree_stays_denied(self) -> None:
+        # denials 0, 9, 15 and 19.
+        for target in (self.outside / ".scratch" / "7860", self.outside, Path(self.lab_results)):
+            self.assertDenied("Bash", "TURBO.WORKTREE.CD_OUTSIDE", command=f"cd \"{target.as_posix()}/\" && ls -la && wc -c *.md")
+
+    def test_a_write_through_an_unresolvable_loop_variable_stays_denied(self) -> None:
+        # denial 17: `sed -i ... $f` cannot be checked statically, so it fails closed.
+        self.assertDenied(
+            "Bash",
+            "TURBO.PATH.UNRESOLVABLE",
+            command="for f in review_7861_cu.py lab_kql.py; do\n  sed -i 's/a/b/' $f\ndone",
+        )
+
+
 class TestTamperFloor(SessionCase):
     def test_engine_policy_and_hooks_are_protected_by_absolute_path(self) -> None:
         for rel in ("harness/core/hook_runtime.py", "harness/core/turbo_hook.py", "harness/cli.py", "guardrail/turbo-layer.yaml", "src/hooks.ts"):

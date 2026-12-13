@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from dataclasses import dataclass
 import hashlib
@@ -212,10 +213,7 @@ _INLINE_SCRIPT_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-_HEREDOC_SCRIPT_RE = re.compile(
-    r"\b(?:python|python3|py|node|deno|bun|perl|ruby)\b[^\n]*<<",
-    re.IGNORECASE,
-)
+_HEREDOC_OPERATOR_RE = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))""")
 
 _PIPED_SCRIPT_RE = re.compile(
     r"\|\s*(?:python|python3|py|node|deno|bun|perl|ruby)\b",
@@ -1485,8 +1483,10 @@ def _extract_git_write_targets(c_dir: str, subcmd: str, args: Sequence[str]) -> 
 def _extract_segment_write_targets(segment: str) -> list[str]:
     targets: list[str] = []
 
-    for match in _REDIRECT_TARGET_RE.finditer(segment):
-        found = match.group(1) or match.group(2) or match.group(3)
+    masked = _mask_quoted_angle_brackets(segment)
+    for match in _REDIRECT_TARGET_RE.finditer(masked):
+        group = next((g for g in (1, 2, 3) if match.group(g)), 0)
+        found = segment[match.start(group) : match.end(group)] if group else ""
         if found:
             cleaned_found = _strip_grouping_wrappers(found)
             if cleaned_found and cleaned_found.lower() not in _IGNORE_TOKENS:
@@ -1586,13 +1586,398 @@ def _extract_segment_write_targets(segment: str) -> list[str]:
     return targets
 
 
+def _mask_quoted_angle_brackets(text: str) -> str:
+    """Replace `<` and `>` inside quotes so `'s/a>/b/'` is not read as a redirection (same length, same offsets).
+
+    Text that ends inside an open quote is returned unchanged: it cannot be trusted, so nothing is hidden.
+    """
+    out: list[str] = []
+    in_single = in_double = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            in_single = ch != "'"
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                i += 1
+                ch = text[i]
+            elif ch == '"':
+                in_double = False
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\" and i + 1 < n:
+            out.append(ch)
+            i += 1
+            ch = text[i]
+            out.append(ch)
+            i += 1
+            continue
+        out.append("_" if (in_single or in_double) and ch in "<>" else ch)
+        i += 1
+    return text if in_single or in_double else "".join(out)
+
+
+_PYTHON_VERB_RE = re.compile(r"^(?:python[0-9.]*|py)$")
+_OTHER_INTERPRETER_VERBS: frozenset[str] = frozenset({"node", "deno", "bun", "perl", "ruby"})
+_PIPED_TO_SHELL_RE = re.compile(r"\|\s*(?:sh|bash|zsh|dash|ksh|ash|pwsh|powershell|xargs)\b", re.IGNORECASE)
+
+
+def _heredoc_kind(owner_prefix: str, rest_of_line: str) -> str:
+    """Classify what reads a heredoc body: `python`, `interpreter`, `shell`, `pipe` (feeds a later command) or `data`."""
+    if _PIPED_SCRIPT_RE.search(rest_of_line) or _PIPED_TO_SHELL_RE.search(rest_of_line):
+        return "pipe"
+    segments = _split_shell_segments(owner_prefix)
+    kind = "data"
+    for raw in _tokenize_segment(segments[-1]) if segments else ():
+        token = raw.rsplit("=", 1)[-1] if "=" in raw and not raw.startswith("-") else raw
+        verb = _normalize_verb(token.lstrip("$(`"))
+        if _PYTHON_VERB_RE.match(verb):
+            return "python"
+        if verb in _OTHER_INTERPRETER_VERBS:
+            return "interpreter"
+        if verb in _POSIX_SHELL_VERBS:
+            kind = "shell"
+    return kind
+
+
+def _split_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
+    """Separate heredoc bodies that are not shell commands from the shell text.
+
+    Returns (shell text without those bodies, [(kind, body)] for `python` and `interpreter` scripts).
+    The body of `cat > f <<EOF` is data, so it contributes no write targets of its own; the body of
+    `python - <<EOF` is a script; bodies run by a shell (`bash <<EOF`, `... | sh`) stay in the shell text.
+    A `<<` inside quotes is not a heredoc, so it cannot hide the lines after it.
+    """
+    n = len(command)
+    pending: list[tuple[str, bool, str]] = []
+    removed: list[tuple[int, int]] = []
+    scripts: list[tuple[str, str]] = []
+    in_single = in_double = False
+    line_start = i = 0
+    while i < n:
+        ch = command[i]
+        if ch == "\n":
+            i += 1
+            if pending and not in_single and not in_double:
+                for tag, strip_tabs, kind in pending:
+                    start = i
+                    while i < n:
+                        end = command.find("\n", i)
+                        end = n if end == -1 else end
+                        line = command[i:end].rstrip("\r")
+                        i = min(end + 1, n)
+                        if (line.lstrip("\t") if strip_tabs else line) == tag:
+                            break
+                    if kind in ("python", "interpreter", "data"):
+                        removed.append((start, i))
+                        if kind != "data":
+                            body = command[start:i]
+                            if strip_tabs:  # `<<-` drops leading tabs, so the script sees none
+                                body = "\n".join(line.lstrip("\t") for line in body.split("\n"))
+                            scripts.append((kind, body))
+                pending = []
+            line_start = i
+            continue
+        if in_single:
+            in_single = ch != "'"
+        elif in_double:
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                in_double = False
+        elif ch == "\\":
+            i += 1
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "<" and command.startswith("<<", i):
+            if command.startswith("<<<", i):
+                i += 3
+                continue
+            match = _HEREDOC_OPERATOR_RE.match(command, i)
+            if match:
+                eol = command.find("\n", match.end())
+                rest = command[match.end() : n if eol == -1 else eol]
+                tag = match.group(2) or match.group(3) or match.group(4)
+                pending.append((tag, bool(match.group(1)), _heredoc_kind(command[line_start:i], rest)))
+                i = match.end()
+                continue
+            i += 1
+        i += 1
+    shell_text = command
+    for start, end in reversed(removed):
+        shell_text = shell_text[:start] + shell_text[end:]
+    return shell_text, scripts
+
+
+_PY_PATH_CTORS: frozenset[str] = frozenset(
+    {"Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"}
+)
+_PY_PATH_METHODS_WRITING_RECEIVER: frozenset[str] = frozenset(
+    {"write_text", "write_bytes", "mkdir", "touch", "unlink", "rmdir", "chmod", "lchmod"}
+)
+_PY_PATH_METHODS_MOVING: frozenset[str] = frozenset({"rename", "replace", "symlink_to", "hardlink_to", "link_to"})
+_PY_OPEN_MODULES: frozenset[str] = frozenset({"io", "codecs", "gzip", "bz2", "lzma", "tarfile", "builtins"})
+_PY_ARCHIVE_CTORS: frozenset[str] = frozenset({"ZipFile", "TarFile"})
+_PY_TO_FILE_METHODS: frozenset[str] = frozenset(
+    {
+        "to_csv", "to_json", "to_excel", "to_parquet", "to_pickle", "to_feather", "to_html",
+        "to_markdown", "to_latex", "to_xml", "to_stata", "to_hdf", "to_orc", "savefig", "save",
+    }
+)
+_PY_QUALIFIED_WRITES: dict[tuple[str, str], tuple[int, ...]] = {
+    **{("os", f): (0,) for f in ("remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs", "truncate", "chmod", "chown", "utime")},
+    **{("os", f): (0, 1) for f in ("rename", "replace", "renames", "link", "symlink")},
+    **{("shutil", f): (1,) for f in ("copy", "copy2", "copyfile", "copytree", "copymode", "copystat")},
+    ("shutil", "move"): (0, 1),
+    ("shutil", "rmtree"): (0,),
+    **{(m, f): (0,) for m in ("np", "numpy") for f in ("save", "savetxt", "savez", "savez_compressed")},
+}
+_PY_PATH_KWARGS: frozenset[str] = frozenset(
+    {"src", "dst", "path", "file", "fname", "filename", "target", "name", "link_name", "path_or_buf", "excel_writer", "buf"}
+)
+_PY_JOINERS: frozenset[str] = _PY_PATH_CTORS | {"joinpath"}
+_PY_PASS_THROUGH: frozenset[str] = frozenset(
+    {"str", "abspath", "realpath", "normpath", "expanduser", "expandvars", "fspath", "resolve", "absolute",
+     "as_posix", "with_suffix", "with_name", "with_stem", "relpath", "fsdecode"}
+)
+_PY_CANDIDATE_CAP = 64
+
+
+def _python_write_targets(body: str) -> list[str] | None:
+    """Path strings a Python script passes to calls that write, or None when the script cannot be parsed.
+
+    Only the path argument of a write call counts: `open(p)` and `Path(p).read_text()` read, so a path
+    that is only read (or a string that is only text) is not a target. Names are followed through plain
+    assignments, `for` targets and calls of functions defined in the script; a path built from an
+    unknown value is known only up to that value.
+    """
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+    assigned: dict[str, list[ast.AST]] = {}
+    functions: dict[str, list[Any]] = {}
+    calls: list[ast.Call] = []
+
+    def bind(target: ast.AST, value: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            assigned.setdefault(target.id, []).append(value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                bind(element, value)
+        elif isinstance(target, ast.Starred):
+            bind(target.value, value)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, node.value)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and node.value is not None:
+            bind(node.target, node.value)
+        elif isinstance(node, ast.NamedExpr):
+            bind(node.target, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            bind(node.target, node.iter)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bind(item.optional_vars, item.context_expr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+    for fn_nodes in functions.values():
+        for fn in fn_nodes:
+            positional = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+            for name, default in zip(reversed(positional), reversed(fn.args.defaults)):
+                assigned.setdefault(name, []).append(default)
+            for kwonly, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+                if default is not None:
+                    assigned.setdefault(kwonly.arg, []).append(default)
+    for call in calls:
+        if isinstance(call.func, ast.Name) and call.func.id in functions:
+            for fn in functions[call.func.id]:
+                positional = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+                for name, arg in zip(positional, call.args):
+                    assigned.setdefault(name, []).append(arg)
+            for keyword in call.keywords:
+                if keyword.arg:
+                    assigned.setdefault(keyword.arg, []).append(keyword.value)
+
+    Candidate = tuple[str, bool]  # (leading text known so far, whether the whole value is known)
+    unknown: Candidate = ("", False)
+    memo: dict[str, list[Candidate]] = {}
+    pathlike_memo: dict[str, bool] = {}
+
+    def dedupe(items: list[Candidate]) -> list[Candidate]:
+        return list(dict.fromkeys(items))[:_PY_CANDIDATE_CAP]
+
+    def concat(left: list[Candidate], right: list[Candidate], sep: str) -> list[Candidate]:
+        out: list[Candidate] = []
+        for text_l, done_l in left:
+            if not done_l:
+                out.append((text_l, False))
+                continue
+            out.extend((text_l + sep + text_r if text_l and text_r else text_l + text_r, done_r) for text_r, done_r in right)
+        return dedupe(out)
+
+    def join_all(parts: list[ast.AST]) -> list[Candidate]:
+        acc: list[Candidate] = [("", True)]
+        for part in parts:
+            acc = concat(acc, value(part), "/")
+        return acc
+
+    def value(node: ast.AST) -> list[Candidate]:
+        if isinstance(node, ast.Constant):
+            return [(node.value, True)] if isinstance(node.value, str) else [unknown]
+        if isinstance(node, ast.Name):
+            if node.id not in memo:
+                memo[node.id] = [unknown]  # also stops cycles
+                found: list[Candidate] = []
+                for assigned_value in assigned.get(node.id, ()):
+                    found.extend(value(assigned_value))
+                memo[node.id] = dedupe(found) or [unknown]
+            return memo[node.id]
+        if isinstance(node, ast.JoinedStr):
+            acc: list[Candidate] = [("", True)]
+            for part in node.values:
+                acc = concat(acc, value(part), "")
+            return acc
+        if isinstance(node, ast.FormattedValue):
+            return value(node.value)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Add):
+                return concat(value(node.left), value(node.right), "")
+            if isinstance(node.op, ast.Div):
+                return concat(value(node.left), value(node.right), "/")
+            if isinstance(node.op, ast.Mod):
+                return dedupe([(t[: t.index("%")], False) if "%" in t else (t, d) for t, d in value(node.left)])
+            return dedupe([*value(node.left), *value(node.right)])
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            receiver = func.value if isinstance(func, ast.Attribute) else None
+            if name == "join" and receiver is not None and not isinstance(receiver, (ast.Constant, ast.JoinedStr)):
+                if isinstance(receiver, ast.Attribute) or (isinstance(receiver, ast.Name) and receiver.id in ("path", "posixpath", "ntpath")):
+                    absolute = [c for arg in node.args for c in value(arg) if c[0].startswith(("/", "\\")) or c[0][1:2] == ":"]
+                    return dedupe([*join_all(list(node.args)), *absolute])
+            if name in _PY_PATH_CTORS:
+                return join_all(list(node.args))
+            if name == "joinpath" and receiver is not None:
+                return join_all([receiver, *node.args])
+            if name == "home" and isinstance(receiver, ast.Name) and receiver.id in _PY_PATH_CTORS:
+                return [("~", True)]
+            if name in ("cwd", "getcwd"):
+                return [(".", True)]
+            found = list(value(receiver)) if receiver is not None else []
+            if name in _PY_PASS_THROUGH or (name == "join" and receiver is not None):
+                for arg in node.args:
+                    found.extend(value(arg))
+            return dedupe(found) or [unknown]
+        if isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred)):
+            return value(node.value)
+        if isinstance(node, ast.IfExp):
+            return dedupe([*value(node.body), *value(node.orelse)])
+        if isinstance(node, ast.BoolOp):
+            return dedupe([c for v in node.values for c in value(v)])
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return dedupe([c for element in node.elts for c in value(element)]) or [unknown]
+        if isinstance(node, ast.Dict):
+            return dedupe([c for element in (*node.keys, *node.values) if element is not None for c in value(element)]) or [unknown]
+        return [unknown]
+
+    def pathlike(node: ast.AST) -> bool:
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else "") in _PY_PATH_CTORS:
+                return True
+            return isinstance(func, ast.Attribute) and pathlike(func.value)
+        if isinstance(node, ast.Name):
+            if node.id in _PY_PATH_CTORS:
+                return True
+            if node.id not in pathlike_memo:
+                pathlike_memo[node.id] = False
+                pathlike_memo[node.id] = any(pathlike(v) for v in assigned.get(node.id, ()))
+            return pathlike_memo[node.id]
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return pathlike(node.value)
+        if isinstance(node, ast.BinOp):
+            return pathlike(node.left) or pathlike(node.right)
+        return False
+
+    def writes_mode(call: ast.Call, index: int) -> bool:
+        mode = call.args[index] if len(call.args) > index else next((k.value for k in call.keywords if k.arg == "mode"), None)
+        if mode is None:
+            return False
+        if isinstance(mode, ast.Constant) and isinstance(mode.value, str):
+            return any(c in mode.value for c in "wax+")
+        return True  # a mode the script computes: assume it writes
+
+    def path_args(call: ast.Call, indexes: Sequence[int]) -> list[ast.AST]:
+        return [call.args[i] for i in indexes if i < len(call.args)] + [k.value for k in call.keywords if k.arg in _PY_PATH_KWARGS]
+
+    written: list[ast.AST] = []
+    for call in calls:
+        func = call.func
+        if isinstance(func, ast.Name):
+            if func.id == "open" and writes_mode(call, 1):
+                written.extend(path_args(call, (0,)))
+            elif func.id in _PY_ARCHIVE_CTORS and writes_mode(call, 1):
+                written.extend(path_args(call, (0,)))
+        elif isinstance(func, ast.Attribute):
+            attr, base = func.attr, func.value
+            base_name = base.id if isinstance(base, ast.Name) else ""
+            if (base_name, attr) in _PY_QUALIFIED_WRITES:
+                written.extend(path_args(call, _PY_QUALIFIED_WRITES[(base_name, attr)]))
+            elif attr == "open" and base_name == "os":
+                flags = ast.dump(call.args[1]) if len(call.args) > 1 else ""
+                if any(flag in flags for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")):
+                    written.extend(path_args(call, (0,)))
+            elif attr == "open" and base_name in _PY_OPEN_MODULES:
+                if writes_mode(call, 1):
+                    written.extend(path_args(call, (0,)))
+            elif attr == "open":
+                if writes_mode(call, 0):
+                    written.append(base)
+            elif attr in _PY_ARCHIVE_CTORS:
+                if writes_mode(call, 1):
+                    written.extend(path_args(call, (0,)))
+            elif attr in _PY_PATH_METHODS_WRITING_RECEIVER:
+                written.append(base)
+            elif attr in _PY_PATH_METHODS_MOVING and pathlike(base):
+                written.append(base)
+                written.extend(path_args(call, (0,)))
+            elif attr in _PY_TO_FILE_METHODS:
+                written.extend(path_args(call, (0,)))
+
+    targets: list[str] = []
+    for expression in written:
+        for text, _ in value(expression):
+            text = text.strip()
+            if text and not _ESCAPE_ONLY_LITERAL_RE.match(text) and text not in targets:
+                targets.append(text)
+    return targets
+
+
 def _extract_shell_write_targets(command: str) -> list[str]:
     targets: list[str] = []
-    if (_HEREDOC_SCRIPT_RE.search(command) or _PIPED_SCRIPT_RE.search(command)) and (
-        _INLINE_WRITE_INDICATOR_RE.search(command)
-    ):
-        targets.extend(_iter_quoted_literals(command))
-    for segment in _split_shell_segments(command):
+    shell_text, scripts = _split_heredocs(command)
+    if _PIPED_SCRIPT_RE.search(shell_text) and _INLINE_WRITE_INDICATOR_RE.search(shell_text):
+        targets.extend(_iter_quoted_literals(shell_text))
+    for kind, body in scripts:
+        parsed = _python_write_targets(body) if kind == "python" else None
+        if parsed is not None:
+            targets.extend(parsed)
+        elif _INLINE_WRITE_INDICATOR_RE.search(body):
+            targets.extend(_iter_quoted_literals(body))
+    for segment in _split_shell_segments(shell_text):
         targets.extend(_extract_segment_write_targets(segment))
     return targets
 
