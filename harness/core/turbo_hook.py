@@ -65,6 +65,8 @@ TURBO_ALLOW_EXAMPLE_GLOBS: tuple[str, ...] = (
 
 _CD_VERBS = frozenset({"cd", "pushd", "chdir", "set-location", "sl"})
 _MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_FILE_EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
 
 
 class PolicyUnavailable(Exception):
@@ -263,9 +265,14 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     payload = json.loads(stdin_text)
     tool_input = hr._extract_input_mapping(payload)
 
-    # Customer Fabric workspace: any tool, any string argument (command, URL, MCP argument).
+    # Customer Fabric workspace: any tool, any string argument (command, URL, MCP argument). The content of a
+    # file edit is the exception: prose that merely names a workspace ("did not touch Contoso Prod") is not a
+    # use of it, so there only the workspace IDs count. A command, URL or any other argument matches both.
     haystack = " ".join([event.tool_name, *_strings(tool_input)]).lower()
-    for ident in policy.customer_workspaces:
+    idents = policy.customer_workspaces
+    if event.tool_name.strip().lower().replace("_", "") in _FILE_EDIT_TOOLS:
+        idents = tuple(i for i in idents if _GUID_RE.search(i))
+    for ident in idents:
         if ident in haystack:
             return _deny(
                 "TURBO.FABRIC.CUSTOMER_WORKSPACE",

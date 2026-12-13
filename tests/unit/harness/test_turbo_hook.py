@@ -120,6 +120,30 @@ class TestCustomerWorkspace(SessionCase):
     def test_mcp_call_and_name_matching_are_case_insensitive(self) -> None:
         self.assertDenied("mcp__fabric__list_items", "TURBO.FABRIC.CUSTOMER_WORKSPACE", workspace="contoso PROD")
 
+    def test_a_file_that_only_mentions_a_customer_workspace_name_may_be_written(self) -> None:
+        # denials 6 and 8: a report saying it did not touch the customer workspace.
+        text = "Không đụng Contoso Prod; chỉ đọc kết quả từ Lab."
+        self.assertAllowed("Write", file_path="docs/reports/review.md", content=text)
+        self.assertAllowed("Edit", file_path="docs/reports/review.md", old_string="a", new_string=text)
+        self.assertAllowed("MultiEdit", file_path="docs/reports/review.md", edits=[{"old_string": "a", "new_string": text}])
+        self.assertAllowed("NotebookEdit", notebook_path="nb.ipynb", new_source=text)
+
+    def test_a_file_that_embeds_a_customer_workspace_id_is_still_denied(self) -> None:
+        for tool, args in (
+            ("Write", {"file_path": "scripts/lab_kql.py", "content": f'WORKSPACE = "{CUSTOMER_ID}"'}),
+            ("Edit", {"file_path": "scripts/lab_kql.py", "old_string": "a", "new_string": f"id={CUSTOMER_ID.upper()}"}),
+            ("NotebookEdit", {"notebook_path": "nb.ipynb", "new_source": f"ws = '{CUSTOMER_ID}'"}),
+        ):
+            self.assertDenied(tool, "TURBO.FABRIC.CUSTOMER_WORKSPACE", **args)
+
+    def test_a_bash_command_or_url_naming_a_customer_workspace_by_name_is_still_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.FABRIC.CUSTOMER_WORKSPACE", command='fab ls -w "Contoso Prod"')
+        self.assertDenied("Bash", "TURBO.FABRIC.CUSTOMER_WORKSPACE", command="cat > notes.md <<'EOF'\nTask: look at Contoso Prod\nEOF")
+        self.assertDenied("WebFetch", "TURBO.FABRIC.CUSTOMER_WORKSPACE", url="https://api.fabric.microsoft.com/v1/workspaces?name=Contoso Prod")
+
+    def test_a_tool_with_a_path_argument_is_not_mistaken_for_a_file_edit(self) -> None:
+        self.assertDenied("mcp__fabric__get_item", "TURBO.FABRIC.CUSTOMER_WORKSPACE", path="Contoso Prod/Model.SemanticModel")
+
     def test_lab_workspace_is_allowed(self) -> None:
         self.assertAllowed("Bash", command=f"fab ls -w {LAB_ID}")
         self.assertAllowed("WebFetch", url=f"https://api.fabric.microsoft.com/v1/workspaces/{LAB_ID}/items")
