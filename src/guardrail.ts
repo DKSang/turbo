@@ -167,3 +167,25 @@ export function gateAgainstBaseline(results: GuardrailResult[], baselines: Guard
 /** Every layer ran without an engine error and has no unwaived error finding beyond its baseline (with no baselines: none at all). */
 export const guardrailsPassed = (results: GuardrailResult[], baselines: GuardrailBaseline[] = []): boolean =>
   gateAgainstBaseline(results, baselines).every((r) => r.status !== "error" && r.new_errors === 0);
+
+/** One commit of a target repo, checked out at `worktree`. */
+export interface GateCheckout {
+  commit: string;
+  worktree: string;
+}
+
+/** What a gate is given: the target repo's main checkout (its guardrail configuration) and the base and head commits to compare. */
+export interface GateInput {
+  repoRoot: string;
+  base: GateCheckout;
+  head: GateCheckout;
+}
+
+/** A way to decide a task's gate: the head's layer runs with their new findings against the base. Faster gates must return the same new findings as {@link fullGate}. */
+export type Gate = (input: GateInput) => Promise<GatedRun[]>;
+
+/** The reference gate: both layers on the whole base and the whole head. */
+export const fullGate: Gate = async ({ repoRoot, base, head }) => {
+  const baselines = await runBaseline(base.worktree, { repoRoot });
+  return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot }), baselines);
+};
