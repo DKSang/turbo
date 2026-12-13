@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ const C: TaskFixture = { feature: "demo", slug: "03-gamma", title: "Gamma", stat
 const ALL = ["demo/01-alpha", "demo/02-beta", "demo/03-gamma"];
 const scratch = () => realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-par-")));
 const lines = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cwd: string; start: number; end: number });
+const today = new Date().toISOString().slice(0, 10);
 const record = (repo: ReturnType<typeof buildTargetRepo>, id: string) => JSON.parse(readFileSync(path.join(runFolder(repo), `${id.replace("/", "__")}.json`), "utf8"));
 
 describe("independent tasks in one batch", () => {
@@ -87,9 +88,9 @@ describe("a task that waits", () => {
     });
 
     expect(r.exitCode).toBe(2);
-    // not started: no branch, no worktree, the task file untouched, still ready for the next run
+    // not started: no branch, no worktree, still ready for the next run; the file gains one dated note and keeps its status
     expect(repo.git("branch", "--list", "turbo/demo/02-beta")).toBe("");
-    expect(repo.readTask("demo", "02-beta")).toBe(beta);
+    expect(repo.readTask("demo", "02-beta")).toBe(`${beta.trimEnd()}\n\n## Comments\n\n- ${today}: held back, not started: prerequisite demo/01-alpha failed (ready-for-human).\n`);
     expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
     expect(r.heldBack[0]!.reason).toContain("demo/01-alpha failed");
     expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([["demo/01-alpha", "ready-for-human"], ["demo/03-gamma", "handed-off"]]);
@@ -124,6 +125,83 @@ describe("a task that waits", () => {
     expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
     expect(r.heldBack[0]!.reason).toContain("demo/01-alpha is ready-for-human");
     expect(repo.git("branch", "--list", "turbo/*")).toBe("");
+  });
+});
+
+describe("a task whose prerequisite is not built in this run", () => {
+  const heldBackNote = (repo: ReturnType<typeof buildTargetRepo>, reason: RegExp) => {
+    const text = repo.readTask("demo", "02-beta");
+    expect(text).toContain("**Status:** ready-for-agent");
+    expect(text.match(new RegExp(`^- ${today}: held back, not started: .*$`, "gm"))).toHaveLength(1);
+    expect(text).toMatch(reason);
+  };
+
+  it.each([["in-progress"], ["needs-info"], ["needs-triage"]])("is held back, with a note, when the prerequisite is %s", async (status) => {
+    const repo = buildTargetRepo([{ ...A, status }, { ...B, blockedBy: "01" }]);
+
+    const r = await turbo(repo, { implementer: { writes: { "beta.txt": "x\n" } } });
+
+    expect(r.exitCode).toBe(2);
+    expect(r.results).toEqual([]);
+    expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
+    expect(r.heldBack[0]!.reason).toContain(`demo/01-alpha is ${status}`);
+    expect(repo.git("branch", "--list", "turbo/*")).toBe("");
+    heldBackNote(repo, new RegExp(`prerequisite demo/01-alpha is ${status}`));
+    expect(r.output).toMatch(/held back\s+demo\/02-beta/);
+  });
+
+  it("is held back when the prerequisite has no status at all", async () => {
+    const repo = buildTargetRepo([{ ...A, status: "" }, { ...B, blockedBy: "01" }]);
+
+    const r = await turbo(repo, {});
+
+    expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
+    expect(r.heldBack[0]!.reason).toContain("demo/01-alpha has no status");
+  });
+
+  it("forks from the branch of a prerequisite handed off in an earlier run", async () => {
+    const repo = buildTargetRepo([{ ...A, status: "handed-off" }, { ...B, blockedBy: "01" }]);
+    repo.git("checkout", "-q", "-b", "turbo/demo/01-alpha");
+    writeFileSync(path.join(repo.root, "alpha.txt"), "from an earlier run\n");
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "alpha");
+    repo.git("checkout", "-q", "main");
+
+    const r = await turbo(repo, { implementer: { writes: { "beta.txt": "x\n" } } });
+
+    expect(r.exitCode).toBe(0);
+    expect(r.heldBack).toEqual([]);
+    expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([["demo/02-beta", "handed-off"]]);
+    expect(repo.git("show", "turbo/demo/02-beta:alpha.txt")).toBe("from an earlier run\n");
+    expect(record(repo, "demo/02-beta").base_branch).toBe("turbo/demo/01-alpha");
+  });
+
+  it("is held back, with a note, when the prerequisite was handed off but its branch is gone", async () => {
+    const repo = buildTargetRepo([{ ...A, status: "handed-off" }, { ...B, blockedBy: "01" }]);
+
+    const r = await turbo(repo, { implementer: { writes: { "beta.txt": "x\n" } } });
+
+    expect(r.exitCode).toBe(2);
+    expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
+    expect(r.heldBack[0]!.reason).toContain("branch turbo/demo/01-alpha");
+    expect(repo.git("branch", "--list", "turbo/*")).toBe("");
+    heldBackNote(repo, /prerequisite demo\/01-alpha was handed off but its branch turbo\/demo\/01-alpha is missing/);
+  });
+
+  it("is held back when it would have to build on two prerequisites", async () => {
+    const repo = buildTargetRepo([{ ...A, status: "handed-off" }, { ...B, status: "handed-off" }, { ...C, blockedBy: "01, 02" }]);
+    for (const [branch, file] of [["turbo/demo/01-alpha", "alpha.txt"], ["turbo/demo/02-beta", "beta.txt"]] as const) {
+      repo.git("checkout", "-q", "-b", branch);
+      writeFileSync(path.join(repo.root, file), "x\n");
+      repo.git("add", "-A");
+      repo.git("commit", "-q", "-m", file);
+      repo.git("checkout", "-q", "main");
+    }
+
+    const r = await turbo(repo, {});
+
+    expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/03-gamma"]);
+    expect(r.heldBack[0]!.reason).toContain("cannot build on more than one");
   });
 });
 

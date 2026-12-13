@@ -1,12 +1,13 @@
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
 import { createRunFolder, writeOrchestratorRecord, type RunFolder } from "./evidence.js";
+import { git } from "./git.js";
 import { orchestrate } from "./orchestrator.js";
 import { reapAgentProcesses } from "./process-tree.js";
 import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "./target-repo.js";
 import { describeStale, findStale, removeRunLock, writeRunLock, type StaleTask } from "./stale.js";
-import { runTask, type TaskResult } from "./task-runner.js";
-import { loadTasks, resolveBlockers, selectReady, type Task } from "./task-source.js";
+import { runTask, taskBranch, type TaskResult } from "./task-runner.js";
+import { appendComment, loadTasks, resolveBlockers, selectReady, type Task } from "./task-source.js";
 
 export interface TurboOptions {
   targetRepo: string;
@@ -17,6 +18,7 @@ export interface TurboOptions {
 }
 
 export interface HeldBack {
+  kind: "held-back";
   task: Task;
   /** Why Turbo did not start it. Its status stays `ready-for-agent`, so the next run picks it up again. */
   reason: string;
@@ -33,21 +35,31 @@ export interface TurboResult {
   stale: StaleTask[];
 }
 
-/** Where a task that ran after its prerequisite forks from, or why it must not start. */
-function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>): { heldBack: string } | { baseBranch?: string } {
-  const built: TaskResult[] = [];
+const branchExists = async (repoRoot: string, branch: string): Promise<boolean> =>
+  (await git(repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).exitCode === 0;
+
+/**
+ * Where a task forks from, or why it must not start. Every prerequisite has to be handed off: built in this run, or
+ * in an earlier one with its branch still there. A task is never built on missing work.
+ */
+async function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>, repoRoot: string): Promise<{ heldBack: string } | { baseBranch?: string }> {
+  const bases: { id: string; branch: string }[] = [];
   for (const blocker of resolveBlockers(task, all)) {
     const outcome = done.get(blocker.id);
-    if (outcome && "reason" in outcome && !("outcome" in outcome)) return { heldBack: `prerequisite ${blocker.id} was held back` };
-    if (outcome && "outcome" in outcome) {
+    if (outcome?.kind === "held-back") return { heldBack: `prerequisite ${blocker.id} was held back` };
+    if (outcome) {
       if (outcome.outcome !== "handed-off") return { heldBack: `prerequisite ${blocker.id} failed (${outcome.outcome})` };
-      built.push(outcome);
-    } else if (blocker.status === "ready-for-human") {
-      return { heldBack: `prerequisite ${blocker.id} is ready-for-human` };
+      bases.push({ id: blocker.id, branch: outcome.branch });
+      continue;
     }
+    // Not built in this run: only a handoff from an earlier run counts.
+    if (blocker.status !== "handed-off") return { heldBack: `prerequisite ${blocker.id} ${blocker.status ? `is ${blocker.status}` : "has no status"}` };
+    const branch = taskBranch(blocker);
+    if (!(await branchExists(repoRoot, branch))) return { heldBack: `prerequisite ${blocker.id} was handed off but its branch ${branch} is missing` };
+    bases.push({ id: blocker.id, branch });
   }
-  if (built.length > 1) return { heldBack: `it has several prerequisites built in this run (${built.map((r) => r.task.id).join(", ")}) and Turbo cannot build on more than one` };
-  return built[0] ? { baseBranch: built[0].branch } : {};
+  if (bases.length > 1) return { heldBack: `it has several prerequisites (${bases.map((b) => b.id).join(", ")}) and Turbo cannot build on more than one` };
+  return bases[0] ? { baseBranch: bases[0].branch } : {};
 }
 
 /** Start Turbo on a target repo: pick the `ready-for-agent` tasks, let the Orchestrator plan them, and run them. */
@@ -98,9 +110,12 @@ async function runPlanned(options: TurboOptions, out: (line: string) => void, ta
     for (const id of batch.tasks) {
       const task = byId.get(id)!;
       order.push(id);
-      const check = checkPrerequisites(task, tasks, done);
-      if ("heldBack" in check) done.set(id, { task, reason: check.heldBack });
-      else starting.push({ task, baseBranch: check.baseBranch ?? target.baseBranch });
+      const check = await checkPrerequisites(task, tasks, done, target.root);
+      if ("heldBack" in check) {
+        done.set(id, { kind: "held-back", task, reason: check.heldBack });
+        // Status stays as it is, so the next run picks the task up again.
+        appendComment(task, `held back, not started: ${check.heldBack}.`);
+      } else starting.push({ task, baseBranch: check.baseBranch ?? target.baseBranch });
     }
     // The tasks of a batch run in parallel; one failing does not cancel the others.
     const settled = await Promise.allSettled(
@@ -117,14 +132,14 @@ async function runPlanned(options: TurboOptions, out: (line: string) => void, ta
     if (crashed) throw (crashed as PromiseRejectedResult).reason;
   }
 
-  const results = order.map((id) => done.get(id)!).filter((r): r is TaskResult => "outcome" in r);
-  const heldBack = order.map((id) => done.get(id)!).filter((r): r is HeldBack => !("outcome" in r));
+  const results = order.map((id) => done.get(id)!).filter((r): r is TaskResult => r.kind === "task");
+  const heldBack = order.map((id) => done.get(id)!).filter((r): r is HeldBack => r.kind === "held-back");
   writeOrchestratorRecord(run, { ...planRecord, held_back: heldBack.map((h) => ({ task: h.task.id, reason: h.reason })) });
 
   out(`Turbo run ${run.id} on ${target.root}`);
   for (const id of order) {
     const r = done.get(id)!;
-    if (!("outcome" in r)) {
+    if (r.kind === "held-back") {
       out(`${"held back".padEnd(16)} ${r.task.id}  (not started)`);
       out(`${"".padEnd(16)} reason: ${r.reason}`);
       continue;

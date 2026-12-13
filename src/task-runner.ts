@@ -21,6 +21,7 @@ export interface TaskRunContext {
 }
 
 export interface TaskResult {
+  kind: "task";
   task: Task;
   outcome: Outcome;
   branch: string;
@@ -232,5 +233,5 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   setStatus(task, outcome);
   const rounds = record.fix_rounds === 0 ? "" : ` after ${record.fix_rounds} fix round${record.fix_rounds === 1 ? "" : "s"}`;
   appendComment(task, reason === undefined ? `handed-off on branch ${branch}; guardrails passed${rounds}.` : `ready-for-human: ${reason}. Branch ${branch} kept.`);
-  return { task, outcome, branch, reason, evidencePath };
+  return { kind: "task", task, outcome, branch, reason, evidencePath };
 }

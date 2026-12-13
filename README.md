@@ -42,10 +42,12 @@ blocked task after its prerequisite); an unusable plan stops the run with exit c
 ready task needs no Orchestrator. The plan, the Orchestrator's reply and the tasks held back are recorded in
 `.turbo/runs/<run id>/orchestrator/plan.json`.
 
-One task failing does not cancel the others. A task whose prerequisite (`Blocked by:`, matched by id, file name or number
-prefix within the feature) failed, was held back, or is still `ready-for-human` from an earlier run is not started: it is
-listed as `held back` in the run summary and keeps `ready-for-agent`. A task with one prerequisite built in the same run
-forks from that prerequisite's branch, so it builds on its work.
+One task failing does not cancel the others. A task is only started when every prerequisite (`Blocked by:`, matched by
+id, file name or number prefix within the feature) is handed off: built in the same run, or in an earlier run with its
+branch `turbo/<feature>/<task>` still there. A task whose prerequisite failed, was held back, or has any other status
+(`in-progress`, `needs-info`, `ready-for-human`, none) or a missing branch is not started: it is listed as `held back` in
+the run summary, gets one dated note under its `## Comments` heading, and keeps `ready-for-agent`. A task with one
+prerequisite handed off forks from that prerequisite's branch, so it builds on its work; Turbo cannot build on several.
 
 Each ready task gets its own worktree and branch `turbo/<feature>/<task>` (the target's checked-out branch and working
 tree stay untouched; Turbo never pushes), then the Turbo guardrail runs on it. Exit code 0: nothing failed; 1: refused to
