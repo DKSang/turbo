@@ -123,7 +123,7 @@ describe("outcome notes under ## Comments", () => {
     const comments = repo.readTask("greet", "01-add-greeting").split("## Comments")[1]!.trim().split("\n");
     expect(comments).toHaveLength(2);
     expect(comments[0]).toBe("- 2026-01-01: earlier note");
-    expect(comments[1]).toMatch(/^- \d{4}-\d{2}-\d{2}: handed-off on branch turbo\/greet\/01-add-greeting; guardrails passed after 1 fix round\.$/);
+    expect(comments[1]).toMatch(/^- \d{4}-\d{2}-\d{2}: handed-off on branch turbo\/greet\/01-add-greeting; no new guardrail findings after 1 fix round\.$/);
   });
 
   it("records the give-up reason in the note, creating the heading when absent", async () => {

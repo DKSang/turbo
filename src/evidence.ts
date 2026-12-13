@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { GuardrailResult } from "./guardrail.js";
+import type { Finding, GuardrailLayer, GuardrailResult } from "./guardrail.js";
 import type { HookDenial } from "./hooks.js";
 import type { ReviewRecord } from "./review.js";
 
@@ -33,7 +33,13 @@ export interface TaskRunRecord {
     commits: string[];
     log_file?: string;
   }[];
-  guardrail_runs: (GuardrailResult & { after: GateStage; fix_round?: number })[];
+  /**
+   * Each layer's run on the base commit before the Implementer started: the findings that were already there.
+   * Absent on records written before baselines existed.
+   */
+  guardrail_baseline?: { layer: GuardrailLayer; status: GuardrailResult["status"]; errors: number; ran_at: string; error?: string }[];
+  /** `new_errors` and `new_findings` are the unwaived errors not in the layer's baseline; a layer passes when there are none. */
+  guardrail_runs: (GuardrailResult & { after: GateStage; fix_round?: number; new_errors?: number; new_findings?: Finding[] })[];
   /** Present once the Reviewer has run. */
   review?: ReviewRecord;
   hook_denials: HookDenial[];
@@ -46,19 +52,22 @@ export interface TaskRunRecord {
 
 /**
  * The short evidence summary that is the final commit message of a handoff branch, ready to paste into a PR:
- * task, outcome, fix rounds used, the guardrail layers that passed on the last run, and what is still open.
+ * task, outcome, fix rounds used, the guardrail layers with no new findings on the last run (compared to the
+ * base commit, with the count of findings that were already there), and what is still open.
  */
 export function handoffSummary(record: TaskRunRecord, maxFixRounds: number): string {
-  const latest = new Map<string, string>();
-  for (const g of record.guardrail_runs) latest.set(g.layer, g.status);
-  const passed = [...latest].filter(([, status]) => status === "pass").map(([layer]) => layer);
+  const latest = new Map<string, TaskRunRecord["guardrail_runs"][number]>();
+  for (const g of record.guardrail_runs) latest.set(g.layer, g);
+  const passed = [...latest.values()].filter((g) => g.status !== "error" && (g.new_errors ?? (g.status === "pass" ? 0 : 1)) === 0).map((g) => g.layer);
+  const preExisting = (record.guardrail_baseline ?? []).filter((b) => passed.includes(b.layer)).reduce((n, b) => n + b.errors, 0);
+  const layers = passed.length ? `${passed.join(", ")} (no new findings vs base${preExisting ? `; ${preExisting} pre-existing` : ""})` : "none";
   return [
     `turbo: ${record.task.id} handed off`,
     "",
     `Task: ${record.task.id} - ${record.task.title}`,
     "Outcome: handed-off",
     `Fix rounds: ${record.fix_rounds} of ${maxFixRounds}`,
-    `Guardrail layers passed: ${passed.length ? passed.join(", ") : "none"}`,
+    `Guardrail layers passed: ${layers}`,
     ...(record.open_items.length ? ["Open items:", ...record.open_items.map((i) => `- ${i}`)] : ["Open items: none"]),
     `Run: ${record.run_id} (evidence record kept outside the branch)`,
   ].join("\n");

@@ -111,4 +111,61 @@ export async function runGuardrails(worktreePath: string, options: GuardrailOpti
   return repo ? [turbo, repo] : [turbo];
 }
 
-export const guardrailsPassed = (results: GuardrailResult[]): boolean => results.every((r) => r.status === "pass");
+/** Unwaived error findings: the only ones that fail a layer. */
+const unwaivedErrors = (g: GuardrailResult): Finding[] => g.findings.filter((f) => f.severity === "error" && !f.waived_by);
+
+/** A finding's identity for comparing against the base: rule, path and message, never the line number. */
+const findingKey = (f: Finding): string => JSON.stringify([f.rule_id, f.path ?? "", f.message]);
+
+/**
+ * The unwaived error findings of `result` that are not in `baseline` (the same layer's run on the base commit).
+ * Findings match by rule id, path and message, as a multiset: when the baseline holds 2 identical findings and the
+ * result 3, one is new. Without a baseline every unwaived error is new.
+ */
+export function newErrors(result: GuardrailResult, baseline?: GuardrailResult): Finding[] {
+  const left = new Map<string, number>();
+  for (const f of baseline ? unwaivedErrors(baseline) : []) left.set(findingKey(f), (left.get(findingKey(f)) ?? 0) + 1);
+  return unwaivedErrors(result).filter((f) => {
+    const n = left.get(findingKey(f)) ?? 0;
+    if (n > 0) left.set(findingKey(f), n - 1);
+    return n === 0;
+  });
+}
+
+/** A layer's run on the base commit, kept to compare the later runs against. `ran_at` is an ISO timestamp. */
+export interface GuardrailBaseline {
+  result: GuardrailResult;
+  ran_at: string;
+}
+
+/** What the evidence record keeps of a baseline: counts and when it ran, not its findings. */
+export const baselineRecord = (b: GuardrailBaseline) => ({
+  layer: b.result.layer,
+  status: b.result.status,
+  errors: unwaivedErrors(b.result).length,
+  ran_at: b.ran_at,
+  ...(b.result.error ? { error: b.result.error } : {}),
+});
+
+/** Run both layers on a worktree at its base commit, before the Implementer starts. */
+export async function runBaseline(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailBaseline[]> {
+  const ran_at = new Date().toISOString();
+  return (await runGuardrails(worktreePath, options)).map((result) => ({ result, ran_at }));
+}
+
+/** A layer run with its comparison to the base: engine errors stay errors; otherwise it passes when it has no new error. */
+export interface GatedRun extends GuardrailResult {
+  new_errors: number;
+  new_findings: Finding[];
+}
+
+export function gateAgainstBaseline(results: GuardrailResult[], baselines: GuardrailBaseline[]): GatedRun[] {
+  return results.map((r) => {
+    const fresh = newErrors(r, baselines.find((b) => b.result.layer === r.layer)?.result);
+    return { ...r, new_errors: fresh.length, new_findings: fresh };
+  });
+}
+
+/** Every layer ran without an engine error and has no unwaived error finding beyond its baseline (with no baselines: none at all). */
+export const guardrailsPassed = (results: GuardrailResult[], baselines: GuardrailBaseline[] = []): boolean =>
+  gateAgainstBaseline(results, baselines).every((r) => r.status !== "error" && r.new_errors === 0);

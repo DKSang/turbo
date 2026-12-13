@@ -1,5 +1,5 @@
 import { COMPLETION_SIGNAL } from "./agents.js";
-import type { GuardrailResult } from "./guardrail.js";
+import type { GatedRun } from "./guardrail.js";
 import { FINDINGS_CLOSE, FINDINGS_OPEN } from "./review.js";
 import type { Task } from "./task-source.js";
 
@@ -27,19 +27,18 @@ export function implementerPrompt(task: Task): string {
 }
 
 /**
- * Fix prompt for a fresh Implementer iteration after the guardrails failed. Lists every unwaived error finding of
- * every failing layer with its rule id, location and fix hint. Plain text only (no shell expressions), like the
+ * Fix prompt for a fresh Implementer iteration after the guardrails failed. Lists the new findings of every failing
+ * layer (unwaived errors the base commit did not already have) with rule id, location and fix hint; findings that
+ * were there before the task are not mentioned. Plain text only (no shell expressions), like the
  * implementer prompt.
  */
-export function fixPrompt(task: Task, results: GuardrailResult[], round: number, maxRounds: number): string {
+export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRounds: number): string {
   const blocks = results
-    .filter((r) => r.status === "fail")
+    .filter((r) => r.status !== "error" && r.new_errors > 0)
     .map((r) => {
-      const findings = r.findings.filter((f) => !f.waived_by);
-      const errors = findings.filter((f) => f.severity === "error");
       return [
         `Guardrail layer "${r.layer}":`,
-        ...(errors.length > 0 ? errors : findings).map((f) => {
+        ...r.new_findings.map((f) => {
           const where = f.path ? `${f.path}${f.line ? `:${f.line}` : ""}` : "(whole repository)";
           return [`- Rule ${f.rule_id} at ${where}`, `  Problem: ${f.message}`, `  Fix hint: ${f.fix_hint}`].join("\n");
         }),
@@ -47,7 +46,7 @@ export function fixPrompt(task: Task, results: GuardrailResult[], round: number,
     });
   return [
     `You are the Implementer, back for fix round ${round} of ${maxRounds} on one task in this repository.`,
-    "The guardrails ran on your committed work and failed. Fix the cause of each finding below in the code. Do not hide it, disable the rule, or add an exception.",
+    "The guardrails ran on your committed work and found new problems that the code did not have before your task. Fix the cause of each finding below in the code. Do not hide it, disable the rule, or add an exception. Ignore any other guardrail finding in this repository: it was there before your task.",
     "",
     "Rules:",
     "- Follow this repository's own instructions (AGENTS.md, CLAUDE.md, GLOSSARY.md, docs/adr/) where they exist.",

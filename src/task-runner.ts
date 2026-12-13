@@ -4,7 +4,7 @@ import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
-import { guardrailsPassed, runGuardrails, type GuardrailResult } from "./guardrail.js";
+import { baselineRecord, gateAgainstBaseline, guardrailsPassed, runBaseline, runGuardrails, type GatedRun, type GuardrailBaseline } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
@@ -37,15 +37,15 @@ export const taskBranch = (task: Task): string =>
 /** Fix rounds a task gets in total, whichever agent's commit failed the guardrails. */
 export const MAX_FIX_ROUNDS = 3;
 
-const describeLayer = (g: GuardrailResult): string => {
+const describeLayer = (g: GatedRun): string => {
   if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;
-  const rules = [...new Set(g.findings.filter((f) => !f.waived_by).map((f) => f.rule_id))].slice(0, 5).join(", ");
-  return `${g.layer} layer ${g.summary?.errors ?? 0} error(s)${rules ? ` (${rules})` : ""}`;
+  const rules = [...new Set(g.new_findings.map((f) => f.rule_id))].slice(0, 5).join(", ");
+  return `${g.layer} layer ${g.new_errors} new error(s)${rules ? ` (${rules})` : ""}`;
 };
 
 /** One line naming every layer that did not pass. */
-const describeGuardrails = (results: GuardrailResult[]): string => {
-  const bad = results.filter((g) => g.status !== "pass");
+const describeGuardrails = (results: GatedRun[]): string => {
+  const bad = results.filter((g) => g.status === "error" || g.new_errors > 0);
   return `guardrail ${bad.every((g) => g.status === "error") ? "error" : "failed"}: ${bad.map(describeLayer).join("; ")}`;
 };
 
@@ -56,6 +56,8 @@ interface Build {
   sandbox: Sandbox;
   session: SafetySession;
   record: TaskRunRecord;
+  /** Each layer's findings on the base commit; a gate run fails only on errors beyond these. */
+  baselines: GuardrailBaseline[];
 }
 
 /**
@@ -108,19 +110,20 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
 }
 
 /**
- * Gate the worktree with every guardrail layer; while a layer fails, send its findings back to the Implementer as a
+ * Gate the worktree with every guardrail layer; a layer fails only on unwaived errors that its baseline (the base
+ * commit's own findings) does not have. While a layer fails, send its new findings back to the Implementer as a
  * fresh fix iteration, up to MAX_FIX_ROUNDS fix rounds per task (counted in `record.fix_rounds`, so a later caller,
  * such as one gating a Reviewer's commit, shares the same budget). Returns why the task cannot be handed off, or
  * undefined when every layer passes.
  */
 async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   const gate = async (stage: GateStage) => {
-    const results = await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot });
+    const results = gateAgainstBaseline(await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot }), b.baselines);
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;
   };
   let results = await gate(after);
-  while (!guardrailsPassed(results)) {
+  while (!guardrailsPassed(results, b.baselines)) {
     // An engine error has no findings to hand back: a fix round cannot help.
     if (results.some((g) => g.status === "error")) return describeGuardrails(results);
     if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
@@ -176,9 +179,12 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
     // Parallel tasks share the target's .git: worktrees are created and removed one at a time.
     const sandbox = await withRepoLock(ctx.repoRoot, () => createSandbox({ branch, baseBranch: ctx.baseBranch, sandbox: noSandbox(), cwd: ctx.repoRoot }));
     try {
+      // The base commit's own findings, before any agent has touched the worktree.
+      const baselines = await runBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot });
+      record.guardrail_baseline = baselines.map(baselineRecord);
       // No agent starts without the safety hooks: if the policy cannot be compiled, the task fails here.
       session = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
-      const build: Build = { task, ctx, sandbox, session, record };
+      const build: Build = { task, ctx, sandbox, session, record, baselines };
       const { problem, commits } = await implement(build, implementerPrompt(task));
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
@@ -219,6 +225,6 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
 
   setStatus(task, outcome);
   const rounds = record.fix_rounds === 0 ? "" : ` after ${record.fix_rounds} fix round${record.fix_rounds === 1 ? "" : "s"}`;
-  appendComment(task, reason === undefined ? `handed-off on branch ${branch}; guardrails passed${rounds}.` : `ready-for-human: ${reason}. Branch ${branch} kept.`);
+  appendComment(task, reason === undefined ? `handed-off on branch ${branch}; no new guardrail findings${rounds}.` : `ready-for-human: ${reason}. Branch ${branch} kept.`);
   return { kind: "task", task, outcome, branch, reason, evidencePath };
 }
