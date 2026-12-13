@@ -98,6 +98,18 @@ guardrail run per layer per task. The record keeps each run's full summary and f
 `new_findings`, and `guardrail_baseline` (per layer: status, unwaived error count, when it ran). "Guardrail layers passed"
 in the handoff summary means no new errors, for example `turbo, repo (no new findings vs base; 12 pre-existing)`.
 
+### No comments
+
+Layer one enables `layer2_static.comments_slop.forbid_comments`: every code comment in a `.py`, `.ts`, `.tsx`, `.js`,
+`.jsx`, `.mjs` or `.cjs` file is an error (`L2.COMMENT.FORBIDDEN`, one finding per comment; `#` and `//` inside strings and
+template literals are not comments). Comments go stale and mislead readers, so a constraint belongs in a name, a type, a
+test or a check. Allowed: tool directives (Python `# type: ignore`, `# noqa`, `# pragma`, `# fmt:`, `# pyright:`,
+`# mypy:`, shebang, encoding cookie; JS/TS `eslint-*`, `@ts-expect-error`, `@ts-ignore`, `/// <reference>`,
+`prettier-ignore`, `istanbul ignore`, `biome-ignore`), a license or copyright header at the top of a file, a `TODO`/`FIXME`
+with a ticket id, and `/** */` doc comments on exported API in JS/TS (Python docstrings are strings, never flagged). The
+option is off by default, so a target's own layer is unchanged, and thanks to the baseline only new comments fail a task.
+Turbo's own code follows the rule; `tests/unit/harness/test_no_comments_rule.py` enforces it.
+
 ## Reviewer
 
 When both guardrail layers pass after the Implementer, a Reviewer runs: a separate Claude Code invocation (`claude-opus-5-5`,

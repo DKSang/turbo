@@ -507,7 +507,9 @@ def _scan_jsts_source_comments(text: str) -> list[_SourceComment]:
                 continue
 
         if ch == "{":
-            braces.append(_JS_EXPORTED_BODY_RE.match("".join(statement)) is not None)
+            header = "".join(statement)
+            is_member_literal = bool(braces) and braces[-1] and "(" not in header
+            braces.append(_JS_EXPORTED_BODY_RE.match(header) is not None or is_member_literal)
             statement = []
             regex_allowed = True
         elif ch == "}":

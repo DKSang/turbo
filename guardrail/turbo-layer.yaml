@@ -6,3 +6,7 @@ project:
 
 extends:
   - builtin:base
+
+layer2_static:
+  comments_slop:
+    forbid_comments: true
