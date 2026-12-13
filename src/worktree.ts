@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { gitWithin } from "./git.js";
 
@@ -46,7 +46,7 @@ export async function removeWorktree(repoRoot: string, target: string): Promise<
   try {
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
     // git leaves the folder behind when it stops halfway; delete what is left, then drop the registration.
-    rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
   } catch {
     // nothing more to do: a leftover shows up in `git worktree list`
