@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from harness.core.layer2_static.builtins.escape_hatches import (
+    _JS_REGEX_PRECEDING_KEYWORDS,
+    _scan_jsts_regex_literal,
     extract_jsts_comments_and_code,
     extract_python_comments_cached,
 )
@@ -373,6 +376,235 @@ def _ticket_config(ctx: CheckContext) -> tuple[bool, re.Pattern[str]]:
     return require_ticket, compiled
 
 
+_PY_DIRECTIVE_RE = re.compile(r"^#\s*(?:type:\s*ignore|noqa\b|pragma\b|fmt:|pyright:|mypy:)", re.IGNORECASE)
+_PY_ENCODING_COOKIE_RE = re.compile(r"^#.*?coding[:=]\s*[-\w.]+")
+_JS_DIRECTIVE_RE = re.compile(
+    r"^(?:eslint-|@ts-expect-error|@ts-ignore|prettier-ignore|istanbul\s+ignore|biome-ignore)"
+)
+_JS_TRIPLE_SLASH_REFERENCE_RE = re.compile(r"^///\s*<reference\b")
+_LICENSE_RE = re.compile(r"license|copyright", re.IGNORECASE)
+_JS_EXPORTED_BODY_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:(?:abstract\s+)?(?:class|interface|enum)\b|type\b[^=]*=\s*$)"
+)
+_JS_EXPORT_KEYWORD_RE = re.compile(r"export\b")
+
+FORBIDDEN_COMMENT_RULE_ID = "L2.COMMENT.FORBIDDEN"
+
+
+@dataclass(frozen=True)
+class _SourceComment:
+    start_line: int
+    end_line: int
+    text: str
+    standalone: bool
+    code_before: bool
+    exported_doc: bool = False
+
+
+def _scan_jsts_source_comments(text: str) -> list[_SourceComment]:
+    """Scan JS/TS source into whole comments, skipping strings, nested templates and regex literals."""
+    comments: list[_SourceComment] = []
+    n = len(text)
+    i = 0
+    if text.startswith("#!"):
+        newline = text.find("\n")
+        i = n if newline == -1 else newline
+    line = 1
+    line_start = 0
+    seen_code = False
+    regex_allowed = True
+    in_template = False
+    braces: list[bool] = []
+    suspended_braces: list[list[bool]] = []
+    statement: list[str] = []
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_template:
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    line += 1
+                    line_start = i + 2
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+                regex_allowed = False
+            elif ch == "$" and nxt == "{":
+                in_template = False
+                suspended_braces.append(braces)
+                braces = []
+                i += 2
+                continue
+            elif ch == "\n":
+                line += 1
+                line_start = i + 1
+            i += 1
+            continue
+
+        if ch == "\n":
+            line += 1
+            line_start = i + 1
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            comments.append(
+                _SourceComment(line, line, text[i:end], text[line_start:i].strip() == "", seen_code)
+            )
+            i = end
+            continue
+
+        if ch == "/" and nxt == "*":
+            end = text.find("*/", i + 2)
+            stop = n if end == -1 else end + 2
+            block = text[i:stop]
+            exported_doc = False
+            if block.startswith("/**") and block != "/**/":
+                following = text[stop:].lstrip()
+                exported_doc = _JS_EXPORT_KEYWORD_RE.match(following) is not None or (bool(braces) and braces[-1])
+            end_line = line + block.count("\n")
+            comments.append(
+                _SourceComment(line, end_line, block, text[line_start:i].strip() == "", seen_code, exported_doc)
+            )
+            line = end_line
+            last_newline = block.rfind("\n")
+            if last_newline != -1:
+                line_start = i + last_newline + 1
+            i = stop
+            continue
+
+        seen_code = True
+
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < n and text[j] != ch and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = min(j + 1, n)
+            statement.append('"')
+            regex_allowed = False
+            continue
+
+        if ch == "`":
+            in_template = True
+            statement.append('"')
+            i += 1
+            continue
+
+        if ch == "/" and regex_allowed:
+            regex_end = _scan_jsts_regex_literal(text, i)
+            if regex_end is not None:
+                i = regex_end
+                statement.append("/")
+                regex_allowed = False
+                continue
+
+        if ch == "{":
+            braces.append(_JS_EXPORTED_BODY_RE.match("".join(statement)) is not None)
+            statement = []
+            regex_allowed = True
+        elif ch == "}":
+            statement = []
+            if braces:
+                braces.pop()
+            elif suspended_braces:
+                braces = suspended_braces.pop()
+                in_template = True
+                i += 1
+                continue
+            regex_allowed = False
+        elif ch == ";":
+            statement = []
+            regex_allowed = True
+        elif ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                j += 1
+            statement.append(text[i:j] + " ")
+            regex_allowed = text[i:j] in _JS_REGEX_PRECEDING_KEYWORDS
+            i = j
+            continue
+        else:
+            statement.append(ch)
+            regex_allowed = ch not in (")", "]", ".") and not ch.isdigit()
+        i += 1
+
+    return comments
+
+
+def _python_source_comments(comments: list[tuple[int, str, bool]], text: str) -> list[_SourceComment]:
+    first_code_line = next(
+        (
+            number
+            for number, raw in enumerate(text.splitlines(), start=1)
+            if raw.strip() and not raw.lstrip().startswith("#")
+        ),
+        None,
+    )
+    return [
+        _SourceComment(
+            line_no,
+            line_no,
+            raw,
+            standalone,
+            first_code_line is not None and line_no > first_code_line,
+        )
+        for line_no, raw, standalone in comments
+    ]
+
+
+def _is_tool_directive(comment: _SourceComment, *, is_python: bool) -> bool:
+    if is_python:
+        if _PY_DIRECTIVE_RE.match(comment.text):
+            return True
+        if comment.start_line == 1 and comment.text.startswith("#!"):
+            return True
+        return comment.start_line <= 2 and _PY_ENCODING_COOKIE_RE.match(comment.text) is not None
+    if _JS_TRIPLE_SLASH_REFERENCE_RE.match(comment.text):
+        return True
+    return _JS_DIRECTIVE_RE.match(_strip_comment_prefix(comment.text, is_python=False)) is not None
+
+
+def _find_forbidden_comments(
+    comments: list[_SourceComment],
+    *,
+    is_python: bool,
+    require_ticket: bool,
+    ticket_re: re.Pattern[str],
+) -> list[_SourceComment]:
+    candidates: list[_SourceComment] = []
+    for comment in comments:
+        if _is_tool_directive(comment, is_python=is_python) or comment.exported_doc:
+            continue
+        marker = _TODO_MARKER_RE.search(comment.text)
+        if marker and (ticket_re.search(comment.text) is not None or require_ticket):
+            continue
+        candidates.append(comment)
+
+    if candidates and not candidates[0].code_before:
+        header = [candidates[0]]
+        for comment in candidates[1:]:
+            if comment.standalone and comment.start_line == header[-1].end_line + 1:
+                header.append(comment)
+            else:
+                break
+        if _LICENSE_RE.search("\n".join(c.text for c in header)):
+            candidates = candidates[len(header) :]
+    return candidates
+
+
+def _forbid_comments_enabled(ctx: CheckContext) -> bool:
+    cfg = ctx.config.layer2_static.get("comments_slop", {})
+    return isinstance(cfg, dict) and cfg.get("forbid_comments") is True
+
+
 def _has_candidate_comment_run(text: str, *, is_python: bool) -> bool:
     """Fast pre-filter before full tokenization to skip files without >=4 consecutive comment lines."""
     run = 0
@@ -419,6 +651,7 @@ class CommentsSlopCheck:
     def run(self, ctx: CheckContext) -> list[Finding]:
         begin_check_context(ctx, self.id)
         require_ticket, ticket_re = _ticket_config(ctx)
+        forbid_comments = _forbid_comments_enabled(ctx)
         target_files = get_cached_code_files(ctx, _configured_code_roots(ctx), CODE_EXTS)
         has_git = has_git_dir(ctx)
 
@@ -475,6 +708,39 @@ class CommentsSlopCheck:
             need_comment_scan = has_comment_marker and (
                 need_todo or need_workaround or _has_candidate_comment_run(text, is_python=is_python)
             )
+            if forbid_comments and has_comment_marker:
+                source_comments = (
+                    _python_source_comments(extract_python_comments_cached(ctx, rel_path, text, need_code=False)[0], text)
+                    if is_python
+                    else _scan_jsts_source_comments(text)
+                )
+                for comment in _find_forbidden_comments(
+                    source_comments,
+                    is_python=is_python,
+                    require_ticket=require_ticket,
+                    ticket_re=ticket_re,
+                ):
+                    if allowed_lines is not None and not any(
+                        ln in allowed_lines for ln in range(comment.start_line, comment.end_line + 1)
+                    ):
+                        continue
+                    findings.append(
+                        Finding(
+                            rule_id=FORBIDDEN_COMMENT_RULE_ID,
+                            layer="L2_STATIC",
+                            scope="code",
+                            severity="error",
+                            path=rel_path,
+                            line=comment.start_line,
+                            message="Code comment found; this repo forbids comments.",
+                            invariant="Comments go stale and mislead readers; intent lives in names, types, tests and checks.",
+                            fix_hint=(
+                                "Delete the comment.\n"
+                                "If it states a real constraint, encode it as a name, type, test or check instead."
+                            ),
+                        )
+                    )
+
             if need_comment_scan:
                 comments = (
                     extract_python_comments_cached(ctx, rel_path, text, need_code=False)[0]
