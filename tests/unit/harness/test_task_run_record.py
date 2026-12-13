@@ -24,8 +24,7 @@ ENTRY_SCHEMA_FILE = REPO_ROOT / "evidence" / "schema" / "evidence-entry.schema.j
 RUN_SCHEMA_FILE = REPO_ROOT / "evidence" / "schema" / "task-run-record.schema.json"
 CLI = REPO_ROOT / "harness" / "validate_run_record.py"
 
-# The benchmark entry schema is not extended for run records (see docs/adr/0002). Any change to it must be deliberate.
-ENTRY_SCHEMA_SHA256 = "ed323192821349f509ec6f2104c81e8b05f23fcaf0ede3a8feb99921ceec8e43"
+ENTRY_SCHEMA_SHA256_PINNED_BY_ADR_0002 = "ed323192821349f509ec6f2104c81e8b05f23fcaf0ede3a8feb99921ceec8e43"
 
 SHA = "a" * 40
 
@@ -109,8 +108,8 @@ class TestTaskRunRecordSchema(unittest.TestCase):
     def test_schema_file_loads_from_the_evidence_schema_folder(self) -> None:
         self.assertEqual(load_task_run_schema(REPO_ROOT), json.loads(RUN_SCHEMA_FILE.read_text(encoding="utf-8")))
         with tempfile.TemporaryDirectory() as tmp:
-            # No copy in the target: Turbo's own schema is used.
-            self.assertEqual(load_task_run_schema(Path(tmp)), json.loads(RUN_SCHEMA_FILE.read_text(encoding="utf-8")))
+            target_without_a_schema_copy = Path(tmp)
+            self.assertEqual(load_task_run_schema(target_without_a_schema_copy), json.loads(RUN_SCHEMA_FILE.read_text(encoding="utf-8")))
 
     def test_full_run_record_validates(self) -> None:
         self.assertEqual(validate_task_run_record(full_run_record()), [])
@@ -229,7 +228,7 @@ class TestRunRecordCli(unittest.TestCase):
 class TestBenchmarkEntrySchemaIsUnchanged(unittest.TestCase):
     def test_entry_schema_file_is_byte_for_byte_what_it_was(self) -> None:
         text = ENTRY_SCHEMA_FILE.read_bytes().replace(b"\r\n", b"\n")
-        self.assertEqual(hashlib.sha256(text).hexdigest(), ENTRY_SCHEMA_SHA256)
+        self.assertEqual(hashlib.sha256(text).hexdigest(), ENTRY_SCHEMA_SHA256_PINNED_BY_ADR_0002)
         self.assertEqual(json.loads(text), DEFAULT_EVIDENCE_SCHEMA)
         self.assertEqual(load_evidence_schema(REPO_ROOT), DEFAULT_EVIDENCE_SCHEMA)
 

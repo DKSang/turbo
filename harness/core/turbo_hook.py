@@ -31,14 +31,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-if __package__ in (None, ""):
-    # Started as a script under `python -I`: make the `harness` package importable explicitly.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+def _make_harness_importable_when_started_as_a_script() -> None:
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+
+_make_harness_importable_when_started_as_a_script()
 
 SESSION_POLICY_VERSION = 1
 SESSION_POLICY_KIND = "turbo-session-policy"
 
-# Always denied for read and write, in every target repo. A target repo can add globs, never remove these.
 TURBO_SECRET_GLOBS: tuple[str, ...] = (
     ".env",
     "**/.env",
@@ -73,20 +76,22 @@ class PolicyUnavailable(Exception):
     """The session policy is missing, unreadable, malformed or tampered with."""
 
 
+CanonicalPath = str
+LowerCasedNames = tuple[str, ...]
+WorktreeRelativeGlobs = tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class SessionPolicy:
-    worktree: str  # canonical absolute path
-    protected: tuple[str, ...]  # canonical absolute paths (files or directories)
-    customer_workspaces: tuple[str, ...]  # lower-cased
-    immutable_paths: tuple[str, ...]  # worktree-relative globs
+    worktree: CanonicalPath
+    protected: tuple[CanonicalPath, ...]
+    customer_workspaces: LowerCasedNames
+    immutable_paths: WorktreeRelativeGlobs
     protected_baseline_paths: tuple[str, ...]
     deny_read_write_globs: tuple[str, ...]
     allow_example_globs: tuple[str, ...]
     deny_bash_patterns: tuple[str, ...]
     confirm_bash_patterns: tuple[str, ...]
-
-
-# --------------------------------------------------------------------------- paths
 
 
 def _canon(raw: str, base: str) -> str:
@@ -117,9 +122,6 @@ def _suffixes(abs_path: str) -> list[str]:
     """`c:/a/customer/x.csv` -> [`a/customer/x.csv`, `customer/x.csv`, `x.csv`] (drive dropped)."""
     parts = [p for p in abs_path.split("/") if p and not p.endswith(":")]
     return ["/".join(parts[i:]) for i in range(len(parts))]
-
-
-# --------------------------------------------------------------------------- policy
 
 
 def _digest(body: Mapping[str, Any]) -> str:
@@ -158,7 +160,7 @@ def compile_session_policy(
 
     target = Path(target_root)
     if any((target / name).is_file() for name in DEFAULT_CONFIG_FILENAMES):
-        repo = load_config(target, force_stdlib_yaml=True)  # a corrupt config raises: no session without a policy
+        repo = load_config(target, force_stdlib_yaml=True)
         sec = repo.layer2_static.get("secrets_hygiene", {})
         secrets += _str_list(sec.get("deny_read_write_globs") if isinstance(sec, dict) else None, "secrets_hygiene.deny_read_write_globs")
         immutable += repo.anti_tamper.immutable_paths
@@ -226,9 +228,6 @@ def load_session_policy(path: Path) -> SessionPolicy:
         raise PolicyUnavailable(f"session policy has a malformed field: {exc}") from exc
 
 
-# --------------------------------------------------------------------------- evaluation
-
-
 @dataclass(frozen=True)
 class Decision:
     """Same shape as `harness.core.schema.PolicyDecision`, defined here so denying never depends on an import."""
@@ -252,6 +251,12 @@ def _strings(value: Any) -> list[str]:
     return []
 
 
+def _workspace_identifiers_that_count_for(tool_name: str, customer_workspaces: LowerCasedNames) -> LowerCasedNames:
+    if tool_name.strip().lower().replace("_", "") in _FILE_EDIT_TOOLS:
+        return tuple(i for i in customer_workspaces if _GUID_RE.search(i))
+    return customer_workspaces
+
+
 def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     """Decide one PreToolUse payload: returns a `PolicyDecision` that is `allow` or `deny` (never `ask`)."""
     from harness.core import hook_runtime as hr
@@ -265,14 +270,8 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     payload = json.loads(stdin_text)
     tool_input = hr._extract_input_mapping(payload)
 
-    # Customer Fabric workspace: any tool, any string argument (command, URL, MCP argument). The content of a
-    # file edit is the exception: prose that merely names a workspace ("did not touch Contoso Prod") is not a
-    # use of it, so there only the workspace IDs count. A command, URL or any other argument matches both.
     haystack = " ".join([event.tool_name, *_strings(tool_input)]).lower()
-    idents = policy.customer_workspaces
-    if event.tool_name.strip().lower().replace("_", "") in _FILE_EDIT_TOOLS:
-        idents = tuple(i for i in idents if _GUID_RE.search(i))
-    for ident in idents:
+    for ident in _workspace_identifiers_that_count_for(event.tool_name, policy.customer_workspaces):
         if ident in haystack:
             return _deny(
                 "TURBO.FABRIC.CUSTOMER_WORKSPACE",
@@ -300,7 +299,6 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
             return _deny("TURBO.PATH.UNRESOLVABLE", f"Path '{raw}' cannot be resolved statically (fail-closed).") if writes else None
         inside = _is_under(canon, wt)
         if not inside:
-            # Secrets are denied wherever they sit: `customer/**` also matches `C:/other/checkout/customer/x`.
             for suffix in _suffixes(canon):
                 hit = hr._matches_secret_path(suffix, sec)
                 if hit is not None:
@@ -353,9 +351,6 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     if decision.decision == "ask":
         return _deny("TURBO.SHELL.CONFIRM_DENIED", decision.reason + " Nobody is attached to confirm it in an unattended run.")
     return decision
-
-
-# --------------------------------------------------------------------------- entry point
 
 
 def _record_denial(log: str | None, decision: Any, stdin_text: str) -> None:
@@ -423,8 +418,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         stdin_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
         code, out, err = run_hook(args.policy, args.denial_log, stdin_text)
-    except SystemExit as exc:  # argparse error
-        return 2 if exc.code not in (0, None) else 0
+    except SystemExit as argparse_exit:
+        return 2 if argparse_exit.code not in (0, None) else 0
     except BaseException as exc:  # noqa: BLE001
         sys.stderr.write(f"turbo_hook: {type(exc).__name__}: {exc}\n")
         return 2

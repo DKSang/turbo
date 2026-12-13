@@ -121,7 +121,6 @@ class TestCustomerWorkspace(SessionCase):
         self.assertDenied("mcp__fabric__list_items", "TURBO.FABRIC.CUSTOMER_WORKSPACE", workspace="contoso PROD")
 
     def test_a_file_that_only_mentions_a_customer_workspace_name_may_be_written(self) -> None:
-        # denials 6 and 8: a report saying it did not touch the customer workspace.
         text = "Không đụng Contoso Prod; chỉ đọc kết quả từ Lab."
         self.assertAllowed("Write", file_path="docs/reports/review.md", content=text)
         self.assertAllowed("Edit", file_path="docs/reports/review.md", old_string="a", new_string=text)
@@ -214,10 +213,7 @@ class TestRealRunHeredocs(SessionCase):
     def bash(self, command: str) -> None:
         self.assertAllowed("Bash", command=command)
 
-    # -- reads the script never writes ------------------------------------------------------------------
-
     def test_python_heredoc_that_edits_a_worktree_file_is_allowed_though_it_mentions_a_path_outside(self) -> None:
-        # denials 1 and 2: `p` is the file being edited; the lab results path sits inside the replacement code.
         script = (
             f"cd \"{self.w}\" && python - <<'EOF'\n"
             'p="scripts/review/review_7861_cu.py"\n'
@@ -235,7 +231,6 @@ class TestRealRunHeredocs(SessionCase):
         self.bash(script.split(" && ", 1)[1])
 
     def test_python_heredoc_that_only_reads_a_variable_path_is_allowed(self) -> None:
-        # denial 3: `p` points outside the worktree but is only read, and `.replace(` is string replacement.
         self.bash(
             "python -X utf8 - <<'EOF'\n"
             "import json\n"
@@ -265,7 +260,6 @@ class TestRealRunHeredocs(SessionCase):
         )
 
     def test_python_heredoc_with_odd_literals_is_allowed(self) -> None:
-        # denials 5, 7, 12 and 21: '8:', '1:', '/tests/e2e/results' and backticked report text are not paths.
         self.bash(
             "python -X utf8 -I - <<'EOF'\n"
             "import re, os\n"
@@ -298,10 +292,7 @@ class TestRealRunHeredocs(SessionCase):
             "EOF"
         )
 
-    # -- heredocs that are data, not scripts ------------------------------------------------------------
-
     def test_cat_heredoc_into_a_worktree_file_is_data_not_a_script(self) -> None:
-        # denials 5 and 11: `explore_kd.py <<'EOF'` was read as `py <<`, so the file body was scanned for writes.
         self.bash(
             f"cd \"{self.w}\" && cat > scripts/review/_explore/explore_kd.py <<'EOF'\n"
             "import csv, collections\n"
@@ -321,10 +312,7 @@ class TestRealRunHeredocs(SessionCase):
             "EOF"
         )
 
-    # -- sed scripts and quoted angle brackets ----------------------------------------------------------
-
     def test_angle_brackets_inside_a_quoted_sed_script_are_not_redirections(self) -> None:
-        # denial 20: `json>/<versions` inside the quoted script was read as `> /`.
         self.bash(
             "sed -i 's/<cu_filter.executing_user trong summary_filtered.json>/<versions.<ver>.cu_filter.executing_user trong summary_filtered.json>/' scripts/review/README.md"
             " && sed -i 's/(= cu_filter.executing_user in summary_filtered.json)/(= versions.<ver>.cu_filter.executing_user in summary_filtered.json)/' scripts/review/README.md"
@@ -332,8 +320,6 @@ class TestRealRunHeredocs(SessionCase):
 
     def test_a_real_redirection_after_a_quoted_angle_bracket_is_still_a_write(self) -> None:
         self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"echo 'a>b' > {self.outside.as_posix()}/x.txt")
-
-    # -- writes that must still be denied, heredoc or not -----------------------------------------------
 
     def test_python_heredoc_writes_outside_the_worktree_are_denied_in_every_write_form(self) -> None:
         out = (self.outside / "x.txt").as_posix()
@@ -389,13 +375,14 @@ class TestRealRunHeredocs(SessionCase):
 
     def test_heredoc_variants_are_still_checked(self) -> None:
         out = (self.outside / "x.txt").as_posix()
-        for command in (
-            f"python - <<-EOF\n\topen('{out}', 'w').write('x')\n\tEOF",  # tabs are stripped by `<<-`
-            f"python - <<'EOF'\r\nopen('{out}', 'w').write('x')\r\nEOF\r\n",  # CRLF line endings
-            f"python - <<'EOF'\nopen('{out}', 'w').write('x')\n",  # no closing tag
-            f"cat <<'A' > {self.w}/a.txt && cat <<'B' > {out}\none\nA\ntwo\nB",  # two heredocs on one line
-        ):
-            with self.subTest(command=command):
+        variants = {
+            "tabs stripped by <<-": f"python - <<-EOF\n\topen('{out}', 'w').write('x')\n\tEOF",
+            "CRLF line endings": f"python - <<'EOF'\r\nopen('{out}', 'w').write('x')\r\nEOF\r\n",
+            "no closing tag": f"python - <<'EOF'\nopen('{out}', 'w').write('x')\n",
+            "two heredocs on one line": f"cat <<'A' > {self.w}/a.txt && cat <<'B' > {out}\none\nA\ntwo\nB",
+        }
+        for variant, command in variants.items():
+            with self.subTest(variant=variant):
                 self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=command)
 
     def test_a_commit_message_heredoc_is_allowed(self) -> None:
@@ -406,7 +393,6 @@ class TestRealRunHeredocs(SessionCase):
         self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"echo \"cat <<EOF\"\necho hi > {out}\nEOF")
 
     def test_the_agents_own_scratchpad_outside_the_worktree_stays_denied(self) -> None:
-        # denials 4, 10 and 14.
         self.assertDenied("Write", "TURBO.WORKTREE.WRITE_OUTSIDE", file_path=f"{self.scratch}/explore_refresh.py", content="print(1)")
         self.assertDenied(
             "Bash",
@@ -416,12 +402,10 @@ class TestRealRunHeredocs(SessionCase):
         self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"cat > \"{self.scratch}/spec.md\" <<'EOF'\n# 10: Review\nEOF")
 
     def test_changing_directory_outside_the_worktree_stays_denied(self) -> None:
-        # denials 0, 9, 15 and 19.
         for target in (self.outside / ".scratch" / "7860", self.outside, Path(self.lab_results)):
             self.assertDenied("Bash", "TURBO.WORKTREE.CD_OUTSIDE", command=f"cd \"{target.as_posix()}/\" && ls -la && wc -c *.md")
 
     def test_a_write_through_an_unresolvable_loop_variable_stays_denied(self) -> None:
-        # denial 17: `sed -i ... $f` cannot be checked statically, so it fails closed.
         self.assertDenied(
             "Bash",
             "TURBO.PATH.UNRESOLVABLE",
@@ -503,7 +487,7 @@ class TestFailClosed(SessionCase):
     def test_every_denial_is_appended_to_the_denial_log(self) -> None:
         self.hook(self.policy_path, self.payload("Read", file_path=".env"))
         self.hook(self.runs / "nope.json", self.payload("Read", file_path="README.md"))
-        self.hook(self.policy_path, self.payload("Read", file_path="README.md"))  # allowed: not logged
+        self.hook(self.policy_path, self.payload("Read", file_path="README.md"))
         lines = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([e["rule_id"] for e in lines], ["AT.SECRETS.DENY_PATH", "TURBO.POLICY.UNAVAILABLE"])
         self.assertEqual(lines[0]["tool"], "Read")
