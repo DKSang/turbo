@@ -53,7 +53,6 @@ describe("a silent agent", () => {
 
     const pids: number[] = JSON.parse(readFileSync(pidsTo, "utf8"));
     expect(pids).toHaveLength(2);
-    // the agent itself and the child it started are both gone
     const deadline = Date.now() + 10_000;
     while (pids.some(alive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
     expect(pids.map(alive)).toEqual([false, false]);
@@ -105,7 +104,6 @@ describe.runIf(process.platform === "win32")("Claude Code installed as a Windows
     expect(call.stdin).toContain('Second line with "quotes" and 100% of %PATH%.');
     const settings = JSON.parse(call.argv[call.argv.indexOf("--settings") + 1]);
     expect(settings.hooks.PreToolUse[0].hooks[0]).toMatchObject({ type: "command", onFailure: "block" });
-    // the Reviewer is the second, separate claude invocation: Opus 5.5, medium effort, auto mode, hooks, a prompt of its own
     expect(reviewCall.argv).toEqual(expect.arrayContaining(["--print", "--permission-mode", "auto", "--model", "claude-opus-5-5", "--effort", "medium"]));
     expect(reviewCall.argv).not.toContain("--dangerously-skip-permissions");
     expect(reviewCall.argv).toContain("--settings");

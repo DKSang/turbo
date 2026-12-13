@@ -8,8 +8,7 @@ import type { SafetySession } from "../../src/hooks.js";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agent-script.mjs");
 
-// POSIX quoting; Sandcastle's noSandbox re-parses a simple command like this into argv on win32.
-const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+const posixQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export interface FakeAgentSpec {
   /** Files to write (relative to the worktree) and commit. */
@@ -67,20 +66,17 @@ export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeA
     env: { ...(typeof spec === "function" ? {} : { FAKE_AGENT_SPEC: JSON.stringify(spec) }), ...(settings ? { FAKE_AGENT_SETTINGS: JSON.stringify(settings) } : {}) },
     captureSessions: false,
     buildPrintCommand: ({ prompt }) => {
-      if (typeof spec !== "function") return { command: `node ${q(script)}`, stdin: prompt };
-      // A per-invocation spec travels in a file named on the command line, so the command stays one simple command.
+      if (typeof spec !== "function") return { command: `node ${posixQuote(script)}`, stdin: prompt };
       const file = path.join(specDir!, `spec-${index}.json`);
       writeFileSync(file, JSON.stringify(spec({ index: index++, prompt })));
-      return { command: `node ${q(script)} ${q(file)}`, stdin: prompt };
+      return { command: `node ${posixQuote(script)} ${posixQuote(file)}`, stdin: prompt };
     },
     parseStreamLine(line) {
       try {
         const e = JSON.parse(line);
         if (e.type === "text") return [{ type: "text", text: e.text }];
         if (e.type === "result") return [{ type: "result", result: e.result }];
-      } catch {
-        // not JSON: ignore
-      }
+      } catch {}
       return [];
     },
   };

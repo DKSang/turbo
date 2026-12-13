@@ -36,22 +36,17 @@ describe("one task end to end with a fake Implementer", () => {
     const r = await turbo(repo, { writes: GOOD, commitMessage: "add greeting" });
 
     expect(r.exitCode).toBe(0);
-    // the agent's commit is on the task branch, named after the task
     const branch = "turbo/greet/01-add-greeting";
     expect(repo.git("show", `${branch}:greeting.txt`)).toBe("hello\n");
     expect(repo.git("log", "--format=%s", `main..${branch}`).trim()).toBe("turbo: greet/01-add-greeting handed off\nadd greeting");
-    // status moved by Turbo, with a dated note under ## Comments
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task).toContain("**Status:** handed-off");
     expect(task).toMatch(/## Comments\n\n- \d{4}-\d{2}-\d{2}: handed-off/);
-    // target repo's own branch and working tree untouched
     expect(repo.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
     expect(repo.git("rev-parse", "HEAD").trim()).toBe(headBefore);
     expect(repo.git("status", "--porcelain")).toBe("");
-    // one-screen summary names outcome and branch
     expect(r.output).toContain("handed-off");
     expect(r.output).toContain(branch);
-    // minimal evidence record, outside the branch
     const [file] = readdirSync(runFolder(repo)).filter((f) => f.endsWith(".json"));
     const record = JSON.parse(readFileSync(path.join(runFolder(repo), file!), "utf8"));
     expect(record).toMatchObject({
@@ -136,7 +131,6 @@ describe("one task end to end with a fake Implementer", () => {
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** ready-for-human");
     expect(repo.git("status", "--porcelain")).toBe("");
     expect(repo.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
-    // no guardrail run is recorded for a task that never reached the gate
     const [file] = readdirSync(runFolder(repo)).filter((f) => f.endsWith(".json"));
     expect(JSON.parse(readFileSync(path.join(runFolder(repo), file!), "utf8")).guardrail_runs).toEqual([]);
   });
@@ -144,14 +138,12 @@ describe("one task end to end with a fake Implementer", () => {
   it("changes task status only through Turbo, never through the agent", async () => {
     const repo = buildTargetRepo([ready]);
     const rel = ".scratch/greet/issues/01-add-greeting.md";
-    // the agent tries to mark its own task done inside its worktree
     await turbo(repo, { writes: { ...GOOD, [rel]: "**Status:** handed-off\n" } });
 
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task).toContain("# Add a greeting");
     expect(task).toContain("**Status:** handed-off");
     expect(task).toMatch(/## Comments/);
-    // the agent's copy only ever lived on the task branch; the real task file is not that content
     expect(task).not.toBe("**Status:** handed-off\n");
   });
 

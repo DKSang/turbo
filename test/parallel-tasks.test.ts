@@ -9,6 +9,7 @@ const C: TaskFixture = { feature: "demo", slug: "03-gamma", title: "Gamma", stat
 const ALL = ["demo/01-alpha", "demo/02-beta", "demo/03-gamma"];
 const scratch = () => realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-par-")));
 const lines = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cwd: string; start: number; end: number });
+const BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT = 8000;
 const today = new Date().toISOString().slice(0, 10);
 const record = (repo: ReturnType<typeof buildTargetRepo>, id: string) => JSON.parse(readFileSync(path.join(runFolder(repo), `${id.replace("/", "__")}.json`), "utf8"));
 
@@ -18,7 +19,6 @@ describe("independent tasks in one batch", () => {
     const barrier = { dir: path.join(scratch(), "barrier"), count: 3 };
     const windowTo = path.join(scratch(), "windows.jsonl");
 
-    // Each agent waits until all three are running: only parallel runs get past that.
     const r = await turbo(repo, {
       orchestrator: { say: plan(ALL) },
       implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "x\n" }, barrier, windowTo }),
@@ -29,14 +29,12 @@ describe("independent tasks in one batch", () => {
     for (const [id, file] of [["alpha", "alpha.txt"], ["beta", "beta.txt"], ["gamma", "gamma.txt"]] as const) {
       const branch = `turbo/demo/0${["alpha", "beta", "gamma"].indexOf(id) + 1}-${id}`;
       expect(repo.git("show", `${branch}:${file}`)).toBe("x\n");
-      expect(repo.git("log", "--format=%s", `main..${branch}`).trim().split("\n")).toHaveLength(2); // the agent's commit and Turbo's handoff summary
+      expect(repo.git("log", "--format=%s", `main..${branch}`).trim().split("\n")).toHaveLength(2);
     }
     for (const t of [A, B, C]) expect(repo.readTask(t.feature, t.slug)).toMatch(/\*\*Status:\*\* handed-off[\s\S]*## Comments\n\n- \d{4}-\d{2}-\d{2}: handed-off on branch turbo\/demo\//);
-    // three agents in three different worktrees
     expect(new Set(lines(windowTo).map((w) => w.cwd)).size).toBe(3);
     expect(repo.git("status", "--porcelain")).toBe("");
     expect(repo.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
-    // the run summary lists every task's outcome and branch
     for (const id of ALL) expect(r.output).toMatch(new RegExp(`handed-off\\s+${id}\\s+turbo/${id}`));
     expect(r.output).toContain("3 handed-off, 0 ready-for-human");
   });
@@ -73,7 +71,6 @@ describe("a task that waits", () => {
     expect(r.exitCode).toBe(0);
     const [first, second] = lines(windowTo);
     expect(second!.start).toBeGreaterThanOrEqual(first!.end);
-    // Beta's branch forks from Alpha's, so it is not built without Alpha's work
     expect(repo.git("show", "turbo/demo/02-beta:alpha.txt")).toBe("x\n");
     expect(record(repo, "demo/02-beta").base_branch).toBe("turbo/demo/01-alpha");
   });
@@ -88,18 +85,15 @@ describe("a task that waits", () => {
     });
 
     expect(r.exitCode).toBe(2);
-    // not started: no branch, no worktree, still ready for the next run; the file gains one dated note and keeps its status
     expect(repo.git("branch", "--list", "turbo/demo/02-beta")).toBe("");
     expect(repo.readTask("demo", "02-beta")).toBe(`${beta.trimEnd()}\n\n## Comments\n\n- ${today}: held back, not started: prerequisite demo/01-alpha failed (ready-for-human).\n`);
     expect(r.heldBack.map((h) => h.task.id)).toEqual(["demo/02-beta"]);
     expect(r.heldBack[0]!.reason).toContain("demo/01-alpha failed");
     expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([["demo/01-alpha", "ready-for-human"], ["demo/03-gamma", "handed-off"]]);
     expect(readdirSync(runFolder(repo)).filter((f) => f.endsWith(".json"))).not.toContain("demo__02-beta.json");
-    // the summary reports it, with the reason
     expect(r.output).toMatch(/held back\s+demo\/02-beta/);
     expect(r.output).toMatch(/reason: prerequisite demo\/01-alpha failed/);
     expect(r.output).toContain("1 handed-off, 1 ready-for-human, 1 held back");
-    // and the run's evidence says so
     expect(JSON.parse(readFileSync(path.join(runFolder(repo), "orchestrator", "plan.json"), "utf8")).held_back).toEqual([
       { task: "demo/02-beta", reason: expect.stringContaining("demo/01-alpha failed") },
     ]);
@@ -220,7 +214,6 @@ describe("the Orchestrator's plan is part of the run's evidence", () => {
       held_back: [],
     });
     expect(evidence.reply).toContain("<plan>");
-    // the Orchestrator leaves nothing behind in the target
     expect(repo.git("branch", "--list")).not.toContain("orchestrator");
   });
 
@@ -286,12 +279,10 @@ describe("cleaning up after a task that ends badly", () => {
     const repo = buildTargetRepo([A, B]);
     const pidsTo = path.join(scratch(), "pids.json");
 
-    // Both agents wait for each other first, so both are running when it matters. Then Alpha goes silent and is stopped
-    // at the 2 s idle timeout, leaving its agent and a child running. Beta keeps working for 8 s, well past that moment.
     const barrier = { dir: path.join(scratch(), "barrier"), count: 2 };
     const r = await turbo(repo, {
       orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
-      implementer: (call) => (taskOf(call) === "Alpha" ? { barrier, hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, barrier, busyMs: 8000 }),
+      implementer: (call) => (taskOf(call) === "Alpha" ? { barrier, hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, barrier, busyMs: BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT }),
       idleTimeoutSeconds: 2,
     });
 

@@ -29,7 +29,6 @@ const recordFiles = (repo: TargetRepo) => {
 };
 const readRecord = (repo: TargetRepo) => JSON.parse(readFileSync(recordFiles(repo)[0]!, "utf8"));
 
-/** Validate record files with the Python validator's CLI (stdlib only), exactly as a developer would. */
 function validate(...files: string[]) {
   const root = turboRoot();
   const r = spawnSync(process.env.TURBO_PYTHON ?? "python", [path.join(root, "harness", "validate_run_record.py"), ...files], { cwd: root, encoding: "utf8" });
@@ -81,7 +80,6 @@ describe("the final commit of a handoff branch", () => {
     await turbo(repo, ({ index }) => (index === 0 ? { writes: BAD, commitMessage: "first try" } : { writes: FIXED, commitMessage: "fix findings" }), { text: FINDINGS(findings) });
 
     const subjects = repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n");
-    // the agents' commits are untouched underneath Turbo's one extra commit
     expect(subjects.slice(1)).toEqual(["fix findings", "first try"]);
     const tip = repo.git("rev-parse", BRANCH).trim();
     expect(repo.git("show", "--stat", "--format=", tip).trim()).toBe("");
@@ -92,7 +90,6 @@ describe("the final commit of a handoff branch", () => {
     expect(message).toContain("Fix rounds: 1 of 3");
     expect(message).toContain("Guardrail layers passed: turbo");
     expect(message).toMatch(/Open items:\n- Review finding \(correctness\) greeting\.txt: edge case left for a human/);
-    // the record points at that commit and keeps the same text
     const record = readRecord(repo);
     expect(record.handoff_commit).toBe(tip);
     expect(message).toContain(record.summary);
@@ -135,7 +132,6 @@ describe("the run summary", () => {
   });
 });
 
-/** Leave a run folder behind as a crashed Turbo would: a lock naming its pid and tasks, never removed. */
 function leaveLock(repo: TargetRepo, id: string, pid: number, tasks: string[]) {
   const dir = path.join(repo.root, ".turbo", "runs", id);
   mkdirSync(dir, { recursive: true });
@@ -157,7 +153,6 @@ describe("a task left in-progress", () => {
     const at = lines.findIndex((l) => l.includes("stale") && l.includes("greet/05-working"));
     expect(at).toBeGreaterThanOrEqual(0);
     expect(lines.slice(at, at + 4).join("\n")).toMatch(/next step:.*\*\*Status:\*\*.*ready-for-agent/);
-    // reported only: the file is not changed and the stranded task is not started
     expect(readFileSync(repo.taskPath("greet", "05-working")).equals(before)).toBe(true);
     expect(r.results.map((x) => x.task.id)).toEqual(["greet/01-add-greeting"]);
   });

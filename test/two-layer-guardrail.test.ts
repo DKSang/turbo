@@ -35,7 +35,6 @@ const put = (root: string, rel: string, text: string) => {
   writeFileSync(path.join(root, rel), text);
 };
 
-/** A "main checkout" holding a repo guardrail configuration and a separate "worktree" holding the agent's files. */
 function twoDirs(config?: { yaml: string; exceptions?: string }, files: Record<string, string> = {}) {
   const repoRoot = temp("turbo-main-");
   const worktree = temp("turbo-wt-");
@@ -59,7 +58,6 @@ describe("Seam 2: two guardrail layers on one engine", () => {
   });
 
   it("fails on a Turbo rule violation even though the repo layer passes", async () => {
-    // the repo relaxes a check in its own layer; the Turbo layer still enforces it
     const { repoRoot, worktree } = twoDirs({ yaml: "layer2_static:\n  comments_slop:\n    require_ticket_for_todo: false\n" }, { "a.py": "# TODO: later\n" });
 
     const results = await runGuardrails(worktree, { repoRoot });
@@ -156,7 +154,6 @@ describe("Seam 1: both layers gate the handoff", () => {
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** ready-for-human");
     const record = readRecord(repo);
     expect(record.guardrail_runs.map((g: { layer: string; status: string }) => [g.layer, g.status]).slice(0, 2)).toEqual([["turbo", "pass"], ["repo", "fail"]]);
-    // The repo layer feeds the fix loop too: the same two-layer pair is recorded for the first gate and for each fix round.
     expect(record.fix_rounds).toBe(3);
     expect(record.guardrail_runs).toHaveLength(8);
     expect(record.guardrail_runs[1].findings.map((f: { rule_id: string }) => f.rule_id)).toContain("REPO.BAN.FOO");

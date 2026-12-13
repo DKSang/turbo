@@ -1,5 +1,3 @@
-// Scripted stand-in for a coding agent. Runs with cwd = the task worktree.
-// Behaviour comes from the JSON in env FAKE_AGENT_SPEC (see fake-agent.ts). Must drain stdin (Sandcastle 0.19.0).
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -15,8 +13,6 @@ if (spec.recordTo) {
   );
 }
 
-// Tool calls go through the session's PreToolUse hook first, as Claude Code does: JSON on stdin, exec form (no shell).
-// A hook that exits with anything but 0 blocks the call (the hook is installed with onFailure "block").
 const settings = process.env.FAKE_AGENT_SETTINGS ? JSON.parse(process.env.FAKE_AGENT_SETTINGS) : undefined;
 let toolWrites = 0;
 for (const call of spec.toolCalls ?? []) {
@@ -48,7 +44,6 @@ for (const [rel, content] of Object.entries(spec.writes ?? {})) {
 if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolWrites > 0)) {
   const git = (...a) => execFileSync("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a], { stdio: "ignore" });
   git("add", "-A");
-  // An agent that rewrites a file with the same content has nothing to commit.
   const nothingStaged = spawnSync("git", ["diff", "--cached", "--quiet"]).status === 0;
   if (!nothingStaged) git("commit", "-m", spec.commitMessage ?? "fake agent work");
 }
@@ -68,7 +63,6 @@ if (spec.barrier) {
   }
 }
 
-// A silent agent that never finishes and has left a child process of its own behind (like a stuck `claude`).
 if (spec.hang) {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   writeFileSync(spec.hang.pidsTo, JSON.stringify([process.pid, child.pid]));

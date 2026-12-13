@@ -22,7 +22,6 @@ layer1_arch:
       fix_hint: "Do not use FORBIDDEN_FOO."
 `;
 
-/** A target repo whose base commit already violates a rule: `old.py` carries a blanket suppression. */
 function targetWithDebt(files: Record<string, string> = { "old.py": NOQA }): TargetRepo {
   const repo = buildTargetRepo([ready]);
   for (const [rel, text] of Object.entries(files)) {
@@ -58,7 +57,6 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
     expect(record.guardrail_baseline[0]).toMatchObject({ layer: "turbo", status: "fail", errors: 1 });
     expect(Date.parse(record.guardrail_baseline[0].ran_at)).not.toBeNaN();
     const run = record.guardrail_runs[0];
-    // the full summary is kept, and the new findings are recorded next to it
     expect(run.summary.errors).toBe(1);
     expect(run.findings.map((f: { rule_id: string }) => f.rule_id)).toEqual([NOQA_RULE]);
     expect(run.new_errors).toBe(0);
@@ -73,7 +71,6 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
 
     const r = await turbo(repo, ({ index }) => ({ recordTo, ...(index === 0 ? { writes: { "new.py": NOQA } } : { writes: { "new.py": "x = 1\n" } }) }));
 
-    // the fix round removed the new violation, so the task ends handed-off after one round
     expect(r.results[0]!.outcome).toBe("handed-off");
     const record = readRecord(repo);
     expect(record.fix_rounds).toBe(1);
@@ -94,7 +91,6 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
     const r = await turbo(repo, ({ index }) => ({ writes: { [`new${index}.py`]: NOQA } }));
 
     expect(r.results[0]!.outcome).toBe("ready-for-human");
-    // new0 + one more per round: the count of new errors grows by one each round
     expect(readRecord(repo).guardrail_runs.map((g: { new_errors: number }) => g.new_errors)).toEqual([1, 2, 3, 4]);
     expect(r.results[0]!.reason).toMatch(/still failing after 3 fix rounds: guardrail failed: turbo layer 4 new error\(s\)/);
   });

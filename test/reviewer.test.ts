@@ -112,7 +112,6 @@ describe("the Reviewer's commits", () => {
     expect(record.guardrail_runs.map((g: { status: string; after: string }) => `${g.after}:${g.status}`)).toEqual(["implementer:pass", "reviewer:fail", "fix:pass"]);
     expect(record.iterations.map((i: { role: string; fix_round?: number }) => `${i.role}${i.fix_round ?? ""}`)).toEqual(["implementer", "reviewer", "implementer1"]);
     expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["turbo: greet/01-add-greeting handed off", "fix reviewer's breakage", "review: tidy", "add greeting"]);
-    // the Implementer is told about the Reviewer's finding like any other
     const [, fix] = calls(implLog);
     expect(fix!.prompt).toContain("bad.py");
   });
@@ -120,7 +119,6 @@ describe("the Reviewer's commits", () => {
   it("share the three fix rounds with the Implementer: no round left means ready-for-human", async () => {
     const repo = buildTargetRepo([ready]);
 
-    // the Implementer needs all three rounds to pass; then the Reviewer breaks it again
     const r = await turbo(
       repo,
       ({ index }) => (index < 3 ? { writes: { "bad.py": `x = ${index}  # noqa\n` } } : { writes: FIXED }),
@@ -149,14 +147,12 @@ describe("the Reviewer prompt", () => {
     expect(prompt).toContain("Add a greeting");
     expect(prompt).toContain("Add a greeting file that says hello.");
     for (const pointer of ["AGENTS.md", "CLAUDE.md", "GLOSSARY.md", "docs/adr/"]) expect(before).toContain(pointer);
-    // Standards-and-Spec first, correctness with fixing second
     const standards = before.indexOf("mattpocock-skills:code-review");
     const correctness = before.indexOf("code-review medium --fix");
     expect(standards).toBeGreaterThan(-1);
     expect(correctness).toBeGreaterThan(standards);
     expect(before).toContain("<promise>COMPLETE</promise>");
     expect(before).toContain("<review-findings>");
-    // Turbo's own words: no pipes, variables, or POSIX tools
     expect(before.replace(/<[^>]*>/g, "")).not.toMatch(/\$|%\w+%|\||&&|\bgrep\b|\bjq\b|!`/);
   });
 });

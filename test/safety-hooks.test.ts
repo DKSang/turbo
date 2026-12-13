@@ -13,7 +13,6 @@ const CUSTOMER = "99999999-cccc-4ccc-8ccc-999999999999";
 const LAB = "11111111-aaaa-4aaa-8aaa-111111111111";
 const CONFIG = `schema_version: 1\nproject:\n  name: sample-target\nextends:\n  - builtin:base\nturbo:\n  customer_workspaces:\n    - "${CUSTOMER}"\n`;
 
-/** A target repo whose guardrail configuration (committed) names a Customer workspace. */
 function targetWithConfig(config = CONFIG): TargetRepo {
   const repo = buildTargetRepo([task]);
   writeFileSync(path.join(repo.root, "harness.yaml"), config);
@@ -59,13 +58,11 @@ describe("hook denials reach the task's evidence record", () => {
     });
 
     expect(r.exitCode).toBe(0);
-    // the denied calls did not happen; the allowed one did
     expect(existsSync(outsideFile)).toBe(false);
     expect(repo.git("ls-tree", "-r", "--name-only", "turbo/greet/01-add-greeting")).not.toContain(".env");
     expect(repo.git("show", "turbo/greet/01-add-greeting:greeting.txt")).toBe("hello\n");
     const decisions = readFileSync(toolLogTo, "utf8").trim().split("\n").map((l) => JSON.parse(l).decision as string);
     expect(decisions.map((d) => d.split(" ")[0])).toEqual(["denied", "denied", "denied", "allowed", "allowed"]);
-    // the evidence record lists exactly the denials, with what was tried
     const record = readRecord(repo);
     expect(record.hook_denials.map((d: { rule_id: string }) => d.rule_id)).toEqual([
       "AT.SECRETS.DENY_PATH",
@@ -106,7 +103,6 @@ describe("agent sessions use auto permission mode and carry the hooks", () => {
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-run-")));
     const session = await installSafetyHooks({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "greet/01-add-greeting" });
 
-    // Sandcastle asks for skip-permissions by default; an explicit permissionMode must replace it.
     const { command } = providerFor(defaultAgents().implementer, session).buildPrintCommand({ prompt: "p", dangerouslySkipPermissions: true });
 
     expect(command).toContain("--permission-mode auto");

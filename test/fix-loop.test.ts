@@ -49,12 +49,10 @@ describe("the fix loop", () => {
 
   it("gives up after exactly three fix rounds when the Implementer never fixes it, keeping the branch", async () => {
     const repo = buildTargetRepo([ready]);
-    // every round commits a different file that still breaks the guardrail
     const r = await turbo(repo, ({ index }) => ({ writes: { "bad.py": `x = ${index}  # noqa\n` }, commitMessage: `attempt ${index}` }));
 
     expect(r.exitCode).toBe(2);
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** ready-for-human");
-    // the first attempt plus three fix rounds, all kept on the branch
     expect(repo.git("log", "--format=%s", `main..${BRANCH}`).trim().split("\n")).toEqual(["attempt 3", "attempt 2", "attempt 1", "attempt 0"]);
     const record = readRecord(repo);
     expect(record.outcome).toBe("ready-for-human");
@@ -91,7 +89,6 @@ describe("the fix loop", () => {
     expect(fix!.prompt).toContain(finding.rule_id);
     expect(fix!.prompt).toContain(`bad.py:${finding.line}`);
     expect(fix!.prompt).toContain(finding.fix_hint);
-    // a fresh context still gets the task itself, the completion signal and no shell expressions of Turbo's own
     expect(fix!.prompt).toContain("Add a greeting");
     expect(fix!.prompt).toContain("<promise>COMPLETE</promise>");
     const turboText = fix!.prompt.split("----- GUARDRAIL FINDINGS -----")[0]!;
@@ -100,7 +97,6 @@ describe("the fix loop", () => {
 
   it("ends a task as ready-for-human straight away when the guardrail engine itself fails", async () => {
     const repo = buildTargetRepo([ready]);
-    // a corrupt target configuration makes the engine error rather than report findings
     writeFileSync(path.join(repo.root, "harness.yaml"), "schema_version: [unterminated\n");
     repo.git("add", "-A");
     repo.git("commit", "-q", "-m", "corrupt guardrail configuration");
@@ -159,7 +155,6 @@ describe("task status belongs to Turbo", () => {
     });
 
     expect(result.exitCode).toBe(2);
-    // the safety hook refused the write; the task file is intact and Turbo alone set its status
     expect(readFileSync(toolLogTo, "utf8")).toMatch(/"decision":"denied/);
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task).toContain("# Add a greeting");
@@ -176,7 +171,6 @@ describe("task status belongs to Turbo", () => {
     const task = repo.readTask("greet", "01-add-greeting");
     expect(task).toContain("**Status:** ready-for-human");
     expect(task).not.toContain("**Status:** handed-off");
-    // the task's own content came back too, with Turbo's note
     expect(task).toContain("# Add a greeting");
     expect(task).toMatch(/## Comments/);
   });
