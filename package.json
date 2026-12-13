@@ -7,6 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "turbo": "npm run build --silent && node dist/src/bin.js",
+    "bench:gate": "npm run build --silent && node dist/src/gate-bench-bin.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:py": "python -m unittest discover -s tests/unit/harness -t . -q",

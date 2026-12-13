@@ -128,6 +128,31 @@ guardrail run per layer per task. The record keeps each run's full summary and f
 `new_findings`, and `guardrail_baseline` (per layer: status, unwaived error count, when it ran). "Guardrail layers passed"
 in the handoff summary means no new errors, for example `turbo, repo (no new findings vs base; 12 pre-existing)`.
 
+### Gate replay benchmark
+
+`npm run bench:gate` replays the guardrail baseline on a base commit and one gate run of both layers on a head commit, with no
+agent, and prints the time of each layer, the wall time of the baseline and of the gate, and the number of new findings.
+Every number is the median of 3 runs (`--runs <n>`), with the fastest and slowest run as its spread. Output: one JSON line
+per measurement (`phase`, `layer`, `runs_ms`, `median_ms`, `min_ms`, `max_ms`, `new_findings` for the gate), then a table.
+Layer `wall` is the whole phase, where the two layers run in parallel as they do in a task.
+
+It works on a dedicated clone, never on your own checkout: it moves the clone to the base commit (detached) and checks the
+head commit out in a throwaway worktree beside it (`<clone>-gate-worktree`). It refuses a clone with uncommitted changes.
+
+```
+git clone C:\Users\sanbo\Code\fabric-model-analyzer C:\Users\sanbo\Code\turbo-bench\fma
+npm run bench:gate
+npm run bench:gate -- --repo <clone> --base <ref> --head <ref> --runs 3 --variant full
+```
+
+The defaults are the fixed pair on the FMA clone above: base `docs/7867-phase6-fabric-research`, head `0f4eaecb`. Other
+repos are measured by passing `--repo`, `--base` and `--head`. A repo with no `harness.yaml` has no repo layer, so only the
+`turbo` rows appear. Measure on an idle machine or note the load, because the engine is CPU-bound.
+
+The gate under measurement is a `GateVariant` (`src/gate-bench.ts`): a `baseline` and a `gate` (the two phases of a `Gate`, taking its `GateInput`) that return each layer's result
+and time. `full` is today's gate. A faster gate adds its variant to `gateVariants` and is compared with `npm run bench:gate --
+--variant <name>`; the new-finding counts of the two variants must agree.
+
 ### No comments
 
 Layer one enables `layer2_static.comments_slop.forbid_comments`: every code comment in a `.py`, `.ts`, `.tsx`, `.js`,
