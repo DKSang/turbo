@@ -243,13 +243,20 @@ _SINGLE_QUOTED_RE = re.compile(r"'([^'\n]+)'")
 _BACKTICK_QUOTED_RE = re.compile(r"`([^`\n]+)`")
 
 
+_ESCAPE_ONLY_LITERAL_RE = re.compile(r"^(?:\\[nrt0abfv\\'\"])+$")
+
+
 def _iter_quoted_literals(text: str) -> list[str]:
-    """Return double-, single-, and backtick-quoted literals (catches nested quotes & JS template literals)."""
+    """Return double-, single-, and backtick-quoted literals (catches nested quotes & JS template literals).
+
+    Literals made only of backslash escapes (`'\\n'`, `'\\r\\n'`) are string escapes in a script, not paths:
+    on Windows they would resolve to a drive root and read as a write outside the worktree.
+    """
     found: list[str] = []
     for rx in (_DOUBLE_QUOTED_RE, _SINGLE_QUOTED_RE, _BACKTICK_QUOTED_RE):
         for match in rx.finditer(text):
             lit = match.group(1).strip()
-            if lit:
+            if lit and not _ESCAPE_ONLY_LITERAL_RE.match(lit):
                 found.append(lit)
     return found
 

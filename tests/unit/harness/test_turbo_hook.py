@@ -146,6 +146,17 @@ class TestWorktreeBoundary(SessionCase):
         self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f'echo hi > "{self.outside / "x.txt"}"')
         self.assertDenied("Bash", command=f'Set-Content -Path "{self.outside / "x.txt"}" -Value hi')
 
+    def test_heredoc_write_with_a_literal_backslash_n_is_not_read_as_a_drive_path(self) -> None:
+        script = "python - <<'EOF'\nfrom pathlib import Path\nPath('a.txt').write_text('\\n'.join(['a']))\nEOF"
+        self.assertIn("'\\n'", script)
+        self.assertAllowed("Bash", command=script)
+        self.assertAllowed("Bash", command=script.replace("'\\n'", "'\\r\\n'"))
+
+    def test_heredoc_write_to_an_absolute_path_outside_the_worktree_is_still_denied(self) -> None:
+        target = (self.outside / "x.txt").as_posix()
+        script = f"python - <<'EOF'\nfrom pathlib import Path\nPath('{target}').write_text('\\n'.join(['a']))\nEOF"
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=script)
+
     def test_unverifiable_write_targets_are_denied(self) -> None:
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command="echo hi > $SOMEWHERE/x.txt")
 
