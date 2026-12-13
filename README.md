@@ -87,6 +87,17 @@ A target cannot switch a Turbo layer off wholesale: an exception with `rule_id: 
 on a section the Turbo layer enforces are rejected with an error, and the task goes to `ready-for-human`. Each layer's
 result is a separate entry under `guardrail_runs` in the evidence record (`layer`: `turbo` or `repo`).
 
+### Baseline: pre-existing findings are ignored
+
+A real target repo can carry guardrail debt. Before the Implementer starts, Turbo runs both layers (same arguments as the
+gate) on the task worktree at its base commit and keeps that as the layer's baseline. A gate run passes when every layer
+has no unwaived error finding that is not in its own baseline; findings match by rule id, path and message (line numbers
+are ignored), as a multiset, so if the baseline has 2 identical findings and the gate 3, one is new. Fix prompts list only
+the new findings. An engine error (for example a rejected configuration) still fails the task. The extra cost is one
+guardrail run per layer per task. The record keeps each run's full summary and findings plus `new_errors` and
+`new_findings`, and `guardrail_baseline` (per layer: status, unwaived error count, when it ran). "Guardrail layers passed"
+in the handoff summary means no new errors, for example `turbo, repo (no new findings vs base; 12 pre-existing)`.
+
 ## Reviewer
 
 When both guardrail layers pass after the Implementer, a Reviewer runs: a separate Claude Code invocation (`claude-opus-5-5`,
@@ -114,7 +125,7 @@ python harness/cli.py --repo-root <target-repo> check --fast --format json
 ## Evidence record, handoff summary and stale tasks
 
 The record of one task (`.turbo/runs/<run id>/<feature>__<task>.json`, kept outside the branch) lists every iteration
-(role, agent, model, fix round), every guardrail run per layer with its findings, the review findings, hook denials,
+(role, agent, model, fix round), every guardrail run per layer with its findings and its new findings against the base commit, the baseline per layer, the review findings, hook denials,
 fix rounds used, open items and, for a handed-off task, the sha and text of the handoff commit. It is validated by
 `evidence/schema/task-run-record.schema.json`; check one with `python harness/validate_run_record.py <record.json>`
 (stdlib only; exit 0 valid, 1 invalid, 2 unreadable). The run summary prints each task's record path.

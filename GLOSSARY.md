@@ -53,7 +53,7 @@ A task marked in progress that no live Turbo is working on, usually because a ru
 _Avoid_: Orphan, stuck task, zombie
 
 **Fix round**:
-One return of failing guardrail findings to the Implementer to correct. A task gets a fixed number of them in total, whichever agent's work failed the guardrails.
+One return of new guardrail findings to the Implementer to correct. A task gets a fixed number of them in total, whichever agent's work failed the guardrails.
 _Avoid_: Retry, repair loop, attempt
 
 ### Agent roles
@@ -80,8 +80,11 @@ _Avoid_: Harness (on its own), linter, CI
 The guardrail harness that ships with Turbo and runs on every target repo.
 _Avoid_: Default harness, base harness
 
+**Guardrail baseline**:
+Each layer's findings on a task's base commit, run before the Implementer starts. Findings the base already had are pre-existing and ignored; a gate run passes when it has no unwaived error that the baseline lacks (matched by rule, path and message, never line number, as a multiset). Such findings are the only ones a fix round hears about.
+
 **Repo guardrail**:
-A target repo's own guardrail rules and declared exceptions, run by Turbo's guardrail engine as a second layer after the Turbo guardrail. Both layers must pass. The target repo holds configuration only, never its own copy of the engine.
+A target repo's own guardrail rules and declared exceptions, run by Turbo's guardrail engine as a second layer after the Turbo guardrail. Both layers must pass, which means no new findings against the guardrail baseline. The target repo holds configuration only, never its own copy of the engine.
 _Avoid_: Local harness, project harness
 
 **Task run record**:
