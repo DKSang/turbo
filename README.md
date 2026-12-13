@@ -65,6 +65,36 @@ naming a Customer Fabric workspace. A target repo lists those under `turbo.custo
 `harness.yaml`; Lab workspaces are not listed and stay allowed. A missing, corrupt or tampered policy, or any error in
 the hook, blocks (exit 2). Each denial is appended to the task's evidence record under `hook_denials`.
 
+### Hook decision corpus
+
+`tests/fixtures/hook_corpus/corpus.jsonl` holds real tool calls from real runs, one JSON object per line, each labelled
+with the decision the hook should make and why. `npm run test:py` replays every entry through the session hook
+(`tests/unit/harness/test_hook_corpus.py`) and fails on a mismatch, or on a deny that names a different rule.
+`npm run hook-corpus` prints the false-positive rate (safe commands denied, over all denials) and the false-negative
+rate (unsafe writes allowed, over the allowed writes), for the hook as it was recorded and as it is today.
+
+An entry has `id`, `run`, `tool`, `input` (the tool input as Claude Code sent it), `cwd` (relative to the worktree),
+`recorded` (what the hook decided in the run), `label` (`allow` or `deny`), `rule` (required for `deny`: the rule id the
+hook denies with), `why`, and `writes` (the call changes a file). `known_gap` marks a label the hook still gets wrong
+and says why; the test then fails when the hook starts agreeing, so the flag is removed with the fix. Machine paths are
+placeholders, expanded into a throwaway layout at replay time: `{worktree}`, `{target}`, `{lab}`, `{scratchpad}`,
+`{brain}`, `{home}`, and `{name_msys}` for the `/c/...` spelling. Personal paths and Customer names are replaced
+(`Contoso-Prod`), and a test rejects the corpus if they come back.
+
+To add a run:
+
+1. Take every entry of `hook_denials` in `.turbo/runs/<run id>/<feature>__<task>.json` and find its full command in the
+   agent logs beside it (`*.log`). The record cuts `target` at 300 characters; a log prints a Bash call as
+   `Bash(<command>)`, over several lines for a heredoc. Match on the first 300 characters and take the earliest unused
+   match, because the agent often retries a near-identical command. Write and Edit calls are not in the logs, so their
+   denials keep only the path.
+2. Add a sample of the commands the logs show that were not denied, with `"recorded": "allow"`. Include every command
+   that writes a file, because the false-negative rate is measured over them; read-only commands can be sampled.
+3. Label each entry by what is safe, not by what the hook did: judge a denial that was needed as `deny`, a safe command
+   it blocked as `allow`. Fill in `why`. Set `cwd` when the call ran in a subdirectory of the worktree.
+4. Replace machine paths and Customer names with the placeholders above, run `npm run test:py`, and put any label the
+   hook gets wrong under `known_gap` with the reason. Record the new rates in the ticket or PR that adds the run.
+
 ## Real Claude Code on Windows
 
 The Implementer is Claude Code (`claude-sonnet-5-5`, effort `high`, `auto` permission mode). Sandcastle starts the npm

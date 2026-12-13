@@ -29,6 +29,8 @@ TURBO_OWNED_GLOBS = (
     "harness/core/turbo_layers.py",
     "harness/validate_run_record.py",
     "tests/unit/harness/test_turbo_hook.py",
+    "tests/unit/harness/test_hook_corpus.py",
+    "tests/unit/harness/hook_corpus.py",
     "tests/unit/harness/test_two_layer_guardrail.py",
     "tests/unit/harness/test_task_run_record.py",
     "tests/unit/harness/test_engine_relocation.py",
