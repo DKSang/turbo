@@ -119,7 +119,7 @@ The defaults are the fixed pair on the FMA clone above: base `docs/7867-phase6-f
 repos are measured by passing `--repo`, `--base` and `--head`. A repo with no `harness.yaml` has no repo layer, so only the
 `turbo` rows appear. Measure on an idle machine or note the load, because the engine is CPU-bound.
 
-The gate under measurement is a `GateVariant` (`src/gate-bench.ts`): a `baseline` and a `gate` that return each layer's result
+The gate under measurement is a `GateVariant` (`src/gate-bench.ts`): a `baseline` and a `gate` (the two phases of a `Gate`, taking its `GateInput`) that return each layer's result
 and time. `full` is today's gate. A faster gate adds its variant to `gateVariants` and is compared with `npm run bench:gate --
 --variant <name>`; the new-finding counts of the two variants must agree.
 

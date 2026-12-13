@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { git, gitWithin } from "./git.js";
-import { gateAgainstBaseline, runGuardrail, runRepoGuardrail, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
+import { gateAgainstBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
 import { removeWorktree } from "./worktree.js";
 
 export class GateBenchError extends Error {}
@@ -15,19 +15,15 @@ export interface TimedLayer {
   result: GuardrailResult;
 }
 
-/** The trees one replay works on: `repoRoot` holds the base commit and the repo's configuration; `worktreePath` holds the tree to check. */
-export interface GateTrees {
-  worktreePath: string;
-  repoRoot: string;
-  baseCommit: string;
-  headCommit: string;
-}
-
-/** A way to run the guardrail baseline and the gate. Tickets that speed the gate up add a variant to `gateVariants` and compare it with `full`. */
+/**
+ * A way to run the guardrail baseline (on `input.base`) and the gate (on `input.head`), timed per layer: the two phases of
+ * a {@link Gate} kept apart so each can be measured. Tickets that speed the gate up add a variant to `gateVariants` and
+ * compare it with `full`.
+ */
 export interface GateVariant {
   name: string;
-  baseline(trees: GateTrees): Promise<TimedLayer[]>;
-  gate(trees: GateTrees): Promise<TimedLayer[]>;
+  baseline(input: GateInput): Promise<TimedLayer[]>;
+  gate(input: GateInput): Promise<TimedLayer[]>;
 }
 
 const timed = async <T>(run: () => Promise<T>) => {
@@ -36,16 +32,18 @@ const timed = async <T>(run: () => Promise<T>) => {
   return { value, ms: performance.now() - start };
 };
 
-async function runBothLayers({ worktreePath, repoRoot }: GateTrees): Promise<TimedLayer[]> {
+const runBothLayers = (tree: "base" | "head") => async (input: GateInput): Promise<TimedLayer[]> => {
+  const { repoRoot } = input;
+  const worktreePath = input[tree].worktree;
   const options = { repoRoot };
   const [turbo, repo] = await Promise.all([timed(() => runGuardrail(worktreePath, options)), timed(() => runRepoGuardrail(worktreePath, repoRoot, options))]);
   return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
-}
+};
 
 /** What Turbo does today: both layers in parallel, each over the whole tree, for the baseline and for every gate. */
-export const fullGate: GateVariant = { name: "full", baseline: runBothLayers, gate: runBothLayers };
+export const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
 
-export const gateVariants: Record<string, GateVariant> = { [fullGate.name]: fullGate };
+export const gateVariants: Record<string, GateVariant> = { [fullGateVariant.name]: fullGateVariant };
 
 export type MeasuredLayer = GuardrailLayer | "wall";
 
@@ -156,18 +154,17 @@ function measurePhase(
  * dedicated clone; the head tree is checked out in a throwaway worktree beside it.
  */
 export async function benchmarkGate(options: GateBenchOptions): Promise<GateBenchResult> {
-  const { repo, runs = DEFAULT_RUNS, variant = fullGate } = options;
+  const { repo, runs = DEFAULT_RUNS, variant = fullGateVariant } = options;
   await requireCleanRepo(repo);
   const baseCommit = await resolveCommit(repo, options.base);
   const headCommit = await resolveCommit(repo, options.head);
   const checkout = await gitWithin(repo, 0, "-c", "core.longpaths=true", "checkout", "-q", "--detach", baseCommit);
   if (checkout.exitCode !== 0) throw new GateBenchError(`could not check out ${baseCommit} in ${repo}`);
   const context = { variant: variant.name, repo, base: baseCommit, head: headCommit };
-  const baseTrees: GateTrees = { worktreePath: repo, repoRoot: repo, baseCommit, headCommit };
-
-  const baselineRuns = await repeat(runs, () => variant.baseline(baseTrees));
+  const base = { commit: baseCommit, worktree: repo };
+  const baselineRuns = await repeat(runs, () => variant.baseline({ repoRoot: repo, base, head: base }));
   const baselines: GuardrailBaseline[] = baselineRuns[baselineRuns.length - 1]!.value.map((l) => ({ result: l.result, ran_at: new Date().toISOString() }));
-  const gateRuns = await inGateWorktree(repo, headCommit, (worktreePath) => repeat(runs, () => variant.gate({ ...baseTrees, worktreePath })));
+  const gateRuns = await inGateWorktree(repo, headCommit, (headWorktree) => repeat(runs, () => variant.gate({ repoRoot: repo, base, head: { commit: headCommit, worktree: headWorktree } })));
 
   const broken = [...baselineRuns, ...gateRuns].flatMap((r) => failedLayers(r.value));
   if (broken.length > 0) throw new GateBenchError(`the ${broken[0]!.layer} layer failed to run: ${broken[0]!.result.error ?? "no detail"}`);
