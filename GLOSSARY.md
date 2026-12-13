@@ -100,7 +100,7 @@ A target repo's own guardrail rules and declared exceptions, run by Turbo's guar
 _Avoid_: Local harness, project harness
 
 **Task run record**:
-The structured, schema-checked form of one task's evidence record: its iterations, guardrail results, review findings, safety denials, fix rounds and open items.
+The structured, schema-checked form of one task's evidence record: its iterations (with their tokens, turns and estimated cost), its cycle time by phase, guardrail results, review findings, safety denials, fix rounds and open items.
 _Avoid_: Run log, result file
 
 **Customer workspace**:

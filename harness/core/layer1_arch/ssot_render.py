@@ -593,7 +593,25 @@ def validate_task_run_record(
 ) -> list[str]:
     """Validate one Turbo task run record against task-run-record.schema.json (same stdlib validator as entries)."""
     active_schema = load_task_run_schema() if schema is None else schema
-    return _validate_node(record, active_schema, "$")
+    return _validate_node(record, active_schema, "$") + _phase_sum_errors(record)
+
+
+PHASE_SUM_TOLERANCE_MS = 1000
+
+
+def _phase_sum_errors(record: Any) -> list[str]:
+    timing = record.get("timing") if isinstance(record, Mapping) else None
+    phases = timing.get("phases") if isinstance(timing, Mapping) else None
+    cycle = timing.get("cycle_time_ms") if isinstance(timing, Mapping) else None
+    if not isinstance(phases, list) or not _is_int(cycle):
+        return []
+    durations = [p.get("duration_ms") for p in phases if isinstance(p, Mapping)]
+    if not all(_is_int(d) for d in durations):
+        return []
+    total = sum(durations)
+    if abs(total - cycle) > PHASE_SUM_TOLERANCE_MS:
+        return [f"$.timing: phase durations sum to {total} ms, more than {PHASE_SUM_TOLERANCE_MS} ms from cycle_time_ms {cycle}"]
+    return []
 
 
 def _should_skip_entry_file(rel_path: str) -> bool:

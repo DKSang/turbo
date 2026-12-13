@@ -137,13 +137,17 @@ python harness/cli.py --repo-root <target-repo> check --fast --format json
 ## Evidence record, handoff summary and stale tasks
 
 The record of one task (`.turbo/runs/<run id>/<feature>__<task>.json`, kept outside the branch) lists every iteration
-(role, agent, model, fix round), every guardrail run per layer with its findings and its new findings against the base commit, the baseline per layer, the review findings, hook denials,
+(role, agent, model, fix round, and the tokens, turn count and Claude Code's estimated `total_cost_usd` read from the
+agent's stream-json `result` event; null with a reason when the agent reports none), the cycle time of the task broken down
+by phase (`timing`: worktree, guardrail baseline, safety hooks, each iteration, each gate run, handoff, cleanup, each with
+a start and a duration; the validator checks they sum to within a second of the cycle time), every guardrail run per layer with its findings and its new findings against the base commit, the baseline per layer, the review findings, hook denials,
 fix rounds used, open items and, for a handed-off task, the sha and text of the handoff commit. It is validated by
 `evidence/schema/task-run-record.schema.json`; check one with `python harness/validate_run_record.py <record.json>`
-(stdlib only; exit 0 valid, 1 invalid, 2 unreadable). The run summary prints each task's record path.
+(stdlib only; exit 0 valid, 1 invalid, 2 unreadable). The run summary prints each task's record path. The run duration of the Turbo run is in
+`.turbo/runs/<run id>/turbo/run.json`.
 
 On a handed-off branch Turbo adds one last empty commit (after the agents' own commits) whose message is the summary:
-task, outcome, fix rounds used, guardrail layers that passed, open items. Paste it into the PR. It skips the target's git
+task, outcome, fix rounds used, guardrail layers that passed, open items, cycle time and total tokens so far. Paste it into the PR. It skips the target's git
 hooks (it changes no files). A branch that goes to `ready-for-human` gets no summary commit.
 
 While a run is going, `.turbo/runs/<run id>/run.lock` holds its pid and task ids; Turbo removes it when the run ends. At

@@ -55,6 +55,28 @@ def _layer(layer: str, after: str, status: str = "pass", fix_round: int | None =
     return run
 
 
+def _usage(**overrides) -> dict:
+    usage = {"input_tokens": 1200, "output_tokens": 3400, "cache_read_tokens": 56000, "cache_write_tokens": 7800, "turns": 14, "total_cost_usd": 0.4321}
+    usage.update(overrides)
+    return usage
+
+
+def _unreported_usage() -> dict:
+    return {
+        "input_tokens": None,
+        "output_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+        "turns": None,
+        "total_cost_usd": None,
+        "unavailable_reason": "the agent emitted no result event with usage",
+    }
+
+
+def _phase(phase: str, duration_ms: int, **extra) -> dict:
+    return {"phase": phase, "started_at": "2026-12-12T10:15:00.500Z", "duration_ms": duration_ms, **extra}
+
+
 def full_run_record() -> dict:
     """Implementer, both guardrail layers (one fails), one fix round, the Reviewer, both layers again."""
     return {
@@ -67,10 +89,25 @@ def full_run_record() -> dict:
         "finished_at": "2026-12-12T10:21:30.456Z",
         "outcome": "handed-off",
         "iterations": [
-            {"role": "implementer", "agent": "claude-code", "model": "claude-sonnet-5-5", "completion_signal": True, "commits": [SHA], "log_file": "x.implementer.log"},
-            {"role": "implementer", "fix_round": 1, "agent": "claude-code", "model": "claude-sonnet-5-5", "completion_signal": True, "commits": ["b" * 40]},
-            {"role": "reviewer", "agent": "claude-code", "model": "claude-opus-5-5", "completion_signal": True, "commits": []},
+            {"role": "implementer", "agent": "claude-code", "model": "claude-sonnet-5-5", "completion_signal": True, "commits": [SHA], "log_file": "x.implementer.log", "usage": _usage()},
+            {"role": "implementer", "fix_round": 1, "agent": "claude-code", "model": "claude-sonnet-5-5", "completion_signal": True, "commits": ["b" * 40], "usage": _usage(turns=5)},
+            {"role": "reviewer", "agent": "claude-code", "model": "claude-opus-5-5", "completion_signal": True, "commits": [], "usage": _unreported_usage()},
         ],
+        "timing": {
+            "cycle_time_ms": 390333,
+            "phases": [
+                _phase("worktree", 90000),
+                _phase("guardrail_baseline", 60000),
+                _phase("safety_hooks", 300),
+                _phase("iteration", 120000, role="implementer"),
+                _phase("gate", 20000, after="implementer"),
+                _phase("iteration", 30000, role="implementer", fix_round=1),
+                _phase("gate", 20000, after="fix", fix_round=1),
+                _phase("iteration", 40000, role="reviewer"),
+                _phase("handoff", 33),
+                _phase("cleanup", 10000),
+            ],
+        },
         "guardrail_runs": [
             _layer("turbo", "implementer", "fail", findings=[_finding()]),
             _layer("repo", "implementer"),
@@ -155,6 +192,56 @@ class TestTaskRunRecordSchema(unittest.TestCase):
             del rec[field]
             errors = validate_task_run_record(rec)
             self.assertTrue(any(field in e for e in errors), msg=f"{field}: {errors}")
+
+    def test_record_without_timing_or_iteration_usage_is_rejected(self) -> None:
+        rec = full_run_record()
+        del rec["timing"]
+        self.assertTrue(any("timing" in e for e in validate_task_run_record(rec)))
+        rec = full_run_record()
+        del rec["iterations"][1]["usage"]
+        self.assertTrue(any("iterations[1]: missing required property 'usage'" in e for e in validate_task_run_record(rec)))
+
+    def test_usage_missing_a_field_is_rejected(self) -> None:
+        for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "turns", "total_cost_usd"):
+            rec = full_run_record()
+            del rec["iterations"][0]["usage"][field]
+            errors = validate_task_run_record(rec)
+            self.assertTrue(any(field in e for e in errors), msg=f"{field}: {errors}")
+
+    def test_negative_values_are_rejected(self) -> None:
+        for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "turns", "total_cost_usd"):
+            rec = full_run_record()
+            rec["iterations"][0]["usage"][field] = -1
+            errors = validate_task_run_record(rec)
+            self.assertTrue(any(f"usage.{field}" in e and "minimum" in e for e in errors), msg=f"{field}: {errors}")
+        rec = full_run_record()
+        rec["timing"]["phases"][0]["duration_ms"] = -1
+        self.assertTrue(any("timing.phases[0].duration_ms" in e for e in validate_task_run_record(rec)))
+        rec = full_run_record()
+        rec["timing"]["cycle_time_ms"] = -1
+        self.assertTrue(any("timing.cycle_time_ms" in e for e in validate_task_run_record(rec)))
+
+    def test_null_usage_fields_need_a_reason(self) -> None:
+        rec = full_run_record()
+        del rec["iterations"][2]["usage"]["unavailable_reason"]
+        self.assertTrue(any("usage: must match at least one subschema" in e for e in validate_task_run_record(rec)))
+        rec = full_run_record()
+        rec["iterations"][0]["usage"]["total_cost_usd"] = None
+        self.assertNotEqual(validate_task_run_record(rec), [])
+        rec["iterations"][0]["usage"]["unavailable_reason"] = "the agent's result event did not report total_cost_usd"
+        self.assertEqual(validate_task_run_record(rec), [])
+
+    def test_phase_durations_must_sum_to_the_cycle_time_within_a_second(self) -> None:
+        rec = full_run_record()
+        rec["timing"]["cycle_time_ms"] += 1000
+        self.assertEqual(validate_task_run_record(rec), [])
+        rec["timing"]["cycle_time_ms"] += 1
+        self.assertTrue(any("phase durations sum to" in e for e in validate_task_run_record(rec)))
+
+    def test_unknown_phase_is_rejected(self) -> None:
+        rec = full_run_record()
+        rec["timing"]["phases"][0]["phase"] = "coffee"
+        self.assertTrue(any("timing.phases[0].phase" in e for e in validate_task_run_record(rec)))
 
     def test_unknown_top_level_field_is_rejected(self) -> None:
         rec = full_run_record()
