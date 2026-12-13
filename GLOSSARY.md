@@ -44,6 +44,18 @@ _Avoid_: Schedule, workflow, pipeline
 A group of tasks in a plan that may be built at the same time. The next batch starts only after the previous one has finished.
 _Avoid_: Wave, stage, queue
 
+**Turbo run**:
+One invocation of Turbo on a target repo: it plans the ready tasks and builds them batch by batch.
+_Avoid_: Session, job, run (on its own)
+
+**Cycle time**:
+The wall-clock time of one task, from Turbo picking it up to its handoff branch, broken down by where the time went.
+_Avoid_: Duration, lead time, latency
+
+**Run duration**:
+The wall-clock time of one Turbo run, from its start until its last batch has finished.
+_Avoid_: Cycle time, total time
+
 **Held back**:
 Said of a ready task Turbo does not start because a task it is blocked by is not handed off. It keeps its status, so Turbo picks it up again next time, and it is reported with the reason.
 _Avoid_: Skipped, blocked, deferred
@@ -94,6 +106,14 @@ _Avoid_: Run log, result file
 **Customer workspace**:
 A Fabric workspace that belongs to a customer, named in the target repo's configuration. Agents may never use one; they may only use Lab workspaces.
 _Avoid_: Client workspace, production workspace
+
+**Handoff quality**:
+How much human work a handoff branch still needs before its PR can be opened: a verdict (accepted as is, reworked, or rejected) and the minutes of human rework.
+_Avoid_: Output quality, success rate, accuracy (on its own)
+
+**False gate failure**:
+A new finding that a human judges the task did not cause, such as a pre-existing finding that no longer matches the guardrail baseline. A real finding that merely took a fix round to clear is not one.
+_Avoid_: Flaky gate, noise, false positive (on its own)
 
 **Evidence record**:
 The written account of one task: what the agents did, which checks ran with what result, and what is left open. It is kept on the developer's machine, outside the handoff branch, and summarised in the branch's final commit message.
