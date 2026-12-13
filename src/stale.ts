@@ -24,13 +24,20 @@ export function removeRunLock(run: RunFolder): void {
   rmSync(path.join(run.dir, LOCK), { force: true });
 }
 
-/** True when a process with this pid exists (permission denied still means it exists). */
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function readLockOrUndefined(file: string): RunLock | undefined {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as RunLock;
+  } catch {
+    return undefined;
   }
 }
 
@@ -55,11 +62,8 @@ export async function findStale(repoRoot: string, tasks: Task[]): Promise<StaleT
     for (const id of readdirSync(runsDir).sort()) {
       const file = path.join(runsDir, id, LOCK);
       if (!existsSync(file)) continue;
-      try {
-        locks.push({ id, lock: JSON.parse(readFileSync(file, "utf8")) as RunLock });
-      } catch {
-        // An unreadable lock claims nothing.
-      }
+      const lock = readLockOrUndefined(file);
+      if (lock) locks.push({ id, lock });
     }
   }
   const stale: StaleTask[] = [];

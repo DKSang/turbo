@@ -1,4 +1,3 @@
-/** Runs the functions given to one key one after another, in call order. Different keys do not wait for each other. */
 const tails = new Map<string, Promise<unknown>>();
 
 /**

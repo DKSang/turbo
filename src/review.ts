@@ -53,9 +53,7 @@ export function parseReview(output: string): ReviewRecord {
     try {
       const body = JSON.parse(output.slice(start + FINDINGS_OPEN.length, end)) as { findings?: unknown };
       if (Array.isArray(body.findings)) return { parsed: true, findings: body.findings.map(asFinding).filter((f): f is ReviewFinding => f !== undefined) };
-    } catch {
-      // fall through: unreadable block
-    }
+    } catch {}
   }
   return { parsed: false, findings: [], output_tail: output.slice(-TAIL_CHARS) };
 }

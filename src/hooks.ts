@@ -55,7 +55,6 @@ export interface InstallOptions {
 export async function installSafetyHooks(o: InstallOptions): Promise<SafetySession> {
   const python = pythonExe(o.python);
   const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
-  // In a sub-folder, so `<run>/<task>.json` stays the only JSON file next to the task's evidence record.
   const hooksDir = path.join(o.runDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);

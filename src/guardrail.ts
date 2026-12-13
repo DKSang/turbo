@@ -111,10 +111,8 @@ export async function runGuardrails(worktreePath: string, options: GuardrailOpti
   return repo ? [turbo, repo] : [turbo];
 }
 
-/** Unwaived error findings: the only ones that fail a layer. */
 const unwaivedErrors = (g: GuardrailResult): Finding[] => g.findings.filter((f) => f.severity === "error" && !f.waived_by);
 
-/** A finding's identity for comparing against the base: rule, path and message, never the line number. */
 const findingKey = (f: Finding): string => JSON.stringify([f.rule_id, f.path ?? "", f.message]);
 
 /**

@@ -1,6 +1,9 @@
 import { rm } from "node:fs/promises";
 import path from "node:path";
+import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
+import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { gitWithin } from "./git.js";
+import { withRepoLock } from "./lock.js";
 
 /**
  * Sandcastle creates a task worktree inside a fixed 30 s cap, and `git worktree add` on a large repo (tens of thousands of
@@ -10,9 +13,9 @@ import { gitWithin } from "./git.js";
  */
 export const WORKTREE_TIMEOUT_MS = 15 * 60 * 1000;
 
-// `core.longpaths`: target repos may set it, and Turbo's own git calls must not trip over long Windows paths either way.
-// The other two mirror Sandcastle's own worktree commands (no upstream tracking, so no config lock to contend for).
-const FLAGS = ["-c", "core.longpaths=true", "-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
+const LONG_PATHS = ["-c", "core.longpaths=true"];
+const NO_UPSTREAM_TRACKING = ["-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
+const FLAGS = [...LONG_PATHS, ...NO_UPSTREAM_TRACKING];
 
 /** Where Sandcastle puts the worktree of `branch`: `<repo>/.sandcastle/worktrees/<branch with "/" replaced by "-">`. */
 export function worktreePathFor(repoRoot: string, branch: string): string {
@@ -28,7 +31,8 @@ const exists = async (repoRoot: string, ref: string) => (await gitWithin(repoRoo
 export async function prepareWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<string> {
   const target = worktreePathFor(repoRoot, branch);
   const registered = (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "list", "--porcelain")).stdout;
-  if (registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`)) return target; // Sandcastle reuses it
+  const alreadyRegistered = registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`);
+  if (alreadyRegistered) return target;
   const args = (await exists(repoRoot, `refs/heads/${branch}`)) ? [target, branch] : ["-b", branch, target, baseBranch];
   const add = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "add", ...args);
   if (add.exitCode !== 0) {
@@ -38,6 +42,19 @@ export async function prepareWorktree(repoRoot: string, branch: string, baseBran
   return target;
 }
 
+/** Create the worktree with Turbo's own generous cap, then hand it to Sandcastle's `createSandbox`, which reuses it. Removes the worktree again when the sandbox cannot be created. */
+export function createSandboxOnPreparedWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<Sandbox> {
+  return withRepoLock(repoRoot, async () => {
+    await prepareWorktree(repoRoot, branch, baseBranch);
+    try {
+      return await createSandbox({ branch, baseBranch, sandbox: noSandbox(), cwd: repoRoot });
+    } catch (e) {
+      await removeWorktree(repoRoot, worktreePathFor(repoRoot, branch));
+      throw e;
+    }
+  });
+}
+
 /**
  * Make sure the worktree at `target` is gone: unregistered, folder deleted, not locked. A no-op when Sandcastle already
  * removed it. Call inside the repo lock. Never throws; the branch is left alone.
@@ -45,10 +62,7 @@ export async function prepareWorktree(repoRoot: string, branch: string, baseBran
 export async function removeWorktree(repoRoot: string, target: string): Promise<void> {
   try {
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
-    // git leaves the folder behind when it stops halfway; delete what is left, then drop the registration.
     await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
-  } catch {
-    // nothing more to do: a leftover shows up in `git worktree list`
-  }
+  } catch {}
 }

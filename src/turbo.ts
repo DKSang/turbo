@@ -38,10 +38,6 @@ export interface TurboResult {
 const branchExists = async (repoRoot: string, branch: string): Promise<boolean> =>
   (await git(repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).exitCode === 0;
 
-/**
- * Where a task forks from, or why it must not start. Every prerequisite has to be handed off: built in this run, or
- * in an earlier one with its branch still there. A task is never built on missing work.
- */
 async function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>, repoRoot: string): Promise<{ heldBack: string } | { baseBranch?: string }> {
   const bases: { id: string; branch: string }[] = [];
   for (const blocker of resolveBlockers(task, all)) {
@@ -52,7 +48,6 @@ async function checkPrerequisites(task: Task, all: Task[], done: Map<string, Tas
       bases.push({ id: blocker.id, branch: outcome.branch });
       continue;
     }
-    // Not built in this run: only a handoff from an earlier run counts.
     if (blocker.status !== "handed-off") return { heldBack: `prerequisite ${blocker.id} ${blocker.status ? `is ${blocker.status}` : "has no status"}` };
     const branch = taskBranch(blocker);
     if (!(await branchExists(repoRoot, branch))) return { heldBack: `prerequisite ${blocker.id} was handed off but its branch ${branch} is missing` };
@@ -69,7 +64,6 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     const target = await inspectTarget(options.targetRepo);
     const tasks = loadTasks(target.root);
     if (tasks.length === 0) throw new PreflightError(`No tasks found: expected .scratch/<feature>/issues/*.md in ${target.root}`);
-    // A task a crashed run left `in-progress` would otherwise be skipped without a word.
     const stale = await findStale(target.root, tasks);
     for (const s of stale) describeStale(s).forEach(out);
     const ready = selectReady(tasks);
@@ -95,11 +89,9 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
   }
 }
 
-/** Everything after the run folder exists: plan, run the batches, print the summary. */
 async function runPlanned(options: TurboOptions, out: (line: string) => void, target: TargetRepo, tasks: Task[], ready: Task[], run: RunFolder, stale: StaleTask[]): Promise<TurboResult> {
   const agents = options.agents ?? defaultAgents();
   const idleTimeoutSeconds = options.idleTimeoutSeconds ?? 900;
-  // A malformed or missing plan stops the run here, before any task changes.
   const { plan, record: planRecord } = await orchestrate({ agent: agents.orchestrator, ready, all: tasks, repoRoot: target.root, baseBranch: target.baseBranch, run, idleTimeoutSeconds });
 
   const byId = new Map(ready.map((t) => [t.id, t]));
@@ -113,15 +105,12 @@ async function runPlanned(options: TurboOptions, out: (line: string) => void, ta
       const check = await checkPrerequisites(task, tasks, done, target.root);
       if ("heldBack" in check) {
         done.set(id, { kind: "held-back", task, reason: check.heldBack });
-        // Status stays as it is, so the next run picks the task up again.
         appendComment(task, `held back, not started: ${check.heldBack}.`);
       } else starting.push({ task, baseBranch: check.baseBranch ?? target.baseBranch });
     }
-    // The tasks of a batch run in parallel; one failing does not cancel the others.
     const settled = await Promise.allSettled(
       starting.map(({ task, baseBranch }) => {
         const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds };
-        // Whatever agent process this task leaves running (idle timeout, abort) is killed when it ends; no other task's.
         return reapAgentProcesses(() => runTask(task, ctx));
       }),
     );

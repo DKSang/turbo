@@ -5,7 +5,6 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-/** pid -> parent pid for every process, excluding the helper process that took the snapshot. */
 async function snapshot(): Promise<Map<number, number>> {
   const [file, args] =
     process.platform === "win32"
@@ -22,7 +21,6 @@ async function snapshot(): Promise<Map<number, number>> {
   return tree;
 }
 
-/** Every process below the given roots, children and grandchildren alike, as long as the chain of parents is unbroken. */
 async function descendantsOf(roots: Set<number>): Promise<Set<number>> {
   const tree = await snapshot();
   const found = new Set<number>();
@@ -38,30 +36,24 @@ async function descendantsOf(roots: Set<number>): Promise<Set<number>> {
   return found;
 }
 
+function killIfRunning(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}
+
 async function killAll(pids: number[]): Promise<void> {
   if (pids.length === 0) return;
   if (process.platform === "win32") {
     await execFileAsync("taskkill", ["/F", ...pids.flatMap((p) => ["/PID", String(p)])]).catch(() => {});
     return;
   }
-  for (const pid of pids) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
+  pids.forEach(killIfRunning);
 }
 
-/** The processes started (and still running) inside the `reapAgentProcesses` call whose async context we are in. */
 const scope = new AsyncLocalStorage<Set<number>>();
 let tracking = false;
 
-/**
- * Sandcastle starts every agent with `child_process.spawn` from inside the task's own async call chain, so a
- * wrapper around `spawn` can tell which task started which process, even with several tasks running at once.
- * A process is dropped from its scope when it exits, so a reused pid is never mistaken for one of ours.
- */
 function trackSpawns(): void {
   if (tracking) return;
   tracking = true;
@@ -76,7 +68,6 @@ function trackSpawns(): void {
     }
     return child;
   };
-  // Sandcastle imports `spawn` by name: make its binding see the wrapper.
   syncBuiltinESMExports();
 }
 

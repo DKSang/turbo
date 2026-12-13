@@ -1,12 +1,10 @@
 import path from "node:path";
-import { createSandbox } from "@ai-hero/sandcastle";
-import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { providerFor, type AgentConfig } from "./agents.js";
 import { writeOrchestratorRecord, type OrchestratorRecord, type RunFolder } from "./evidence.js";
 import { git } from "./git.js";
 import { installSafetyHooks } from "./hooks.js";
 import { withRepoLock } from "./lock.js";
-import { prepareWorktree, removeWorktree, worktreePathFor } from "./worktree.js";
+import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
 import { reapAgentProcesses } from "./process-tree.js";
 import { PreflightError } from "./target-repo.js";
 import { resolveBlockers, type Task } from "./task-source.js";
@@ -134,16 +132,7 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   let reply: string;
   try {
     reply = await reapAgentProcesses(async () => {
-      // Turbo creates the worktree itself (Sandcastle caps creation at 30 s); createSandbox then reuses it.
-      const sandbox = await withRepoLock(o.repoRoot, async () => {
-        await prepareWorktree(o.repoRoot, branch, o.baseBranch);
-        try {
-          return await createSandbox({ branch, baseBranch: o.baseBranch, sandbox: noSandbox(), cwd: o.repoRoot });
-        } catch (e) {
-          await removeWorktree(o.repoRoot, worktreePathFor(o.repoRoot, branch));
-          throw e;
-        }
-      });
+      const sandbox = await createSandboxOnPreparedWorktree(o.repoRoot, branch, o.baseBranch);
       try {
         const session = await installSafetyHooks({ repoRoot: o.repoRoot, worktreePath: sandbox.worktreePath, runDir: o.run.dir, taskId: "orchestrator" });
         const result = await sandbox.run({

@@ -26,11 +26,6 @@ const BLOCKED_LINE = /^\*\*Blocked by:\*\*[ \t]*(.*?)[ \t]*$/m;
 const TITLE_LINE = /^#[ \t]+(.+?)[ \t]*$/m;
 const COMMENTS_HEADING = /^## Comments[ \t]*$/m;
 
-/**
- * What Turbo last read or wrote for each task file. Turbo rewrites from this copy, never from the disk, so an agent
- * that edits the task file behind Turbo's back cannot change the status or damage the task: its edit is replaced
- * by Turbo's next write.
- */
 const known = new WeakMap<Task, string>();
 
 const knownText = (task: Task): string => known.get(task) ?? readFileSync(task.path, "utf8");
