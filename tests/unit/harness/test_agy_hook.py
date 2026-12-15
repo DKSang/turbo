@@ -86,7 +86,7 @@ class AgyHookCase(unittest.TestCase):
 
 
 class TestAgyHookDecisions(AgyHookCase):
-    def test_allows_safe_file_read_write_and_command_with_empty_json_and_exit_0(self) -> None:
+    def test_allows_safe_file_read_write_and_command_with_allow_json_and_exit_0(self) -> None:
         for tool, args in (
             ("read_file", {"Path": str(self.wt / "src" / "app.py")}),
             ("write_file", {"Path": str(self.wt / "greeting.txt"), "Content": "hello\n"}),
@@ -95,7 +95,7 @@ class TestAgyHookDecisions(AgyHookCase):
         ):
             with self.subTest(tool=tool):
                 _, parsed, err = self.run_inproc(self.agy_payload(tool, args))
-                self.assertEqual(parsed, {})
+                self.assertEqual(parsed, {"decision": "allow"})
                 self.assertEqual(err, "")
         self.assertEqual(self.read_denials(), [])
 

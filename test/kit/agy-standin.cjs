@@ -57,7 +57,9 @@ function runStagedPreToolHooks(call) {
         if (r.status === 0 && r.stdout.trim()) {
           try {
             const parsed = JSON.parse(r.stdout);
-            if (parsed.decision === "deny") return { decision: "deny", reason: parsed.reason ?? "" };
+            if (parsed.decision !== "allow") {
+              return { decision: "deny", reason: parsed.reason ?? "" };
+            }
           } catch {}
         }
       }

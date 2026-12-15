@@ -3,7 +3,7 @@
 Reuses `harness.core.turbo_hook`'s session policy loader and evaluator, adapts Antigravity's
 camelCase protojson `PreToolUse` payload and denial logging, protects `.agents/hooks.json`,
 and always exits 0 with strict Antigravity protojson (`{"decision": "deny", "reason": "..."}`
-on deny or error, `{}` on allow) because Antigravity user/workspace hooks fail open on any
+on deny or error, `{"decision": "allow"}` on allow) because Antigravity user/workspace hooks fail open on any
 non-zero exit code.
 
 Run as a script (isolated mode):
@@ -136,7 +136,7 @@ def _denies_hooks_parent_shell_write(stdin_text: str, policy: Any) -> Any | None
 
 
 def run_agy_hook(policy_path: str, denial_log: str | None, stdin_text: str) -> tuple[int, str, str]:
-    """Returns (exit code, stdout, stderr): always exit 0; `{}` on allow, strict deny JSON on block or error."""
+    """Returns (exit code, stdout, stderr): always exit 0; `{"decision": "allow"}` on allow, strict deny JSON on block or error."""
     try:
         from harness.core import turbo_hook as th
 
@@ -162,7 +162,7 @@ def run_agy_hook(policy_path: str, denial_log: str | None, stdin_text: str) -> t
         return _deny_payload("TURBO.HOOK.ERROR", reason)
 
     if decision.decision == "allow":
-        return 0, "{}\n", ""
+        return 0, '{"decision": "allow"}\n', ""
     _record_denial(denial_log, decision, stdin_text)
     return _deny_payload(decision.rule_id, decision.reason)
 
