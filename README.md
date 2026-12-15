@@ -106,6 +106,37 @@ agent is never touched) and is still running, with everything below them. This w
 processes is unbroken; a child orphaned by an agent that already exited is not found. Parallel tasks share the
 target's `.git`, so worktrees are created and removed one at a time.
 
+## Antigravity CLI (`--agent agy`)
+
+Turbo can also drive Google Antigravity CLI (`agy`) instead of Claude Code:
+
+```
+npm run turbo -- --agent agy <target-repo-path>
+```
+
+Pass `--agy-bin <path>` or set `TURBO_AGY_BIN` to override the `agy` executable path (defaults to `agy` on `PATH`).
+Before the first unattended run, sign in once interactively by launching `agy` with no arguments; headless runs reuse
+the cached credentials and exit non-zero with `authentication required` if not signed in.
+
+Each invocation runs `agy --input-format stream-json --output-format stream-json --mode auto --model <slug> --disable-slash-commands --settings <file>`
+with the prompt sent on `stdin` as a single NDJSON user event. Token usage (`input_tokens`, `output_tokens`, `cache_read_tokens`,
+and `turns`) is recorded from `agy`'s terminal `result` event; `cache_write_tokens` and `total_cost_usd` stay `null`
+with `unavailable_reason` because `agy` does not report them.
+
+### ADR 0001 safety caveat and 3-layer mitigation
+
+Unlike Claude Code (`onFailure: "block"`, exit code 2), Antigravity CLI user/workspace `hooks.json` hooks **fail open**
+if the hook process fails to spawn, crashes before printing, times out, or exits non-zero, and `agy --settings` does not
+load hooks. Claude Code's fail-closed hooks are untouched. For `--agent agy`, Turbo applies three layers together:
+
+1. **Exit-0 fail-closed wrapper (`harness/core/agy_hook.py`)**: staged in `<worktree>/.agents/hooks.json` (added to
+   `.git/info/exclude` so it never leaks into commits and protected against tampering), reusing `turbo_hook.py`'s compiled
+   session policy, catching all Python/policy errors, and always exiting `0` with `{"decision": "deny", "reason": "..."}`.
+2. **Per-session native deny rules (`--settings`)**: written outside the worktree in `.turbo/runs/<run id>/hooks/` with
+   `agentMode: "auto"`, `allowNonWorkspaceAccess: false`, and `permissions.deny` rules covering secrets, protected paths,
+   `.agents/hooks.json`, denied bash patterns, and `turbo.customer_workspaces` (enforced natively by `agy` even if a hook fails to start).
+3. **`--mode auto` terminal sandbox**: runs shell commands inside Antigravity's OS terminal sandbox (AppContainer on Windows 11 24H2+) and auto-denies unapproved risky actions in headless mode without stalling.
+
 ## Two-layer guardrail
 
 After the Implementer finishes, the guardrail runs twice on the same engine, and both layers must pass for a task to be

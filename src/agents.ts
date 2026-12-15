@@ -1,5 +1,11 @@
 import { claudeCode, type AgentProvider } from "@ai-hero/sandcastle";
+import { antigravityAgents, antigravityCli, type AntigravityAgentsOptions } from "./agy-adapter.js";
 import type { SafetySession } from "./hooks.js";
+
+/** Supported agent backends selectable from the Turbo CLI. */
+export type AgentBackend = "claude" | "agy";
+
+export { antigravityAgents, antigravityCli };
 
 /**
  * An agent provider plus the labels recorded in the evidence record. A provider that needs the session's safety
@@ -22,6 +28,11 @@ export interface Agents {
 }
 
 export const COMPLETION_SIGNAL = "<promise>COMPLETE</promise>";
+
+/** Select Turbo's agent set for the chosen backend (`claude` or `agy`). */
+export function agentsFor(backend: AgentBackend, agyOptions?: AntigravityAgentsOptions): Agents {
+  return backend === "agy" ? antigravityAgents(agyOptions) : defaultAgents();
+}
 
 /**
  * Default agents: Claude Code (Sonnet 5.5 builds, Opus 5.5 reviews and orchestrates), always in auto permission mode,
