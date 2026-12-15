@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { cachedBaselineLayer, computePolicyHash, defaultBaselineCacheDir, readEngineVersion, type BaselineCacheKey } from "./baseline-cache.js";
+import { git } from "./git.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -151,6 +153,85 @@ export async function runBaseline(worktreePath: string, options: GuardrailOption
   return (await runGuardrails(worktreePath, options)).map((result) => ({ result, ran_at }));
 }
 
+export interface CachedBaselineOptions extends GuardrailOptions {
+  /** Base commit SHA for the cache key; resolved from `worktreePath`'s HEAD when omitted. */
+  baseCommit?: string;
+  /** Directory holding cached baseline files; defaults to `<repoRoot>/.turbo/cache/baseline`. */
+  cacheDir?: string;
+  /** Override the engine version token in the cache key (defaults to hashing `harness/VERSION`). */
+  engineVersion?: string;
+  /** Override the UTC date (`YYYY-MM-DD`) included when active exceptions exist. */
+  today?: string;
+}
+
+interface ResolvedCacheContext {
+  cacheDir?: string;
+  keyFor(layer: GuardrailLayer): BaselineCacheKey | undefined;
+}
+
+async function resolveBaseCommit(worktreePath: string, explicit?: string): Promise<string | undefined> {
+  if (explicit) return explicit;
+  try {
+    const rev = await git(worktreePath, "rev-parse", "--verify", "-q", "HEAD");
+    const sha = rev.stdout.trim();
+    return rev.exitCode === 0 && sha ? sha : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveCacheContext(worktreePath: string, options: CachedBaselineOptions): Promise<ResolvedCacheContext> {
+  const cacheDir = options.cacheDir ?? (options.repoRoot ? defaultBaselineCacheDir(options.repoRoot) : undefined);
+  if (!cacheDir) return { keyFor: () => undefined };
+  const root = turboRoot();
+  const baseCommit = await resolveBaseCommit(worktreePath, options.baseCommit);
+  const engineVersion = options.engineVersion ?? readEngineVersion(root);
+  if (!baseCommit || !engineVersion) return { cacheDir, keyFor: () => undefined };
+  const repoConfig = options.repoRoot ? repoGuardrailConfig(options.repoRoot) : undefined;
+  const policyHash = computePolicyHash({ turboRoot: root, repoRoot: options.repoRoot, repoConfig, today: options.today });
+  return {
+    cacheDir,
+    keyFor: (layer) => ({ layer, baseCommit, engineVersion, policyHash }),
+  };
+}
+
+async function runCachedLayerWithContext(
+  layer: GuardrailLayer,
+  worktreePath: string,
+  options: CachedBaselineOptions,
+  context: ResolvedCacheContext,
+): Promise<GuardrailBaseline | undefined> {
+  if (layer === "repo") {
+    if (!options.repoRoot || !repoGuardrailConfig(options.repoRoot)) return undefined;
+    const repoRoot = options.repoRoot;
+    const { baseline } = await cachedBaselineLayer(context.cacheDir, context.keyFor("repo"), async () => (await runRepoGuardrail(worktreePath, repoRoot, options))!);
+    return baseline;
+  }
+  const { baseline } = await cachedBaselineLayer(context.cacheDir, context.keyFor("turbo"), () => runGuardrail(worktreePath, options));
+  return baseline;
+}
+
+/** Run one guardrail layer on a base worktree using the on-disk baseline cache; undefined for `repo` when the repo has no guardrail config. */
+export async function runCachedLayerBaseline(
+  layer: GuardrailLayer,
+  worktreePath: string,
+  options: CachedBaselineOptions = {},
+): Promise<GuardrailBaseline | undefined> {
+  if (layer === "repo" && (!options.repoRoot || !repoGuardrailConfig(options.repoRoot))) return undefined;
+  const context = await resolveCacheContext(worktreePath, options);
+  return runCachedLayerWithContext(layer, worktreePath, options, context);
+}
+
+/** Like {@link runBaseline}, but reads and writes each layer's findings in the on-disk baseline cache. */
+export async function runCachedBaseline(worktreePath: string, options: CachedBaselineOptions = {}): Promise<GuardrailBaseline[]> {
+  const context = await resolveCacheContext(worktreePath, options);
+  const [turbo, repo] = await Promise.all([
+    runCachedLayerWithContext("turbo", worktreePath, options, context),
+    runCachedLayerWithContext("repo", worktreePath, options, context),
+  ]);
+  return repo ? [turbo!, repo] : [turbo!];
+}
+
 /** A layer run with its comparison to the base: engine errors stay errors; otherwise it passes when it has no new error. */
 export interface GatedRun extends GuardrailResult {
   new_errors: number;
@@ -187,5 +268,11 @@ export type Gate = (input: GateInput) => Promise<GatedRun[]>;
 /** The reference gate: both layers on the whole base and the whole head. */
 export const fullGate: Gate = async ({ repoRoot, base, head }) => {
   const baselines = await runBaseline(base.worktree, { repoRoot });
+  return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot }), baselines);
+};
+
+/** Like {@link fullGate}, but caches each layer's baseline per base commit, engine version and policy hash. */
+export const cachedBaselineGate: Gate = async ({ repoRoot, base, head }) => {
+  const baselines = await runCachedBaseline(base.worktree, { repoRoot, baseCommit: base.commit });
   return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot }), baselines);
 };

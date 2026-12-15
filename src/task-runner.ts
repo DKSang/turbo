@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
-import { baselineRecord, gateAgainstBaseline, guardrailsPassed, runBaseline, runGuardrails, type GatedRun, type GuardrailBaseline } from "./guardrail.js";
+import { baselineRecord, gateAgainstBaseline, guardrailsPassed, runCachedBaseline, runGuardrails, type GatedRun, type GuardrailBaseline } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
@@ -169,7 +169,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   try {
     const sandbox = await timer.measure({ phase: "worktree" }, () => createSandboxOnPreparedWorktree(ctx.repoRoot, branch, ctx.baseBranch));
     try {
-      const baselines = await timer.measure({ phase: "guardrail_baseline" }, () => runBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot }));
+      const baselines = await timer.measure({ phase: "guardrail_baseline" }, () => runCachedBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot }));
       record.guardrail_baseline = baselines.map(baselineRecord);
       session = await timer.measure({ phase: "safety_hooks" }, () => installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id }));
       const build: Build = { task, ctx, sandbox, session, record, baselines, timer };
