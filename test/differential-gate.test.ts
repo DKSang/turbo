@@ -1,7 +1,18 @@
 import { readdirSync, rmSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
 import { defaultBaselineCacheDir } from "../src/baseline-cache.js";
-import { cachedBaselineGate, changedFilesGate, fullGate, runGuardrails, type Gate, type GatedRun } from "../src/guardrail.js";
+import {
+  baseRulesOnceGate,
+  cachedBaselineGate,
+  changedFilesBetween,
+  changedFilesGate,
+  fullGate,
+  gateAgainstBaseline,
+  runGuardrails,
+  runGuardrailsOnce,
+  type Gate,
+  type GatedRun,
+} from "../src/guardrail.js";
 import { buildGateFixture, expectSameNewFindings, newFindingKeys, type GateFixture } from "./kit/gate-fixture.js";
 
 const NOQA_MESSAGE = "Blanket `# noqa` without a specific rule code is forbidden.";
@@ -28,11 +39,20 @@ const readdirSyncSafe = (dir: string): string[] => {
   }
 };
 
+const baseRulesOnceChangedFilesGate: Gate = async ({ repoRoot, base, head }) => {
+  const ran_at = new Date().toISOString();
+  const baselines = (await runGuardrailsOnce(base.worktree, { repoRoot })).map((result) => ({ result, ran_at }));
+  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
+  return gateAgainstBaseline(await runGuardrailsOnce(head.worktree, { repoRoot, files }), baselines);
+};
+
 const gatesUnderTest: [string, Gate][] = [
   ["the full gate itself", fullGate],
   ["the cached-baseline gate (cold cache)", coldCachedBaselineGate],
   ["the cached-baseline gate (warm cache)", warmCachedBaselineGate],
   ["the changed-files gate", changedFilesGate],
+  ["the base-rules-once gate", baseRulesOnceGate],
+  ["the base-rules-once + changed-files gate", baseRulesOnceChangedFilesGate],
 ];
 
 const dropOneFinding = (runs: GatedRun[]): GatedRun[] => {

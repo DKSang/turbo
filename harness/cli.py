@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 from pathlib import Path
 import sys
+import time
 from typing import Iterable, Literal, Sequence
 
 _HARNESS_PARENT = str(Path(__file__).resolve().parent.parent)
@@ -19,8 +21,8 @@ from harness.core.config import (
     compile_policy_json,
     load_config,
 )
-from harness.core.runner import HarnessRunnerError, run_checks
-from harness.core.turbo_layers import load_repo_config, with_repo_exceptions
+from harness.core.runner import HarnessRunnerError, run_checks, run_layers
+from harness.core.turbo_layers import load_repo_config, load_two_layer_configs, with_repo_exceptions
 from harness.core.schema import (
     RiskTier,
     SchemaValidationError,
@@ -314,6 +316,73 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
     return result.exit_code
 
 
+def _parse_tier_arg(raw_tier: str) -> RiskTier | Literal["auto"]:
+    if raw_tier == "auto":
+        return "auto"
+    tier_int = int(raw_tier)
+    if tier_int == 1:
+        return 1
+    if tier_int == 2:
+        return 2
+    return 3
+
+
+def _read_scope_files_arg(files_from: str | None) -> list[str] | None:
+    if files_from is None:
+        return None
+    if files_from == "-":
+        raw_files = sys.stdin.read()
+    else:
+        files_path = Path(files_from)
+        if not files_path.is_file():
+            raise HarnessRunnerError(f"Files list not found: {files_from}")
+        raw_files = files_path.read_text(encoding="utf-8")
+    return [line.rstrip("\r\n") for line in raw_files.splitlines() if line.strip()]
+
+
+def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
+    started = time.perf_counter()
+    effective_root = _resolve_repo_root(args.check_repo_root) if args.check_repo_root else repo_root
+    turbo_config = Path(args.config) if args.config else None
+    turbo_config_root = Path(args.config_root) if args.config_root else None
+    repo_config = Path(args.repo_config) if args.repo_config else None
+
+    layer_configs = load_two_layer_configs(
+        effective_root,
+        turbo_config_path=turbo_config,
+        turbo_config_root=turbo_config_root,
+        repo_config_path=repo_config,
+    )
+    tier_arg = _parse_tier_arg(args.tier)
+    scope_files = _read_scope_files_arg(args.files_from)
+
+    results = run_layers(
+        effective_root,
+        layer_configs,
+        mode=args.mode,
+        scope=args.scope,
+        tier=tier_arg,
+        changed_only=bool(args.changed_only),
+        strict=bool(args.strict),
+        scope_files=scope_files,
+    )
+
+    total_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    exit_code = 1 if any(res.exit_code != 0 for res in results.values()) else 0
+    payload = {
+        "schema_version": 1,
+        "status": "pass" if exit_code == 0 else "fail",
+        "exit_code": exit_code,
+        "duration_ms": total_ms,
+        "layers": [
+            {"layer": name, **res.to_dict()}
+            for name, res in results.items()
+        ],
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return exit_code
+
+
 def _make_uninstalled_handler(cmd_name: str, candidates: tuple[str, ...]):
     def _handler(_args: argparse.Namespace, _repo_root: Path) -> int:
         locs = ", ".join(candidates)
@@ -357,6 +426,13 @@ def build_parser(
     )
     _configure_check_parser(check_parser)
     check_parser.set_defaults(_handler=_run_check_command)
+
+    check_layers_parser = subparsers.add_parser(
+        "check-layers",
+        help="Run Turbo and target-repo guardrail layers in one deduplicated pass.",
+    )
+    _configure_check_parser(check_layers_parser)
+    check_layers_parser.set_defaults(_handler=_run_check_layers_command)
 
     for cmd_name, (default_help, candidates) in specs.items():
         if cmd_name == invoked_command:

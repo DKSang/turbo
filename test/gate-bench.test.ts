@@ -102,11 +102,23 @@ describe("Seam: replaying the gate on a fixed pair of commits", () => {
     expect(gateTurbo).toMatchObject({ variant: "scripted", runs_ms: [30, 10, 20], median_ms: 20, min_ms: 10, max_ms: 30, new_findings: 0 });
   });
 
-  it("registers the full, cached-baseline and changed-files gates under their names so the CLI can select them", () => {
-    expect(Object.keys(gateVariants)).toEqual(["full", "cached-baseline", "changed-files"]);
+  it("registers the full, cached-baseline, changed-files and base-rules-once gates under their names so the CLI can select them", () => {
+    expect(Object.keys(gateVariants)).toEqual(["full", "cached-baseline", "changed-files", "base-rules-once"]);
     expect(gateVariants.full!.name).toBe("full");
     expect(gateVariants["cached-baseline"]!.name).toBe("cached-baseline");
     expect(gateVariants["changed-files"]!.name).toBe("changed-files");
+    expect(gateVariants["base-rules-once"]!.name).toBe("base-rules-once");
+  });
+
+  it("replays the base-rules-once variant with the same new findings and leaves the repo clean", async () => {
+    const { repo, base, head } = repoWithBaseAndHead();
+
+    const result = await benchmarkGate({ repo: repo.root, base, head, runs: 1, variant: gateVariants["base-rules-once"]! });
+
+    const newFindings = Object.fromEntries(result.measurements.filter((m) => m.phase === "gate").map((m) => [m.layer, m.new_findings]));
+    expect(newFindings).toEqual({ turbo: 1, repo: 2, wall: 3 });
+    expect(result.measurements.find((m) => m.phase === "gate" && m.layer === "turbo")).toMatchObject({ variant: "base-rules-once" });
+    expect(repo.git("status", "--porcelain")).toBe("");
   });
 
   it("replays the changed-files variant with the same new findings and leaves the repo clean", async () => {
