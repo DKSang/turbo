@@ -170,7 +170,7 @@
     "review": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["parsed", "findings"],
+      "required": ["parsed", "findings", "counts_by_severity"],
       "properties": {
         "parsed": { "type": "boolean" },
         "findings": {
@@ -178,15 +178,26 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["review", "message"],
+            "required": ["review", "severity", "message"],
             "properties": {
               "review": { "type": "string", "minLength": 1 },
-              "severity": { "type": "string" },
+              "severity": { "enum": ["important", "pre_existing", "nit"] },
               "path": { "type": "string" },
               "line": { "type": "integer" },
               "message": { "type": "string", "minLength": 1 },
               "status": { "type": "string" }
             }
+          }
+        },
+        "counts_by_severity": {
+          "description": "Number of parsed findings per severity. Matches the findings list (checked by the validator).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["important", "pre_existing", "nit"],
+          "properties": {
+            "important": { "type": "integer", "minimum": 0 },
+            "pre_existing": { "type": "integer", "minimum": 0 },
+            "nit": { "type": "integer", "minimum": 0 }
           }
         },
         "output_tail": { "type": "string" }

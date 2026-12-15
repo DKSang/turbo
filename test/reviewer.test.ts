@@ -153,16 +153,20 @@ describe("the Reviewer prompt", () => {
     expect(correctness).toBeGreaterThan(standards);
     expect(before).toContain("<promise>COMPLETE</promise>");
     expect(before).toContain("<review-findings>");
+    for (const severity of ['"important"', '"pre_existing"', '"nit"']) expect(before).toContain(severity);
+    expect(before).not.toContain('"severity": "error"');
     expect(before.replace(/<[^>]*>/g, "")).not.toMatch(/\$|%\w+%|\||&&|\bgrep\b|\bjq\b|!`/);
   });
 });
 
 describe("review findings in the evidence record", () => {
-  it("lists the findings the Reviewer emitted, and the open ones as open items", async () => {
+  it("lists the findings the Reviewer emitted, counts them by severity, and lists the open ones as open items", async () => {
     const repo = buildTargetRepo([ready]);
     const findings = [
-      { review: "standards-and-spec", severity: "warning", path: "greeting.txt", line: 1, message: "Greeting does not mention the repo name", status: "fixed" },
-      { review: "correctness", severity: "error", path: "greeting.txt", message: "Missing trailing newline handling elsewhere", status: "open" },
+      { review: "standards-and-spec", severity: "nit", path: "greeting.txt", line: 1, message: "Greeting does not mention the repo name", status: "fixed" },
+      { review: "correctness", severity: "important", path: "greeting.txt", message: "Missing trailing newline handling elsewhere", status: "open" },
+      { review: "correctness", severity: "important", path: "greeting.txt", line: 2, message: "Null input is not guarded", status: "fixed" },
+      { review: "standards-and-spec", severity: "pre_existing", path: "legacy.txt", message: "Old naming drift", status: "fixed" },
     ];
 
     const r = await turbo(repo, { writes: GOOD }, { text: `Review done.\n${FINDINGS(findings)}` });
@@ -171,6 +175,7 @@ describe("review findings in the evidence record", () => {
     const record = readRecord(repo);
     expect(record.review.parsed).toBe(true);
     expect(record.review.findings).toEqual(findings);
+    expect(record.review.counts_by_severity).toEqual({ important: 2, pre_existing: 1, nit: 1 });
     expect(record.open_items).toEqual(["Review finding (correctness) greeting.txt: Missing trailing newline handling elsewhere"]);
   });
 
@@ -183,7 +188,44 @@ describe("review findings in the evidence record", () => {
     const record = readRecord(repo);
     expect(record.review.parsed).toBe(false);
     expect(record.review.findings).toEqual([]);
+    expect(record.review.counts_by_severity).toEqual({ important: 0, pre_existing: 0, nit: 0 });
     expect(record.review.output_tail).toContain("I reviewed it and it looks fine.");
+  });
+
+  it("treats a findings block with a missing severity as unreadable", async () => {
+    const repo = buildTargetRepo([ready]);
+    const findings = [
+      { review: "standards-and-spec", severity: "important", path: "greeting.txt", message: "Valid finding", status: "fixed" },
+      { review: "correctness", path: "greeting.txt", message: "Finding with no severity", status: "open" },
+    ];
+
+    const r = await turbo(repo, { writes: GOOD }, { text: `Review done.\n${FINDINGS(findings)}` });
+
+    expect(r.exitCode).toBe(0);
+    const record = readRecord(repo);
+    expect(record.review.parsed).toBe(false);
+    expect(record.review.findings).toEqual([]);
+    expect(record.review.counts_by_severity).toEqual({ important: 0, pre_existing: 0, nit: 0 });
+    expect(record.review.output_tail).toContain("Finding with no severity");
+    expect(record.open_items).toEqual([expect.stringMatching(/findings block was missing or unreadable/)]);
+  });
+
+  it("treats a findings block with an unknown severity as unreadable", async () => {
+    const repo = buildTargetRepo([ready]);
+    const findings = [
+      { review: "standards-and-spec", severity: "important", path: "greeting.txt", message: "Valid finding", status: "fixed" },
+      { review: "correctness", severity: "warning", path: "greeting.txt", message: "Finding with old severity", status: "open" },
+    ];
+
+    const r = await turbo(repo, { writes: GOOD }, { text: `Review done.\n${FINDINGS(findings)}` });
+
+    expect(r.exitCode).toBe(0);
+    const record = readRecord(repo);
+    expect(record.review.parsed).toBe(false);
+    expect(record.review.findings).toEqual([]);
+    expect(record.review.counts_by_severity).toEqual({ important: 0, pre_existing: 0, nit: 0 });
+    expect(record.review.output_tail).toContain("Finding with old severity");
+    expect(record.open_items).toEqual([expect.stringMatching(/findings block was missing or unreadable/)]);
   });
 });
 
