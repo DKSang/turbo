@@ -567,16 +567,6 @@ def get_cached_diff_added_lines(
     return cache.diff_added
 
 
-def get_cached_diff_added_line_numbers(
-    ctx: CheckContext,
-    *,
-    targets: Sequence[str] | None = None,
-) -> dict[str, set[int]]:
-    """Return added 1-based line numbers per file from the shared git diff cache."""
-    raw = get_cached_diff_added_lines(ctx, targets=targets)
-    return {rel: {ln for ln, _ in entries} for rel, entries in raw.items()}
-
-
 def _walk_single_root(repo_root: Path, root: str) -> list[tuple[str, Path]]:
     base = repo_root / root
     if not base.is_dir():

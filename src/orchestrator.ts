@@ -14,14 +14,9 @@ export interface Plan {
   batches: { tasks: string[]; reason?: string }[];
 }
 
-/** The Orchestrator's answer cannot be used. The run stops before it changes anything. */
-export class PlanError extends PreflightError {}
+class PlanError extends PreflightError {}
 
-/**
- * Prompt for the Orchestrator. Built in TypeScript as a literal string, like the other prompts. It gets every ready
- * task in full (`.scratch/` is not in its worktree) and answers with one `<plan>` block.
- */
-export function orchestratorPrompt(ready: Task[], all: Task[]): string {
+function orchestratorPrompt(ready: Task[], all: Task[]): string {
   const blocks = ready.map((t) => {
     const blockers = resolveBlockers(t, all).map((b) => `${b.id} (status: ${b.status ?? "none"})`);
     return [
@@ -51,8 +46,7 @@ export function orchestratorPrompt(ready: Task[], all: Task[]): string {
   ].join("\n");
 }
 
-/** The last `<plan>` block of the reply, parsed and checked against the ready tasks. Throws PlanError. */
-export function parsePlan(reply: string, ready: Task[], all: Task[]): Plan {
+function parsePlan(reply: string, ready: Task[], all: Task[]): Plan {
   const blocks = [...reply.matchAll(/<plan>([\s\S]*?)<\/plan>/g)];
   const raw = blocks.at(-1)?.[1];
   if (raw === undefined) throw new PlanError("Orchestrator plan is unusable: the reply has no <plan> block");

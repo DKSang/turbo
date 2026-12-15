@@ -18,10 +18,9 @@ export interface TurboOptions {
   idleTimeoutSeconds?: number;
 }
 
-export interface HeldBack {
+interface HeldBack {
   kind: "held-back";
   task: Task;
-  /** Why Turbo did not start it. Its status stays `ready-for-agent`, so the next run picks it up again. */
   reason: string;
 }
 

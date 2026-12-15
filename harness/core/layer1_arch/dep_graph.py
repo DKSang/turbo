@@ -358,17 +358,6 @@ def _resolve_raw_python_imports(
     return imports
 
 
-def _extract_python_imports(
-    source: str,
-    rel_path: str,
-    pkg_parts: Sequence[str],
-) -> tuple[list[_ParsedImport], SyntaxError | None]:
-    raw, syn_err = _parse_python_raw(source, rel_path)
-    if syn_err is not None:
-        return [], syn_err
-    return _resolve_raw_python_imports(raw, pkg_parts), None
-
-
 _TS_IMPORT_PRECEDER_RE = re.compile(r"(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*$")
 _TS_REGEX_PRECEDER_CHARS: frozenset[str] = frozenset("([{,;:=!?&|^~+-*%<>/" )
 _TS_REGEX_PRECEDER_WORDS: frozenset[str] = frozenset(

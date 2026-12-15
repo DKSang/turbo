@@ -18,18 +18,11 @@ import {
   returnIdleWorktree,
   takeIdleWorktree,
   worktreePoolStats,
-  type WorktreePoolStats,
 } from "./worktree-pool.js";
 
-/**
- * Sandcastle creates a task worktree inside a fixed 30 s cap, and `git worktree add` on a large repo (tens of thousands of
- * tracked files, Windows) takes longer. So Turbo creates the worktree itself, with a generous cap, at the path Sandcastle
- * would use; `createSandbox` / `createWorktree` then finds it and reuses it. Inside a pool session, completed clean
- * worktrees are reset, detached, and parked for reuse by later tasks before being destroyed when the pool closes.
- */
-export const WORKTREE_TIMEOUT_MS = 15 * 60 * 1000;
+const WORKTREE_TIMEOUT_MS = 15 * 60 * 1000;
 
-export { worktreePoolStats, type WorktreePoolStats };
+export { worktreePoolStats };
 
 const LONG_PATHS = ["-c", "core.longpaths=true"];
 const NO_UPSTREAM_TRACKING = ["-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
@@ -46,8 +39,7 @@ export function toLongPath(target: string): string {
   return `\\\\?\\${resolved}`;
 }
 
-/** Where Sandcastle puts the worktree of `branch`: `<repo>/.sandcastle/worktrees/<branch with "/" replaced by "-">`. */
-export function worktreePathFor(repoRoot: string, branch: string): string {
+function worktreePathFor(repoRoot: string, branch: string): string {
   return path.join(repoRoot, ".sandcastle", "worktrees", branch.replaceAll("/", "-"));
 }
 

@@ -1,25 +1,21 @@
-export type ReviewKind = "standards-and-spec" | "correctness" | "unspecified";
-export const FINDING_SEVERITIES = ["important", "pre_existing", "nit"] as const;
-export type FindingSeverity = (typeof FINDING_SEVERITIES)[number];
-export type FindingStatus = "fixed" | "open";
+type ReviewKind = "standards-and-spec" | "correctness" | "unspecified";
+const FINDING_SEVERITIES = ["important", "pre_existing", "nit"] as const;
+type FindingSeverity = (typeof FINDING_SEVERITIES)[number];
+type FindingStatus = "fixed" | "open";
 
 const REVIEW_KINDS: readonly string[] = ["standards-and-spec", "correctness"];
 const STATUSES: readonly string[] = ["fixed", "open"];
 
-/** One finding from the Reviewer, as it emits it in the `<review-findings>` block and as it is kept in the evidence record. */
-export interface ReviewFinding {
-  /** Which review found it: the Standards-and-Spec review or the correctness review. */
+interface ReviewFinding {
   review: ReviewKind;
   severity: FindingSeverity;
   path?: string;
   line?: number;
   message: string;
-  /** `fixed`: the Reviewer fixed it and committed. `open`: left for a human. */
   status?: FindingStatus;
 }
 
-/** Count of Reviewer findings per severity. */
-export type SeverityCounts = Record<FindingSeverity, number>;
+type SeverityCounts = Record<FindingSeverity, number>;
 
 /** What the evidence record keeps of the Reviewer's review. */
 export interface ReviewRecord {
@@ -39,8 +35,7 @@ const TAIL_CHARS = 2000;
 const isFindingSeverity = (v: unknown): v is FindingSeverity =>
   typeof v === "string" && (FINDING_SEVERITIES as readonly string[]).includes(v);
 
-/** Count findings per severity. */
-export function countBySeverity(findings: readonly ReviewFinding[]): SeverityCounts {
+function countBySeverity(findings: readonly ReviewFinding[]): SeverityCounts {
   const counts: SeverityCounts = { important: 0, pre_existing: 0, nit: 0 };
   for (const f of findings) counts[f.severity] += 1;
   return counts;

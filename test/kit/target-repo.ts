@@ -22,7 +22,7 @@ export interface TargetRepo {
   readTask(feature: string, slug: string): string;
 }
 
-export function taskText(t: TaskFixture): string {
+function taskText(t: TaskFixture): string {
   const lines = [
     `# ${t.title ?? t.slug}`,
     "",

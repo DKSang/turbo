@@ -50,7 +50,7 @@ export interface FakeAgentSpec {
   usage?: FakeUsage;
 }
 
-export interface FakeUsage {
+interface FakeUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;

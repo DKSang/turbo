@@ -10,3 +10,8 @@ extends:
 layer2_static:
   comments_slop:
     forbid_comments: true
+  dead_code:
+    knip:
+      enabled: true
+    vulture:
+      enabled: true

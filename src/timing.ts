@@ -1,6 +1,6 @@
 import type { PhaseTiming } from "./evidence.js";
 
-export type PhaseLabel = Omit<PhaseTiming, "started_at" | "duration_ms">;
+type PhaseLabel = Omit<PhaseTiming, "started_at" | "duration_ms">;
 
 export interface PhaseTimer {
   phases: PhaseTiming[];

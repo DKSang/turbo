@@ -1,0 +1,7 @@
+[tool.vulture]
+paths = ["harness", "tests"]
+# tests/fixtures holds synthetic target-repo test fixtures, not live harness code.
+exclude = ["tests/fixtures"]
+# Public dataclass schema fields populated for callers of CultureQaBinding, DocSymbolHit, and RegisterEntry.
+ignore_names = ["culture", "resolved_kind", "raw_artifact_paths"]
+min_confidence = 60

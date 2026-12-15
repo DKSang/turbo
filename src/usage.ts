@@ -73,7 +73,7 @@ function parseResultEvent(line: string): ResultEvent | undefined {
   }
 }
 
-export function sumUsage(events: ResultEvent[]): IterationUsage {
+function sumUsage(events: ResultEvent[]): IterationUsage {
   const withUsage = events.filter((e) => typeof e.usage === "object" && e.usage !== null);
   if (withUsage.length === 0) {
     const none = { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, turns: null, total_cost_usd: null };

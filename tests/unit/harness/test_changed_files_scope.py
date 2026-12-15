@@ -123,6 +123,8 @@ class TestCheckFileScopeDeclarations(unittest.TestCase):
             "l2.ts.eslint",
             "l2.ts.depcruise",
             "l2.ts.knip",
+            "l2.dead_code.knip",
+            "l2.dead_code.vulture",
         }
         self.assertEqual(set(by_id), expected_file_scoped | expected_repo_wide)
         for cid in expected_file_scoped:

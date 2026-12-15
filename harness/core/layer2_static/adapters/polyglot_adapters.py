@@ -371,6 +371,7 @@ def _parse_depcruise_json(outcome: SubprocessOutcome, ctx: CheckContext) -> list
 def _parse_knip_json(outcome: SubprocessOutcome, ctx: CheckContext) -> list[Finding]:
     payload = parse_json_output(outcome.stdout)
     findings: list[Finding] = []
+    seen_unused_files: set[str] = set()
     if isinstance(payload, dict):
         unused_files = payload.get("files")
         if isinstance(unused_files, list):
@@ -378,6 +379,9 @@ def _parse_knip_json(outcome: SubprocessOutcome, ctx: CheckContext) -> list[Find
                 if not isinstance(raw_file, str):
                     continue
                 rel = safe_rel_path(ctx, raw_file)
+                if rel in seen_unused_files:
+                    continue
+                seen_unused_files.add(rel)
                 findings.append(
                     Finding(
                         rule_id="L2.TS.KNIP.UNUSED_FILE",
@@ -398,7 +402,35 @@ def _parse_knip_json(outcome: SubprocessOutcome, ctx: CheckContext) -> list[Find
                 if not isinstance(issue, dict):
                     continue
                 rel = safe_rel_path(ctx, issue.get("file"))
-                for category in ("exports", "types", "dependencies", "devDependencies", "enumMembers"):
+                issue_files = issue.get("files")
+                if isinstance(issue_files, list) and issue_files and rel not in seen_unused_files:
+                    seen_unused_files.add(rel)
+                    findings.append(
+                        Finding(
+                            rule_id="L2.TS.KNIP.UNUSED_FILE",
+                            layer="L2_STATIC",
+                            scope="code",
+                            severity="error",
+                            path=rel,
+                            line=None,
+                            message=f"Unused file '{rel}' is unreachable from configured entry points.",
+                            invariant="No dead/unreferenced TS/JS files should remain after refactors.",
+                            fix_hint=f"Delete '{rel}' or export/wire it from an active entry point.",
+                        )
+                    )
+                for category in (
+                    "exports",
+                    "types",
+                    "dependencies",
+                    "devDependencies",
+                    "optionalPeerDependencies",
+                    "unlisted",
+                    "binaries",
+                    "unresolved",
+                    "enumMembers",
+                    "namespaceMembers",
+                    "duplicates",
+                ):
                     entries = issue.get(category)
                     if not isinstance(entries, list):
                         continue
