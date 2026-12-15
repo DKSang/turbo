@@ -29,7 +29,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 def _make_harness_importable_when_started_as_a_script() -> None:
@@ -70,6 +70,45 @@ _CD_VERBS = frozenset({"cd", "pushd", "chdir", "set-location", "sl"})
 _MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
 _GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _FILE_EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
+_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+_PS_ASSIGNMENT_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+_CMD_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
+_FUNC_DEF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\(\)$")
+_RAW_REDIRECT_TARGET_RE = re.compile(
+    r"""(?:[0-9*]*>>|[0-9*]*>\|?)\s*("(?:[^"\\]|\\.)*"|'[^']*'|(?:[^\s;&|<>'"]|'[^']*'|"[^"]*")+)\s*"""
+)
+_DECLARATION_VERBS = frozenset({"export", "local", "declare", "readonly", "typeset"})
+_CONTROL_PREFIX_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "time", "command", "builtin", "nohup", "exec", "env"})
+_BRANCH_OPEN_WORDS = frozenset({"if", "for", "while", "until", "case", "select"})
+_BRANCH_CLOSE_WORDS = frozenset({"fi", "done", "esac"})
+_FULL_INVALIDATE_VERBS = frozenset({"eval", "source", ".", "shift", "set"})
+_MKDIR_VERBS = frozenset({"mkdir", "md"})
+_MKDIR_VALUE_FLAGS = frozenset({"-m", "--mode", "-z", "--context"})
+_NON_WRITE_FLAG_VERBS = frozenset(
+    {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack", "test", "[", "[[", "cmp", "diff", "head", "tail", "cat", "ls", "wc", "pwd", "which", "type", "command"}
+)
+_OUTPUT_VALUE_FLAGS = frozenset(
+    {
+        "--out",
+        "--output",
+        "--out-dir",
+        "--outdir",
+        "--output-dir",
+        "--output-directory",
+        "--out-file",
+        "--outfile",
+        "--output-file",
+        "--dest",
+        "--destination",
+        "--target-directory",
+        "-outfile",
+        "-destination",
+    }
+)
+_PS_SCOPED_PREFIXES = frozenset({"env", "global", "script", "local", "private"})
+_UNKNOWN_VALUES: frozenset[str | None] = frozenset({None})
+_MAX_VAR_VALUES = 16
 
 
 class PolicyUnavailable(Exception):
@@ -257,6 +296,683 @@ def _workspace_identifiers_that_count_for(tool_name: str, customer_workspaces: L
     return customer_workspaces
 
 
+VarValues = frozenset[str | None]
+VarEnv = dict[str, VarValues]
+
+_TOOL_OUTPUT_FLAGS: dict[str, frozenset[str]] = {
+    "curl": frozenset({"-o", "--output", "--output-dir"}),
+    "wget": frozenset({"-O", "--output-document", "-P", "--directory-prefix"}),
+    "sort": frozenset({"-o", "--output"}),
+}
+_READ_VALUE_FLAGS = frozenset({"-p", "-a", "-d", "-n", "-N", "-t", "-u", "-i", "-O", "-C", "-c"})
+
+
+def _env_get(env: Mapping[str, VarValues], name: str) -> VarValues:
+    return env.get(name, _UNKNOWN_VALUES)
+
+
+def _merge_envs(left: Mapping[str, VarValues], right: Mapping[str, VarValues]) -> VarEnv:
+    merged: VarEnv = {}
+    for key in set(left) | set(right):
+        vals = _env_get(left, key) | _env_get(right, key)
+        if len(vals) > _MAX_VAR_VALUES:
+            vals = frozenset([*sorted(v for v in vals if v is not None)[:_MAX_VAR_VALUES], None])
+        if vals != _UNKNOWN_VALUES:
+            merged[key] = vals
+    return merged
+
+
+def _split_shell_segments_with_ops(command: str) -> list[tuple[str, str]]:
+    """Split a shell command on ;, &, &&, ||, |, and newlines outside quotes, keeping the preceding operator."""
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+    prev_op = ""
+    in_single = in_double = False
+    i, n = 0, len(command)
+
+    def flush(next_op: str) -> None:
+        nonlocal prev_op
+        seg = "".join(buf).strip()
+        if seg:
+            segments.append((prev_op, seg))
+        buf.clear()
+        prev_op = next_op
+
+    while i < n:
+        ch = command[i]
+        if in_single:
+            buf.append(ch)
+            in_single = ch != "'"
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                buf.extend((ch, command[i + 1]))
+                i += 2
+            else:
+                buf.append(ch)
+                in_double = ch != '"'
+                i += 1
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+        elif ch in (";", "\n"):
+            flush(ch)
+            i += 1
+        elif ch == "&":
+            if i + 1 < n and command[i + 1] == "&":
+                flush("&&")
+                i += 2
+            elif (i > 0 and command[i - 1] in (">", "<")) or (i + 1 < n and command[i + 1] == ">"):
+                buf.append(ch)
+                i += 1
+            else:
+                flush("&")
+                i += 1
+        elif ch == "|":
+            if i + 1 < n and command[i + 1] == "|":
+                flush("||")
+                i += 2
+            else:
+                flush("|")
+                i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    flush("")
+    return segments
+
+
+def _split_shell_words(segment: str) -> list[str]:
+    """Split a shell segment into raw words preserving inner quotes and ignoring shell comments."""
+    words: list[str] = []
+    buf: list[str] = []
+    in_single = in_double = False
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            buf.append(ch)
+            in_single = ch != "'"
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "\\", "$", "`"):
+                buf.extend((ch, segment[i + 1]))
+                i += 2
+            else:
+                buf.append(ch)
+                in_double = ch != '"'
+                i += 1
+        elif ch == "#" and not buf:
+            break
+        elif ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
+            buf.append(ch)
+            i += 1
+        elif ch.isspace():
+            if buf:
+                words.append("".join(buf))
+                buf.clear()
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
+def _strip_shell_quotes(raw_word: str) -> str:
+    """Remove quote delimiters from a raw shell word without expanding variables."""
+    out: list[str] = []
+    in_single = in_double = False
+    i, n = 0, len(raw_word)
+    while i < n:
+        ch = raw_word[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                out.append(ch)
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n and raw_word[i + 1] in ('"', "\\", "$", "`"):
+                out.append(raw_word[i + 1])
+                i += 2
+            elif ch == '"':
+                in_double = False
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        elif ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _expand_shell_word(raw_word: str, var_env: Mapping[str, VarValues]) -> tuple[list[str | None], bool]:
+    """Expand `$VAR` and `${VAR}` outside single quotes using `var_env`; concrete values precede `None`."""
+    if _CMD_ENV_VAR_RE.search(raw_word):
+        return [None], True
+    acc: list[str] = [""]
+    has_unknown = expanded_any = in_single = in_double = False
+    i, n = 0, len(raw_word)
+
+    def append_literal(text: str) -> None:
+        for idx in range(len(acc)):
+            acc[idx] += text
+
+    def append_values(values: VarValues) -> None:
+        nonlocal acc, has_unknown
+        concrete = sorted(v for v in values if v is not None)
+        if any(v is None for v in values):
+            has_unknown = True
+        if not concrete:
+            acc = []
+            return
+        combined: list[str] = []
+        for prefix in acc:
+            for val in concrete:
+                combined.append(prefix + val)
+                if len(combined) > _MAX_VAR_VALUES:
+                    has_unknown = True
+                    acc = combined[:_MAX_VAR_VALUES]
+                    return
+        acc = combined
+
+    while i < n:
+        ch = raw_word[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                append_literal(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n and raw_word[i + 1] in ('"', "\\", "$", "`"):
+                append_literal(raw_word[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+        elif ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
+            i += 1
+            continue
+        if ch == "`":
+            return [None], True
+        if ch == "$":
+            expanded_any = True
+            if i + 1 >= n:
+                append_literal("$")
+                i += 1
+                continue
+            nxt = raw_word[i + 1]
+            if nxt == "(":
+                return [None], True
+            if nxt == "{":
+                close = raw_word.find("}", i + 2)
+                inner = raw_word[i + 2 : close] if close != -1 else ""
+                if close == -1 or not _VAR_NAME_RE.match(inner):
+                    return [None], True
+                append_values(_env_get(var_env, inner))
+                i = close + 1
+                continue
+            if nxt.isalpha() or nxt == "_":
+                j = i + 2
+                while j < n and (raw_word[j].isalnum() or raw_word[j] == "_"):
+                    j += 1
+                name = raw_word[i + 1 : j]
+                if j < n and raw_word[j] == ":" and name.lower() in _PS_SCOPED_PREFIXES:
+                    return [None], True
+                append_values(_env_get(var_env, name))
+                i = j
+                continue
+            return [None], True
+        append_literal(ch)
+        i += 1
+
+    if in_single or in_double:
+        return [None], True
+    results: list[str | None] = list(dict.fromkeys(acc))
+    if has_unknown:
+        results.append(None)
+    return results, expanded_any
+
+
+def _unquoted_paren_balance(text: str) -> tuple[int, bool]:
+    in_single = in_double = False
+    depth = i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            in_single = ch != "'"
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            else:
+                in_double = ch != '"'
+                i += 1
+        elif ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
+            i += 1
+        else:
+            depth += (ch == "(") - (ch == ")")
+            i += 1
+    return depth, in_single or in_double
+
+
+def _count_unquoted_parens(segment: str) -> tuple[int, int, int, str]:
+    """Strip leading `(` and unmatched trailing `)` outside quotes."""
+    s = segment.strip()
+    leading_opens = 0
+    while s.startswith("("):
+        leading_opens += 1
+        s = s[1:].lstrip()
+    trailing_closes = 0
+    while s.endswith(")"):
+        depth, open_quote = _unquoted_paren_balance(s[:-1])
+        if depth <= 0 and not open_quote:
+            trailing_closes += 1
+            s = s[:-1].rstrip()
+        else:
+            break
+    net_inner, _ = _unquoted_paren_balance(s)
+    return leading_opens, net_inner, trailing_closes, s
+
+
+def _split_raw_flag_value(raw_token: str) -> tuple[str, str] | None:
+    """Split an unquoted `-flag=value`, `--flag=value`, or `-Flag:value` preserving quotes on the value."""
+    if not raw_token.startswith("-"):
+        return None
+    splits = [idx for idx in (raw_token.find("="), raw_token.find(":")) if idx > 1]
+    if not splits:
+        return None
+    split_at = min(splits)
+    val = raw_token[split_at + 1 :]
+    return (raw_token[:split_at].lower(), val) if val else None
+
+
+def _strip_redirect_words(raw_words: Sequence[str]) -> list[str]:
+    kept: list[str] = []
+    skip_next = False
+    for word in raw_words:
+        if skip_next:
+            skip_next = False
+            continue
+        if word.startswith(("'", '"')):
+            kept.append(word)
+        elif re.match(r"^[0-9*&]*(?:>>?|<<?-?|<>|>&|<&)\s*$", word):
+            skip_next = True
+        elif not re.match(r"^[0-9*&]*[<>]", _strip_shell_quotes(word)):
+            kept.append(word)
+    return kept
+
+
+def _parse_shell_assignments(raw_words: Sequence[str]) -> tuple[list[tuple[str, str, bool]], bool] | None:
+    """Parse standalone POSIX or PowerShell variable assignments, returning `(assignments, invalidates_all)`."""
+    words = _strip_redirect_words(raw_words)
+    if not words:
+        return None
+    first = _strip_shell_quotes(words[0])
+    if len(words) == 3 and first.startswith("$") and _VAR_NAME_RE.match(first[1:]) and words[1] in ("=", "+="):
+        return [(first[1:], words[2], words[1] == "+=")], False
+    ps_match = _PS_ASSIGNMENT_RE.match(words[0])
+    if ps_match and len(words) == 1:
+        return [(ps_match.group(1), ps_match.group(3), ps_match.group(2) == "+=")], False
+
+    idx = 0
+    is_decl = has_nameref = False
+    if first in _DECLARATION_VERBS:
+        is_decl = True
+        idx = 1
+        while idx < len(words) and words[idx].startswith("-") and not words[idx].startswith(("'", '"')):
+            if words[idx] == "--":
+                idx += 1
+                break
+            has_nameref = has_nameref or ("n" in words[idx][1:])
+            idx += 1
+        if idx >= len(words):
+            return None
+
+    assignments: list[tuple[str, str, bool]] = []
+    for word in words[idx:]:
+        match = _ASSIGNMENT_RE.match(word)
+        if match:
+            assignments.append((match.group(1), match.group(3), match.group(2) == "+="))
+        elif not (is_decl and _VAR_NAME_RE.match(_strip_shell_quotes(word))):
+            return None
+    return ([], True) if has_nameref else (assignments, False)
+
+
+def _invalidated_vars(raw_words: Sequence[str]) -> tuple[bool, tuple[str, ...]]:
+    """Return `(invalidate_all, var_names)` for builtins that mutate shell variables."""
+    words = _strip_redirect_words(raw_words)
+    if not words:
+        return False, ()
+    head = _strip_shell_quotes(words[0])
+    if head in _FULL_INVALIDATE_VERBS:
+        return True, ()
+    if head == "unset":
+        return False, tuple(w for w in (_strip_shell_quotes(t) for t in words[1:]) if _VAR_NAME_RE.match(w))
+    if head in ("read", "mapfile", "readarray"):
+        names: list[str] = []
+        skip_next = False
+        for tok in words[1:]:
+            u = _strip_shell_quotes(tok)
+            if skip_next:
+                skip_next = False
+            elif u in _READ_VALUE_FLAGS:
+                skip_next = True
+            elif not u.startswith("-") and _VAR_NAME_RE.match(u):
+                names.append(u)
+        return False, tuple(names or ["REPLY" if head == "read" else "MAPFILE"])
+    if head == "printf":
+        names = []
+        for idx, tok in enumerate(words[1:], start=1):
+            u = _strip_shell_quotes(tok)
+            cand = _strip_shell_quotes(words[idx + 1]) if u == "-v" and idx + 1 < len(words) else (u[2:] if u.startswith("-v") else "")
+            if _VAR_NAME_RE.match(cand):
+                names.append(cand)
+        return False, tuple(names)
+    return False, ()
+
+
+def _collect_flag_values(args: Sequence[str], flag_names: frozenset[str], *, case_insensitive: bool) -> list[str]:
+    lowered = frozenset(f.lower() for f in flag_names)
+    found: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-"):
+            split = _split_raw_flag_value(arg)
+            if split is not None:
+                if split[0] in lowered:
+                    found.append(split[1])
+                i += 1
+                continue
+            matched = (arg.lower() in lowered) if case_insensitive else (arg in flag_names)
+            if matched and i + 1 < len(args):
+                found.append(args[i + 1])
+                i += 2
+                continue
+        i += 1
+    return found
+
+
+def _extract_raw_redirect_targets(segment: str, hr: Any) -> list[str]:
+    masked = hr._mask_quoted_angle_brackets(segment)
+    targets: list[str] = []
+    for match in _RAW_REDIRECT_TARGET_RE.finditer(masked):
+        raw_found = segment[match.start(1) : match.end(1)].strip()
+        if raw_found and _strip_shell_quotes(raw_found).lower() not in hr._IGNORE_TOKENS:
+            targets.append(raw_found)
+    return targets
+
+
+def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> list[str]:
+    """Extract write targets missed by `hook_runtime` (mkdir, output flags, link/install/download destinations)."""
+    words = _strip_redirect_words(raw_words)
+    head = 0
+    while head < len(words) and not words[head].startswith(("'", '"')) and _ASSIGNMENT_RE.match(words[head]):
+        head += 1
+    if head >= len(words):
+        return []
+    verb = hr._normalize_verb(_strip_shell_quotes(words[head]))
+    args = list(words[head + 1 :])
+
+    if verb in _MKDIR_VERBS:
+        targets: list[str] = []
+        after_dd = skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+                continue
+            u = _strip_shell_quotes(arg)
+            if not after_dd:
+                if u == "--":
+                    after_dd = True
+                    continue
+                if u.lower() in _MKDIR_VALUE_FLAGS:
+                    skip_next = True
+                    continue
+                if arg.startswith("-"):
+                    continue
+            targets.append(arg)
+        return targets
+
+    if verb in ("ln", "install"):
+        is_dir = verb == "install" and any(arg in ("-d", "--directory") or (arg.startswith("-") and not arg.startswith("--") and "d" in arg[1:]) for arg in args)
+        targets = _collect_flag_values(args, frozenset({"-t", "--target-directory"}), case_insensitive=True)
+        skip_flags = frozenset({"-t", "--target-directory"}) | (
+            frozenset({"-m", "-o", "-g", "-S", "--mode", "--owner", "--group", "--suffix"}) if verb == "install" else frozenset()
+        )
+        positionals: list[str] = []
+        skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+            elif arg.lower() in skip_flags:
+                skip_next = True
+            elif not arg.startswith("-"):
+                positionals.append(arg)
+        if is_dir:
+            targets.extend(positionals)
+        elif len(positionals) >= 2:
+            targets.append(positionals[-1])
+        return targets
+
+    targets = []
+    if verb in _TOOL_OUTPUT_FLAGS:
+        targets.extend(_collect_flag_values(args, _TOOL_OUTPUT_FLAGS[verb], case_insensitive=False))
+    elif verb == "tar":
+        tar_flags: set[str] = set()
+        if any(arg in ("-x", "--extract", "--get") or (arg.startswith("-") and not arg.startswith("--") and "x" in arg[1:]) for arg in args):
+            tar_flags |= {"-C", "--directory"}
+        if any(arg in ("-c", "--create") or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]) for arg in args):
+            tar_flags |= {"-f", "--file"}
+        if tar_flags:
+            targets.extend(_collect_flag_values(args, frozenset(tar_flags), case_insensitive=False))
+    if verb not in _NON_WRITE_FLAG_VERBS:
+        targets.extend(_collect_flag_values(args, _OUTPUT_VALUE_FLAGS, case_insensitive=True))
+    return targets
+
+
+def _match_raw_word(stripped_target: str, raw_words: Sequence[str]) -> str:
+    return next((w for w in raw_words if _strip_shell_quotes(w) == stripped_target), stripped_target)
+
+
+def _has_single_quoted_inline_script(raw_words: Sequence[str]) -> bool:
+    for idx, word in enumerate(raw_words):
+        if _strip_shell_quotes(word) in ("-c", "-e", "-E", "-p", "--eval", "--print") and idx + 1 < len(raw_words):
+            return raw_words[idx + 1].startswith("'")
+    return False
+
+
+def _invalidate_var(cur_env: VarEnv, name: str, branch_depth: int) -> None:
+    if branch_depth > 0 and name in cur_env:
+        cur_env[name] = cur_env[name] | _UNKNOWN_VALUES
+    else:
+        cur_env.pop(name, None)
+
+
+def _apply_shell_assignments(cur_env: VarEnv, raw_words: Sequence[str], branch_depth: int) -> None:
+    inv_all, inv_names = _invalidated_vars(raw_words)
+    if inv_all:
+        if branch_depth > 0:
+            for key in list(cur_env):
+                cur_env[key] = cur_env[key] | _UNKNOWN_VALUES
+        else:
+            cur_env.clear()
+    else:
+        for name in inv_names:
+            _invalidate_var(cur_env, name, branch_depth)
+
+    parsed_assigns = _parse_shell_assignments(raw_words)
+    if parsed_assigns is None:
+        return
+    assigns, assign_inv_all = parsed_assigns
+    if assign_inv_all:
+        cur_env.clear()
+    for name, raw_rhs, is_append in assigns:
+        if raw_rhs.startswith("("):
+            new_vals: VarValues = _UNKNOWN_VALUES
+        else:
+            rhs_vals, _ = _expand_shell_word(raw_rhs, cur_env)
+            if is_append:
+                prev_vals = _env_get(cur_env, name)
+                new_vals = frozenset(None if (pv is None or rv is None) else pv + rv for pv in prev_vals for rv in rhs_vals)
+            else:
+                new_vals = frozenset(rhs_vals)
+        updated = (_env_get(cur_env, name) | new_vals) if branch_depth > 0 else new_vals
+        if updated == _UNKNOWN_VALUES:
+            cur_env.pop(name, None)
+        else:
+            cur_env[name] = updated
+
+
+def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str, list[str | None], bool]]:
+    """Yield `(raw_target, expanded_candidates, expanded_from_var)` for every write target in `cmd`."""
+    shell_text, scripts = hr._split_heredocs(cmd)
+    if hr._PIPED_SCRIPT_RE.search(shell_text) and hr._INLINE_WRITE_INDICATOR_RE.search(shell_text):
+        for raw in hr._iter_quoted_literals(shell_text):
+            yield raw, [raw], False
+    for kind, body in scripts:
+        parsed = hr._python_write_targets(body) if kind == "python" else None
+        if parsed is not None:
+            for raw in parsed:
+                yield raw, [raw], False
+        elif hr._INLINE_WRITE_INDICATOR_RE.search(body):
+            for raw in hr._iter_quoted_literals(body):
+                yield raw, [raw], False
+
+    segments = _split_shell_segments_with_ops(shell_text)
+    frame_stack: list[list[Any]] = [[{}, {}, False, 0]]
+
+    for seg_idx, (prev_op, seg) in enumerate(segments):
+        next_op = segments[seg_idx + 1][0] if seg_idx + 1 < len(segments) else ""
+        frame = frame_stack[-1]
+        base_env, cur_env, in_and_or = frame[0], frame[1], frame[2]
+
+        if prev_op in ("", ";", "\n"):
+            if in_and_or:
+                cur_env = _merge_envs(base_env, cur_env)
+            base_env, in_and_or = dict(cur_env), False
+        elif prev_op == "&&":
+            if not in_and_or:
+                base_env, in_and_or = dict(cur_env), True
+        elif prev_op == "||":
+            if in_and_or:
+                cur_env = _merge_envs(base_env, cur_env)
+            base_env, in_and_or = dict(cur_env), True
+        frame[0], frame[1], frame[2] = base_env, cur_env, in_and_or
+
+        leading_opens, net_inner_opens, trailing_closes, inner_seg = _count_unquoted_parens(seg)
+        for _ in range(leading_opens):
+            parent = frame_stack[-1]
+            frame_stack.append([dict(parent[0]), dict(parent[1]), parent[2], parent[3]])
+
+        frame = frame_stack[-1]
+        cur_env, branch_depth = frame[1], frame[3]
+        raw_words = _split_shell_words(inner_seg)
+        while raw_words and raw_words[0] == "{":
+            raw_words = raw_words[1:]
+            branch_depth += 1
+        while raw_words and raw_words[-1] == "}":
+            raw_words = raw_words[:-1]
+            branch_depth = max(0, branch_depth - 1)
+        if raw_words and (_FUNC_DEF_RE.match(raw_words[0]) or raw_words[0] == "function"):
+            raw_words = raw_words[2:] if raw_words[0] == "function" else raw_words[1:]
+            while raw_words and raw_words[0] == "{":
+                raw_words = raw_words[1:]
+            branch_depth += 1
+
+        skip_exec = False
+        while raw_words:
+            lead = _strip_shell_quotes(raw_words[0])
+            if lead in _BRANCH_CLOSE_WORDS:
+                branch_depth = max(0, branch_depth - 1)
+                raw_words = raw_words[1:]
+            elif lead in _BRANCH_OPEN_WORDS:
+                branch_depth += 1
+                if lead in ("for", "select"):
+                    if len(raw_words) >= 2 and _VAR_NAME_RE.match(_strip_shell_quotes(raw_words[1])):
+                        cur_env.pop(_strip_shell_quotes(raw_words[1]), None)
+                    skip_exec = True
+                    break
+                if lead == "case":
+                    skip_exec = True
+                    break
+                raw_words = raw_words[1:]
+            elif lead in _CONTROL_PREFIX_WORDS:
+                raw_words = raw_words[1:]
+                if lead == "env":
+                    while raw_words and (raw_words[0].startswith("-") or _ASSIGNMENT_RE.match(raw_words[0])):
+                        raw_words = raw_words[1:]
+            elif lead == "timeout":
+                idx = 1
+                while idx < len(raw_words) and raw_words[idx].startswith("-"):
+                    idx += 2 if raw_words[idx] in ("-s", "-k", "--signal", "--kill-after") else 1
+                if idx + 1 < len(raw_words):
+                    raw_words = raw_words[idx + 1 :]
+                else:
+                    break
+            else:
+                break
+        frame[3] = branch_depth
+
+        if raw_words and not skip_exec:
+            effective_seg = " ".join(raw_words)
+            raw_redirects = _extract_raw_redirect_targets(effective_seg, hr)
+            extra_targets = _extract_extra_segment_write_targets(raw_words, hr)
+            hr_targets = hr._extract_segment_write_targets(effective_seg)
+            single_quoted_inline = bool(hr._INLINE_SCRIPT_EXEC_RE.search(effective_seg) and _has_single_quoted_inline_script(raw_words))
+            seen_raw: set[str] = set()
+            all_raw_targets: list[tuple[str, bool]] = []
+            for raw_t in (*raw_redirects, *extra_targets):
+                if raw_t not in seen_raw:
+                    seen_raw.add(raw_t)
+                    all_raw_targets.append((raw_t, True))
+            redirect_unquoted = {_strip_shell_quotes(r) for r in raw_redirects}
+            for t in hr_targets:
+                if t in redirect_unquoted:
+                    continue
+                matched = _match_raw_word(t, raw_words)
+                if matched not in seen_raw:
+                    seen_raw.add(matched)
+                    all_raw_targets.append((matched, not single_quoted_inline))
+            for raw_t, expand_vars in all_raw_targets:
+                expanded, came_from_var = _expand_shell_word(raw_t, cur_env) if expand_vars else ([raw_t], False)
+                yield raw_t, expanded, came_from_var
+            if prev_op != "|" and next_op not in ("|", "&"):
+                _apply_shell_assignments(cur_env, raw_words, branch_depth)
+
+        if net_inner_opens > 0:
+            for _ in range(net_inner_opens):
+                parent = frame_stack[-1]
+                frame_stack.append([dict(parent[0]), dict(parent[1]), parent[2], parent[3]])
+        for _ in range(trailing_closes + max(0, -net_inner_opens)):
+            if len(frame_stack) > 1:
+                frame_stack.pop()
+
+
 def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     """Decide one PreToolUse payload: returns a `PolicyDecision` that is `allow` or `deny` (never `ask`)."""
     from harness.core import hook_runtime as hr
@@ -292,7 +1008,9 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
         allow_example_globs=policy.allow_example_globs,
     )
 
-    def check_target(raw: str, *, writes: bool) -> Decision | None:
+    effective_immutable = hr._merge_immutable_floor(sec.immutable_paths, policy_rel_path=sec.policy_rel_path)
+
+    def check_target(raw: str, *, writes: bool, expanded_from_var: bool = False) -> Decision | None:
         try:
             canon = _canon(raw, cwd)
         except ValueError:
@@ -312,6 +1030,23 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
                     )
             if not inside:
                 return _deny("TURBO.WORKTREE.WRITE_OUTSIDE", f"Writing '{raw}' is blocked: it is outside this task's worktree.")
+            if expanded_from_var:
+                norm = hr._normalize_target_path(raw, Path(wt), event.cwd)
+                matched_secret = hr._matches_secret_path(norm, sec)
+                if matched_secret is not None:
+                    return _deny("AT.SECRETS.DENY_PATH", f"Access to restricted secret path '{raw}' is blocked (matched '{matched_secret}').")
+                matched_imm = hr._match_any_pattern(norm, effective_immutable)
+                if matched_imm is not None:
+                    return _deny(
+                        "AT.SHELL.IMMUTABLE_WRITE",
+                        f"Shell write/delete targeting immutable path '{norm}' is blocked (matched '{matched_imm}').",
+                    )
+                matched_base = hr._match_any_pattern(norm, sec.protected_baseline_paths)
+                if matched_base is not None:
+                    return _deny(
+                        "AT.SHELL.BASELINE_WRITE",
+                        f"Shell write/delete targeting protected baseline path '{norm}' is blocked (matched '{matched_base}').",
+                    )
         return None
 
     if event.kind in ("write", "unknown"):
@@ -342,10 +1077,18 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
                 decision = check_target(raw, writes=False)
                 if decision is not None:
                     return decision
-            for raw in hr._extract_shell_write_targets(cmd):
-                decision = check_target(raw, writes=True)
-                if decision is not None:
-                    return decision
+            for raw_target, candidates, expanded_from_var in _iter_resolved_shell_write_targets(cmd, hr):
+                concrete = [cand for cand in candidates if cand is not None]
+                has_unknown = any(cand is None for cand in candidates)
+                for cand in concrete:
+                    decision = check_target(cand, writes=True, expanded_from_var=expanded_from_var)
+                    if decision is not None:
+                        return decision
+                if has_unknown:
+                    return _deny(
+                        "TURBO.PATH.UNRESOLVABLE",
+                        f"Path '{raw_target}' contains an unresolved shell variable (fail-closed).",
+                    )
 
     decision = hr.evaluate_policy(event, sec, Path(wt))
     if decision.decision == "ask":
