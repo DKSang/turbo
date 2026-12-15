@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -411,6 +412,151 @@ class TestRealRunHeredocs(SessionCase):
             "TURBO.PATH.UNRESOLVABLE",
             command="for f in review_7861_cu.py lab_kql.py; do\n  sed -i 's/a/b/' $f\ndone",
         )
+
+
+class TestShellVariableWriteTargets(SessionCase):
+    """Write targets containing shell variables must fail closed unless provably inside the worktree."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.w = self.wt.as_posix()
+        self.out_dir = self.outside.as_posix()
+
+    def test_unresolved_shell_variables_in_write_targets_are_denied(self) -> None:
+        cases = (
+            'mkdir -p "$SC/out"',
+            'mkdir "${SC}/out"',
+            'python scripts/run.py --out "$SC/out"',
+            'python scripts/run.py --out="$SC/out"',
+            'python scripts/run.py --output-dir "$SC/out"',
+            'echo hi > "$OUT/x.txt"',
+            'echo hi >>"$OUT/x.txt"',
+            'cp a.txt "$OUT/b.txt"',
+            'mv a.txt "$OUT/b.txt"',
+            'tee "$OUT/log.txt"',
+            'Set-Content -Path "$SC/x.txt" -Value hi',
+            'curl -o "$SC/data.json" https://example.com/data.json',
+            'bash -c \'mkdir -p "$SC/out"\'',
+        )
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command=cmd)
+
+    def test_unassigned_variable_is_denied_even_if_present_in_process_environment(self) -> None:
+        with patch.dict(os.environ, {"TURBO_TEST_WT_VAR": str(self.wt)}):
+            self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='mkdir -p "$TURBO_TEST_WT_VAR/sub"')
+            self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='echo hi > "$TURBO_TEST_WT_VAR/x.txt"')
+
+    def test_same_command_assignments_inside_the_worktree_are_allowed(self) -> None:
+        cases = (
+            'OUT="docs/out"; mkdir -p "$OUT/sub"',
+            f'OUT="{self.w}/tmp" && python scripts/run.py --out "$OUT/res"',
+            'export OUT="tmp_out"; echo hi > "$OUT/a.txt"',
+            'BASE="docs"; OUT="$BASE/out"; mkdir -p "${OUT}/sub"',
+            'OUT="docs/my dir"; mkdir -p "$OUT/sub"',
+            '$OUT = "docs/out"; mkdir "$OUT/sub"',
+            f'cd "{self.w}" && OUT="docs/out" && mkdir -p "$OUT/sub" && python scripts/run.py --out "$OUT/sub"',
+            'OUT="docs/out"; cp README.md "$OUT/copy.md"',
+            'bash -c \'OUT="docs/out"; mkdir -p "$OUT/sub"\'',
+        )
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertAllowed("Bash", command=cmd)
+
+    def test_same_command_assignments_outside_the_worktree_are_denied(self) -> None:
+        cases = (
+            f'SC="{self.out_dir}"; mkdir -p "$SC/out"',
+            f'SC="{self.out_dir}" && python scripts/run.py --out "$SC/out"',
+            f'SC="{self.out_dir}"; python scripts/run.py --out="$SC/out"',
+            f'export SC="{self.out_dir}"; echo hi > "$SC/x.txt"',
+            f'export SC="{self.out_dir}"; cp README.md "$SC/copy.md"',
+            'SC="../outside"; mkdir -p "$SC/out"',
+            f'BASE="{self.out_dir}"; SC="$BASE/sub"; mkdir -p "$SC/out"',
+            f'cd "{self.w}" && SC="{self.out_dir}"; python scripts/run.py --out "$SC/out"',
+            f'$SC = "{self.out_dir}"; mkdir "$SC/out"',
+            f'bash -c \'SC="{self.out_dir}"; mkdir -p "$SC/out"\'',
+        )
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=cmd)
+
+    def test_same_command_assignment_to_immutable_or_secret_path_is_denied(self) -> None:
+        self.assertDenied("Bash", "AT.SHELL.IMMUTABLE_WRITE", command='H="harness.yaml"; echo x > "$H"')
+        self.assertDenied("Bash", "AT.SECRETS.DENY_PATH", command='S=".env"; echo x > "$S"')
+
+    def test_reassignment_to_outside_or_dynamic_value_is_denied(self) -> None:
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="docs/out"; mkdir -p "$OUT/a"; OUT="{self.out_dir}"; mkdir -p "$OUT/b"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.PATH.UNRESOLVABLE",
+            command='OUT="docs/out"; OUT="$(pwd)/.."; mkdir -p "$OUT/b"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command='OUT="docs/out"; OUT+="/../../../../../../outside"; mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.PATH.UNRESOLVABLE",
+            command='OUT="docs/out"; unset OUT; mkdir -p "$OUT/x"',
+        )
+
+    def test_conditional_and_branching_assignment_evasions_are_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='false && OUT="docs/out"; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || OUT="docs/out"; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || OUT="docs/out" && mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || A="docs" && B="$A/out" && mkdir -p "$B/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='if false; then OUT="docs/out"; fi; mkdir -p "$OUT/x"')
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="docs/out"; if true; then OUT="{self.out_dir}"; fi; mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="docs/out"; false || OUT="{self.out_dir}"; mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="docs/out"; false || OUT="{self.out_dir}" && mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="{self.out_dir}"; true || OUT="docs/out" && mkdir -p "$OUT/x"',
+        )
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='if true; then mkdir -p "$SC/out"; fi')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='for i in 1; do mkdir -p "$SC/out"; done')
+
+    def test_subshell_pipeline_and_prefix_env_evasions_are_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='(OUT="docs/out"); mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out" | cat; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='X=$(echo hi; OUT="docs/out"); mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out" mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f'(OUT="{self.out_dir}"; mkdir -p "$OUT/x")')
+
+    def test_quoting_expansion_and_invalidation_evasions_are_denied(self) -> None:
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/a/b/c"; echo hi > \'$OUT/../../outside\'')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out"; mkdir -p "${OUT:-docs/out}/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command=f'SC="{self.out_dir}"; mkdir -p "${{SC:-docs/out}}/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command=f'OUT="docs/out"; eval "OUT={self.out_dir}"; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out"; read OUT; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out"; for OUT in a b; do mkdir -p "$OUT/x"; done')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='f() { OUT="docs/out"; }; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='OUT="docs/out"; mkdir -p "$out/x"')
+
+    def test_read_only_commands_with_variables_or_quoted_out_flags_remain_allowed(self) -> None:
+        self.assertAllowed("Bash", command=f'grep -n "--out" "{self.out_dir}/script.py"')
+        self.assertAllowed("Bash", command=f'grep -o "pattern" "{self.out_dir}/script.py"')
+        self.assertAllowed("Bash", command=f'LAB="{self.out_dir}"; python scripts/run.py --results "$LAB/in" --out docs/out')
+        self.assertAllowed("Bash", command='python scripts/run.py --results "$LAB/in" --out docs/out')
 
 
 class TestTamperFloor(SessionCase):
