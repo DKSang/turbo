@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { agentsFor, antigravityAgents, antigravityCli, providerFor } from "../src/agents.js";
 import { DEFAULT_AGY_IMPLEMENTER_MODEL, DEFAULT_AGY_REVIEWER_MODEL } from "../src/agy-adapter.js";
 import { runCli } from "../src/cli.js";
+import { handoffSummary, type TaskRunRecord } from "../src/evidence.js";
 import { cleanupAntigravityHooks, installSafetyHooks, stageAntigravitySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { tapUsage } from "../src/usage.js";
@@ -336,6 +337,8 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       "TURBO.FABRIC.CUSTOMER_WORKSPACE",
       "TURBO.TAMPER.ENGINE",
     ]);
+    expect(record.summary).toContain("Tokens: 5,570 total (input 3,300, output 570, cache read 1,700)");
+    expect(repo.git("log", "-1", "--format=%B", branch)).toContain("Tokens: 5,570 total (input 3,300, output 570, cache read 1,700)");
 
     const validator = path.join(import.meta.dirname, "..", "harness", "validate_run_record.py");
     expect(() => execFileSync(process.env.TURBO_PYTHON ?? "python", ["-I", validator, recordPath], { stdio: "pipe" })).not.toThrow();
@@ -365,5 +368,85 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
 
     expect(r.exitCode).toBe(0);
     expect(r.results[0]!.outcome).toBe("handed-off");
+  });
+
+  it("formats agy-style usage in handoffSummary and still marks missing input or output as unavailable", () => {
+    const baseRecord: TaskRunRecord = {
+      schema_version: 1,
+      run_id: "20261215T150000Z",
+      task: { id: "greet/01-add-greeting", title: "Add a greeting", path: ".scratch/greet/issues/01-add-greeting.md" },
+      branch: "turbo/greet/01-add-greeting",
+      base_branch: "main",
+      started_at: "2026-12-15T15:00:00Z",
+      finished_at: "2026-12-15T15:01:00Z",
+      outcome: "handed-off",
+      iterations: [
+        {
+          role: "implementer",
+          agent: "antigravity",
+          model: DEFAULT_AGY_IMPLEMENTER_MODEL,
+          completion_signal: true,
+          commits: ["abc1234"],
+          usage: {
+            input_tokens: 70233,
+            output_tokens: 2407,
+            cache_read_tokens: 74736,
+            cache_write_tokens: null,
+            turns: 3,
+            total_cost_usd: null,
+            unavailable_reason: "the agent's result event did not report cache_write_tokens, total_cost_usd",
+          },
+        },
+        {
+          role: "reviewer",
+          agent: "antigravity",
+          model: DEFAULT_AGY_REVIEWER_MODEL,
+          completion_signal: true,
+          commits: [],
+          usage: {
+            input_tokens: 75345,
+            output_tokens: 8358,
+            cache_read_tokens: 209303,
+            cache_write_tokens: null,
+            turns: 2,
+            total_cost_usd: null,
+            unavailable_reason: "the agent's result event did not report cache_write_tokens, total_cost_usd",
+          },
+        },
+      ],
+      timing: { cycle_time_ms: 60000, phases: [] },
+      guardrail_runs: [],
+      hook_denials: [],
+      fix_rounds: 0,
+      open_items: [],
+    };
+
+    expect(handoffSummary(baseRecord, 2, 60000)).toContain(
+      "Tokens: 440,382 total (input 145,578, output 10,765, cache read 284,039)",
+    );
+
+    const missingInput: TaskRunRecord = {
+      ...baseRecord,
+      iterations: [
+        baseRecord.iterations[0]!,
+        {
+          ...baseRecord.iterations[1]!,
+          usage: { ...baseRecord.iterations[1]!.usage, input_tokens: null },
+        },
+      ],
+    };
+    expect(handoffSummary(missingInput, 2, 60000)).toContain("Tokens: unavailable (an iteration reported no usage)");
+
+    const missingOutput: TaskRunRecord = {
+      ...baseRecord,
+      iterations: [
+        baseRecord.iterations[0]!,
+        {
+          ...baseRecord.iterations[1]!,
+          usage: { ...baseRecord.iterations[1]!.usage, output_tokens: null },
+        },
+      ],
+    };
+    expect(handoffSummary(missingOutput, 2, 60000)).toContain("Tokens: unavailable (an iteration reported no usage)");
   });
 });

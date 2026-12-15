@@ -105,9 +105,16 @@ function describeTokens(usages: IterationUsage[]): string {
     const values = usages.map(pick);
     return values.every((v): v is number => v !== null) ? values.reduce((a, b) => a + b, 0) : undefined;
   };
-  const [input, output, cacheRead, cacheWrite] = [sum((u) => u.input_tokens), sum((u) => u.output_tokens), sum((u) => u.cache_read_tokens), sum((u) => u.cache_write_tokens)];
-  if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return "unavailable (an iteration reported no usage)";
-  return `${count(input + output + cacheRead + cacheWrite)} total (input ${count(input)}, output ${count(output)}, cache read ${count(cacheRead)}, cache write ${count(cacheWrite)})`;
+  const input = sum((u) => u.input_tokens);
+  const output = sum((u) => u.output_tokens);
+  if (input === undefined || output === undefined) return "unavailable (an iteration reported no usage)";
+  const cacheRead = sum((u) => u.cache_read_tokens);
+  const cacheWrite = sum((u) => u.cache_write_tokens);
+  const total = input + output + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  const parts = [`input ${count(input)}`, `output ${count(output)}`];
+  if (cacheRead !== undefined) parts.push(`cache read ${count(cacheRead)}`);
+  if (cacheWrite !== undefined) parts.push(`cache write ${count(cacheWrite)}`);
+  return `${count(total)} total (${parts.join(", ")})`;
 }
 
 export interface RunFolder {
