@@ -17,7 +17,7 @@ from harness.core.layer2_static.adapters.base import (
     parse_json_output,
     safe_rel_path,
 )
-from harness.core.schema import CheckContext, CheckPlugin, Finding, Layer, Scope, Severity
+from harness.core.schema import CheckContext, CheckPlugin, FileScope, Finding, Layer, Scope, Severity
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _TSC_LINE_RE = re.compile(
@@ -445,6 +445,7 @@ class TypeScriptTscCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -482,6 +483,7 @@ class TypeScriptFastLintCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -550,6 +552,7 @@ class TypeScriptEslintCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -589,6 +592,7 @@ class TypeScriptDepCruiserCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -627,6 +631,7 @@ class TypeScriptKnipCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -973,6 +978,7 @@ class SqlglotAstCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "sql")
@@ -1034,6 +1040,7 @@ class SqlfluffCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "sql")
@@ -1062,7 +1069,7 @@ class SqlfluffCheck:
             updated = ensure_flag(args, "--format", "json")
             if dialect:
                 updated = ensure_flag(updated, "--dialect", dialect)
-            if ctx.changed_only or not any(tok.endswith(".sql") for tok in updated):
+            if ctx.changed_only or ctx.scope_files is not None or not any(tok.endswith(".sql") for tok in updated):
                 updated.extend(rel_targets)
             return updated
 
@@ -1150,6 +1157,7 @@ class AstGrepCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_sec = ctx.config.layer2_static.get("ast_grep")
@@ -1168,10 +1176,12 @@ class AstGrepCheck:
         if sec.get("enabled") is not True and not sec.get("cmd") and not has_sgconfig and not rule_files:
             return []
 
+        scoped = ctx.changed_only or ctx.scope_files is not None
         changed_targets: list[str] = []
-        if ctx.changed_only:
+        if scoped:
+            raw_targets = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
             changed_targets = [
-                rel for rel in ctx.target_files if (ctx.repo_root / rel).is_file()
+                rel for rel in raw_targets if (ctx.repo_root / rel).is_file()
             ]
             if not changed_targets:
                 return []
@@ -1194,7 +1204,7 @@ class AstGrepCheck:
                 for rf in rule_files:
                     updated.extend(["--rule", str(rf)])
             updated = ensure_flag(updated, "--json")
-            if ctx.changed_only:
+            if scoped:
                 updated.extend(changed_targets)
             return updated
 

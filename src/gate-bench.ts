@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { git, gitWithin } from "./git.js";
-import { gateAgainstBaseline, runCachedLayerBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
+import { changedFilesBetween, gateAgainstBaseline, runCachedLayerBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
 import { ensureExcluded } from "./target-repo.js";
 import { removeWorktree } from "./worktree.js";
 
@@ -57,15 +57,27 @@ const runCachedBaseLayers = async (input: GateInput): Promise<TimedLayer[]> => {
   return [{ layer: "turbo", ms: turbo.ms, result: turbo.value!.result }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value.result }] : [])];
 };
 
+const runChangedHeadLayers = async (input: GateInput): Promise<TimedLayer[]> => {
+  const { repoRoot, base, head } = input;
+  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
+  const options = { repoRoot, files };
+  const [turbo, repo] = await Promise.all([timed(() => runGuardrail(head.worktree, options)), timed(() => runRepoGuardrail(head.worktree, repoRoot, options))]);
+  return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
+};
+
 /** What Turbo does today: both layers in parallel, each over the whole tree, for the baseline and for every gate. */
 export const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
 
 /** Like {@link fullGateVariant}, but reuses the per-base-commit disk baseline cache for each layer. */
 export const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBaseLayers, gate: runBothLayers("head") };
 
+/** Like {@link fullGateVariant}, but scopes file-scoped checks on head to files changed since `base.commit`. */
+export const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runBothLayers("base"), gate: runChangedHeadLayers };
+
 export const gateVariants: Record<string, GateVariant> = {
   [fullGateVariant.name]: fullGateVariant,
   [cachedBaselineGateVariant.name]: cachedBaselineGateVariant,
+  [changedFilesGateVariant.name]: changedFilesGateVariant,
 };
 
 export type MeasuredLayer = GuardrailLayer | "wall";

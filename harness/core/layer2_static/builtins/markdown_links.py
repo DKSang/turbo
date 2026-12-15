@@ -14,6 +14,7 @@ from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     CheckPlugin,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -430,6 +431,7 @@ class MarkdownLinksCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "docs"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         cfg = parse_markdown_links_config(ctx.config.layer2_static)

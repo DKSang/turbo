@@ -2,11 +2,32 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { cachedBaselineLayer, computePolicyHash, defaultBaselineCacheDir, readEngineVersion, type BaselineCacheKey } from "./baseline-cache.js";
 import { git } from "./git.js";
 
-const execFileAsync = promisify(execFile);
+function execFileWithInput(
+  file: string,
+  args: string[],
+  options: { encoding: "utf8"; maxBuffer: number; env: NodeJS.ProcessEnv },
+  stdin?: string,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, options, (err, stdout, stderr) => {
+      if (err) {
+        const rich = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+        rich.stdout = stdout;
+        rich.stderr = stderr;
+        reject(rich);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+    if (stdin !== undefined) {
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(stdin, "utf8");
+    }
+  });
+}
 
 export interface Finding {
   rule_id: string;
@@ -51,6 +72,11 @@ export interface GuardrailOptions {
    * from the task worktree (which the agent can edit). Without it only the Turbo layer runs, with no repo exceptions.
    */
   repoRoot?: string;
+  /**
+   * Repo-relative POSIX paths to scope file-scoped checks to; repo-wide checks still scan the whole worktree.
+   * Omit to run every check over the whole worktree.
+   */
+  files?: readonly string[];
 }
 
 /** The Python executable that runs the engine and the hooks: the given one, else `$TURBO_PYTHON`, else `python`. */
@@ -64,12 +90,19 @@ export function repoGuardrailConfig(repoRoot: string): string | undefined {
 async function runEngine(layer: GuardrailLayer, worktreePath: string, extraArgs: string[], options: GuardrailOptions): Promise<GuardrailResult> {
   const root = turboRoot();
   const python = pythonExe(options.python);
-  const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...extraArgs];
+  const scopeArgs = options.files !== undefined ? ["--files-from", "-"] : [];
+  const stdin = options.files !== undefined ? options.files.join("\n") : undefined;
+  const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...scopeArgs, ...extraArgs];
   let stdout = "";
   let stderr = "";
   let exitCode = 0;
   try {
-    ({ stdout } = await execFileAsync(python, args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } }));
+    ({ stdout } = await execFileWithInput(
+      python,
+      args,
+      { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
+      stdin,
+    ));
   } catch (e) {
     const err = e as { code?: unknown; stdout?: string; stderr?: string; message: string };
     if (typeof err.code !== "number") return { layer, status: "error", exit_code: -1, findings: [], error: err.message };
@@ -275,4 +308,29 @@ export const fullGate: Gate = async ({ repoRoot, base, head }) => {
 export const cachedBaselineGate: Gate = async ({ repoRoot, base, head }) => {
   const baselines = await runCachedBaseline(base.worktree, { repoRoot, baseCommit: base.commit });
   return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot }), baselines);
+};
+
+/** Repo-relative POSIX paths added, modified, copied, renamed-to, or type-changed between `baseCommit` and `headCommit`. */
+export async function changedFilesBetween(repoRoot: string, baseCommit: string, headCommit: string): Promise<string[] | undefined> {
+  const diff = await git(
+    repoRoot,
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "--diff-filter=d",
+    "-z",
+    baseCommit,
+    headCommit,
+  );
+  if (diff.exitCode !== 0) return undefined;
+  return diff.stdout.split("\0").filter((p) => p.length > 0);
+}
+
+/** Like {@link fullGate}, but scopes file-scoped checks on head to files changed since `base.commit` while repo-wide checks still scan the whole tree. */
+export const changedFilesGate: Gate = async ({ repoRoot, base, head }) => {
+  const baselines = await runBaseline(base.worktree, { repoRoot });
+  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
+  return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot, files }), baselines);
 };

@@ -15,6 +15,7 @@ from typing import Sequence
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -956,6 +957,7 @@ class DependencyGraphCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         specs, top_extra = _parse_graph_specs(ctx)

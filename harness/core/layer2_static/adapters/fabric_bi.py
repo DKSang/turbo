@@ -16,6 +16,7 @@ from typing import Any, Callable, Literal, Sequence
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -1988,6 +1989,7 @@ class FabricBiCodeCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         cfg = _parse_fabric_bi_config(ctx)
@@ -2128,6 +2130,7 @@ class FabricBiDocSymbolsCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "docs"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def _resolve_model_for_doc(self, rel_doc: str, cfg: FabricBiConfig) -> str | None:
         for doc_glob, model_rel in cfg.doc_symbol_targets:

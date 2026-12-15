@@ -34,6 +34,7 @@ from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     CheckPlugin,
+    FileScope,
     Finding,
     HarnessConfig,
     Layer,
@@ -1504,6 +1505,7 @@ class SsotRenderDriftCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "docs"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_renders = ctx.config.layer1_arch.get("ssot_renders")

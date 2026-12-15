@@ -200,6 +200,12 @@ def _configure_check_parser(parser: argparse.ArgumentParser) -> None:
         help="Scope checks to git-modified and untracked files.",
     )
     parser.add_argument(
+        "--files-from",
+        default=None,
+        metavar="PATH",
+        help="Read repo-relative paths (one per line, or '-' for stdin) to scope file-scoped checks.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Treat warnings as failures (exit 1).",
@@ -280,6 +286,17 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
         else:
             tier_arg = 3
 
+    scope_files: list[str] | None = None
+    if args.files_from is not None:
+        if args.files_from == "-":
+            raw_files = sys.stdin.read()
+        else:
+            files_path = Path(args.files_from)
+            if not files_path.is_file():
+                raise HarnessRunnerError(f"Files list not found: {args.files_from}")
+            raw_files = files_path.read_text(encoding="utf-8")
+        scope_files = [line.rstrip("\r\n") for line in raw_files.splitlines() if line.strip()]
+
     result = run_checks(
         effective_root,
         config,
@@ -288,6 +305,7 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
         tier=tier_arg,
         changed_only=bool(args.changed_only),
         strict=bool(args.strict),
+        scope_files=scope_files,
     )
 
     max_per_rule = None if args.max_per_rule <= 0 else args.max_per_rule

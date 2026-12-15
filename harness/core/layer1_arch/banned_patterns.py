@@ -13,6 +13,7 @@ from typing import Sequence
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -201,7 +202,7 @@ def _walk_files(
     include_globs: Sequence[str],
     exclude_globs: Sequence[str],
 ) -> list[tuple[str, Path]]:
-    if ctx.changed_only:
+    if ctx.changed_only or ctx.scope_files is not None:
         paths = ctx.iter_files(include_globs=include_globs, exclude_globs=exclude_globs)
         return [(ctx.rel_path(p), p) for p in paths]
 
@@ -444,6 +445,7 @@ class BannedPatternsCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         rules, findings = _collect_rules(ctx)
@@ -461,6 +463,7 @@ class ProtectedBaselineCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         patterns = ctx.config.anti_tamper.protected_baseline_paths

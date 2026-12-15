@@ -14,6 +14,7 @@ from typing import Iterable, Sequence
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -598,9 +599,20 @@ def get_cached_code_files(
     exts: frozenset[str],
 ) -> list[tuple[str, Path]]:
     """Return sorted (rel_path, full_path) pairs excluding forbidden secret paths."""
-    if ctx.changed_only:
+    if ctx.changed_only or ctx.scope_files is not None:
+        raw_targets = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
         out: list[tuple[str, Path]] = []
-        for rel in sorted(set(ctx.target_files)):
+        for rel in sorted(set(raw_targets)):
+            if not rel:
+                continue
+            if any(part in DEFAULT_IGNORED_DIRS or part == ".claude" for part in rel.split("/")[:-1]):
+                continue
+            if (
+                not ctx.changed_only
+                and roots is not None
+                and not any(rel == root or rel.startswith(f"{root}/") for root in roots)
+            ):
+                continue
             if is_excluded_secret_path(ctx, rel):
                 continue
             if Path(rel).suffix.lower() not in exts:
@@ -846,6 +858,7 @@ class ForbiddenPathCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         begin_check_context(ctx, self.id)
@@ -853,6 +866,14 @@ class ForbiddenPathCheck:
 
         if ctx.changed_only:
             candidates = sorted(set(ctx.target_files))
+        elif ctx.scope_files is not None:
+            candidates = [
+                rel
+                for rel in sorted(set(ctx.scope_files))
+                if rel
+                and not any(part in DEFAULT_IGNORED_DIRS for part in rel.split("/")[:-1])
+                and (ctx.repo_root / rel).is_file()
+            ]
         elif has_git_dir(ctx):
             git_paths = _git_repo_paths(ctx)
             candidates = (
@@ -895,12 +916,48 @@ class SecretLiteralCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         begin_check_context(ctx, self.id)
         has_git = has_git_dir(ctx)
         seen: set[tuple[str, int, str]] = set()
         findings: list[Finding] = []
+
+        if not ctx.changed_only and ctx.scope_files is not None:
+            scoped_list = [
+                rel
+                for rel in sorted(set(ctx.scope_files))
+                if rel
+                and not any(part in DEFAULT_IGNORED_DIRS for part in rel.split("/")[:-1])
+                and not is_excluded_secret_path(ctx, rel)
+                and os.path.splitext(rel)[1].lower() not in _BINARY_EXTENSIONS
+            ]
+            if not scoped_list:
+                return findings
+            if ctx.mode == "fast" and has_git:
+                diff_lines = get_cached_diff_added_lines(ctx, targets=scoped_list)
+                missing = [rel for rel in scoped_list if rel not in diff_lines]
+                untracked = get_cached_untracked_set(ctx, targets=missing) if missing else set()
+                for rel in scoped_list:
+                    if rel in diff_lines:
+                        findings.extend(_scan_lines_for_secrets(rel, diff_lines[rel], seen))
+                    elif rel in untracked:
+                        text = read_cached_text(ctx, rel, ctx.repo_root / rel, max_bytes=_MAX_SCAN_BYTES)
+                        if text is not None:
+                            findings.extend(_scan_text_for_secrets(rel, text, seen))
+                return findings
+
+            roots = _configured_full_scan_roots(ctx)
+            for rel in scoped_list:
+                if roots is not None and "/" in rel and not any(
+                    rel == root or rel.startswith(f"{root}/") for root in roots
+                ):
+                    continue
+                text = read_cached_text(ctx, rel, ctx.repo_root / rel, max_bytes=_MAX_SCAN_BYTES)
+                if text is not None:
+                    findings.extend(_scan_text_for_secrets(rel, text, seen))
+            return findings
 
         diff_lines: dict[str, list[tuple[int, str]]] = {}
         need_diff = has_git and (ctx.changed_only or ctx.mode == "fast")
