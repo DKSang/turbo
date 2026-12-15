@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,7 +9,8 @@ const C: TaskFixture = { feature: "demo", slug: "03-gamma", title: "Gamma", stat
 const ALL = ["demo/01-alpha", "demo/02-beta", "demo/03-gamma"];
 const scratch = () => realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-par-")));
 const lines = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cwd: string; start: number; end: number });
-const BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT = 8000;
+const ALPHA_IDLE_TIMEOUT_SECONDS = 4;
+const BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT = 10_000;
 const today = new Date().toISOString().slice(0, 10);
 const record = (repo: ReturnType<typeof buildTargetRepo>, id: string) => JSON.parse(readFileSync(path.join(runFolder(repo), `${id.replace("/", "__")}.json`), "utf8"));
 
@@ -18,6 +19,8 @@ describe("independent tasks in one batch", () => {
     const repo = buildTargetRepo([A, B, C]);
     const barrier = { dir: path.join(scratch(), "barrier"), count: 3 };
     const windowTo = path.join(scratch(), "windows.jsonl");
+    const hostGitConfig = process.env.GIT_CONFIG_GLOBAL;
+    const hostGitConfigBefore = hostGitConfig ? readFileSync(hostGitConfig, "utf8") : undefined;
 
     const r = await turbo(repo, {
       orchestrator: { say: plan(ALL) },
@@ -35,6 +38,9 @@ describe("independent tasks in one batch", () => {
     expect(new Set(lines(windowTo).map((w) => w.cwd)).size).toBe(3);
     expect(repo.git("status", "--porcelain")).toBe("");
     expect(repo.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("main");
+    if (hostGitConfig) expect(readFileSync(hostGitConfig, "utf8")).toBe(hostGitConfigBefore);
+    const gitConfigDir = path.join(repo.root, ".sandcastle", "gitconfigs");
+    expect(existsSync(gitConfigDir) ? readdirSync(gitConfigDir) : []).toEqual([]);
     for (const id of ALL) expect(r.output).toMatch(new RegExp(`handed-off\\s+${id}\\s+turbo/${id}`));
     expect(r.output).toContain("3 handed-off, 0 ready-for-human");
   });
@@ -283,7 +289,7 @@ describe("cleaning up after a task that ends badly", () => {
     const r = await turbo(repo, {
       orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
       implementer: (call) => (taskOf(call) === "Alpha" ? { barrier, hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, barrier, busyMs: BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT }),
-      idleTimeoutSeconds: 2,
+      idleTimeoutSeconds: ALPHA_IDLE_TIMEOUT_SECONDS,
     });
 
     expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([["demo/01-alpha", "ready-for-human"], ["demo/02-beta", "handed-off"]]);

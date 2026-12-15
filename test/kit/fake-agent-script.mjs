@@ -1,8 +1,21 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const startedAt = Date.now();
+const HEARTBEAT_MS = 200;
+const heartbeat = setInterval(() => process.stdout.write(JSON.stringify({ type: "text", text: "working" }) + "\n"), HEARTBEAT_MS);
+process.stdout.write(JSON.stringify({ type: "text", text: "started" }) + "\n");
+
+const run = (command, args, { input } = {}) =>
+  new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", () => resolve({ status: null, stderr }));
+    child.on("close", (status) => resolve({ status, stderr }));
+    child.stdin.end(input ?? "");
+  });
 const prompt = readFileSync(0, "utf8");
 const spec = JSON.parse(process.argv[2] ? readFileSync(process.argv[2], "utf8") : (process.env.FAKE_AGENT_SPEC ?? "{}"));
 
@@ -21,7 +34,7 @@ for (const call of spec.toolCalls ?? []) {
     if (!new RegExp(`^(?:${group.matcher === "*" ? ".*" : group.matcher})$`).test(call.tool_name)) continue;
     for (const hook of group.hooks) {
       const payload = { session_id: "fake", cwd: process.cwd(), hook_event_name: "PreToolUse", tool_name: call.tool_name, tool_input: call.tool_input };
-      const r = spawnSync(hook.command, hook.args, { input: JSON.stringify(payload), encoding: "utf8" });
+      const r = await run(hook.command, hook.args, { input: JSON.stringify(payload) });
       if (r.status !== 0) decision = `denied (exit ${r.status}): ${r.stderr.trim()}`;
     }
   }
@@ -42,10 +55,10 @@ for (const [rel, content] of Object.entries(spec.writes ?? {})) {
 }
 
 if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolWrites > 0)) {
-  const git = (...a) => execFileSync("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a], { stdio: "ignore" });
-  git("add", "-A");
-  const nothingStaged = spawnSync("git", ["diff", "--cached", "--quiet"]).status === 0;
-  if (!nothingStaged) git("commit", "-m", spec.commitMessage ?? "fake agent work");
+  const git = (...a) => run("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a]);
+  await git("add", "-A");
+  const nothingStaged = (await git("diff", "--cached", "--quiet")).status === 0;
+  if (!nothingStaged) await git("commit", "-m", spec.commitMessage ?? "fake agent work");
 }
 
 if (spec.barrier) {
@@ -64,6 +77,7 @@ if (spec.barrier) {
 }
 
 if (spec.hang) {
+  clearInterval(heartbeat);
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   writeFileSync(spec.hang.pidsTo, JSON.stringify([process.pid, child.pid]));
   setInterval(() => {}, 1000);
@@ -77,6 +91,8 @@ if (spec.busyMs) {
     await new Promise((r) => setTimeout(r, 200));
   }
 }
+
+clearInterval(heartbeat);
 
 if (spec.windowTo) appendFileSync(spec.windowTo, JSON.stringify({ cwd: process.cwd(), start: startedAt, end: Date.now() }) + "\n");
 
