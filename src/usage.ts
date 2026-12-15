@@ -38,7 +38,36 @@ function parseResultEvent(line: string): ResultEvent | undefined {
   if (!line.startsWith("{")) return undefined;
   try {
     const event = JSON.parse(line);
-    return event?.type === "result" ? event : undefined;
+    if (event?.type === "result") return event;
+    if (event?.event === "result" && typeof event.result === "object" && event.result !== null) {
+      const r = event.result as {
+        num_turns?: unknown;
+        total_cost_usd?: unknown;
+        usage?: {
+          input_tokens?: unknown;
+          output_tokens?: unknown;
+          cache_read_tokens?: unknown;
+          cache_read_input_tokens?: unknown;
+          cache_write_tokens?: unknown;
+          cache_creation_input_tokens?: unknown;
+        };
+      };
+      const u = typeof r.usage === "object" && r.usage !== null ? r.usage : undefined;
+      return {
+        type: "result",
+        num_turns: r.num_turns,
+        total_cost_usd: r.total_cost_usd,
+        usage: u
+          ? {
+              input_tokens: u.input_tokens,
+              output_tokens: u.output_tokens,
+              cache_read_input_tokens: u.cache_read_tokens ?? u.cache_read_input_tokens,
+              cache_creation_input_tokens: u.cache_write_tokens ?? u.cache_creation_input_tokens,
+            }
+          : undefined,
+      };
+    }
+    return undefined;
   } catch {
     return undefined;
   }

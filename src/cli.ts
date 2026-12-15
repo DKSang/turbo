@@ -1,12 +1,49 @@
+import { agentsFor, type AgentBackend } from "./agents.js";
 import { runTurbo, type TurboOptions } from "./turbo.js";
 
-/** `turbo <target-repo-path>`: returns the process exit code. */
+const USAGE = "usage: npm run turbo -- [--agent claude|agy] [--agy-bin <path>] <target-repo-path>";
+
+interface ParsedCliArgs {
+  target: string;
+  agent: AgentBackend;
+  agyBin?: string;
+}
+
+function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
+  let agent: AgentBackend = "claude";
+  let agyBin: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--agent" || arg.startsWith("--agent=")) {
+      const value = arg === "--agent" ? argv[++i] : arg.slice("--agent=".length);
+      if (value !== "claude" && value !== "agy") return undefined;
+      agent = value;
+      continue;
+    }
+    if (arg === "--agy-bin" || arg.startsWith("--agy-bin=")) {
+      const value = arg === "--agy-bin" ? argv[++i] : arg.slice("--agy-bin=".length);
+      if (!value) return undefined;
+      agyBin = value;
+      continue;
+    }
+    if (arg.startsWith("-")) return undefined;
+    positional.push(arg);
+  }
+
+  if (positional.length !== 1) return undefined;
+  return { target: positional[0]!, agent, ...(agyBin ? { agyBin } : {}) };
+}
+
+/** `turbo [--agent claude|agy] [--agy-bin <path>] <target-repo-path>`: returns the process exit code. */
 export async function runCli(argv: string[], options: Omit<TurboOptions, "targetRepo"> = {}): Promise<number> {
   const out = options.out ?? ((l: string) => console.log(l));
-  const [target, ...extra] = argv;
-  if (!target || extra.length > 0 || target.startsWith("-")) {
-    out("usage: npm run turbo -- <target-repo-path>");
+  const parsed = parseCliArgs(argv);
+  if (!parsed) {
+    out(USAGE);
     return 1;
   }
-  return (await runTurbo({ ...options, targetRepo: target, out })).exitCode;
+  const agents = options.agents ?? (parsed.agent === "agy" ? agentsFor("agy", parsed.agyBin ? { bin: parsed.agyBin } : undefined) : undefined);
+  return (await runTurbo({ ...options, ...(agents ? { agents } : {}), targetRepo: parsed.target, out })).exitCode;
 }
