@@ -1,4 +1,6 @@
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { createSandbox, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
@@ -20,6 +22,18 @@ const FLAGS = [...LONG_PATHS, ...NO_UPSTREAM_TRACKING];
 /** Where Sandcastle puts the worktree of `branch`: `<repo>/.sandcastle/worktrees/<branch with "/" replaced by "-">`. */
 export function worktreePathFor(repoRoot: string, branch: string): string {
   return path.join(repoRoot, ".sandcastle", "worktrees", branch.replaceAll("/", "-"));
+}
+
+const sandboxGitConfigPath = (repoRoot: string, target: string): string =>
+  path.join(repoRoot, ".sandcastle", "gitconfigs", `${path.basename(target)}.gitconfig`);
+
+function prepareSandboxGitConfig(repoRoot: string, target: string): string {
+  const file = sandboxGitConfigPath(repoRoot, target);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const hostConfig = process.env.GIT_CONFIG_GLOBAL || path.join(homedir(), ".gitconfig");
+  if (hostConfig && existsSync(hostConfig)) copyFileSync(hostConfig, file);
+  else writeFileSync(file, "");
+  return file;
 }
 
 const exists = async (repoRoot: string, ref: string) => (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
@@ -45,11 +59,12 @@ export async function prepareWorktree(repoRoot: string, branch: string, baseBran
 /** Create the worktree with Turbo's own generous cap, then hand it to Sandcastle's `createSandbox`, which reuses it. Removes the worktree again when the sandbox cannot be created. */
 export function createSandboxOnPreparedWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<Sandbox> {
   return withRepoLock(repoRoot, async () => {
-    await prepareWorktree(repoRoot, branch, baseBranch);
+    const target = await prepareWorktree(repoRoot, branch, baseBranch);
+    const gitConfig = prepareSandboxGitConfig(repoRoot, target);
     try {
-      return await createSandbox({ branch, baseBranch, sandbox: noSandbox(), cwd: repoRoot });
+      return await createSandbox({ branch, baseBranch, sandbox: noSandbox({ env: { GIT_CONFIG_GLOBAL: gitConfig } }), cwd: repoRoot });
     } catch (e) {
-      await removeWorktree(repoRoot, worktreePathFor(repoRoot, branch));
+      await removeWorktree(repoRoot, target);
       throw e;
     }
   });
@@ -63,6 +78,7 @@ export async function removeWorktree(repoRoot: string, target: string): Promise<
   try {
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
     await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 });
     await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
   } catch {}
 }
