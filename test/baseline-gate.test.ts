@@ -57,8 +57,6 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
     expect(record.guardrail_baseline[0]).toMatchObject({ layer: "turbo", status: "fail", errors: 1 });
     expect(Date.parse(record.guardrail_baseline[0].ran_at)).not.toBeNaN();
     const run = record.guardrail_runs[0];
-    expect(run.summary.errors).toBe(1);
-    expect(run.findings.map((f: { rule_id: string }) => f.rule_id)).toEqual([NOQA_RULE]);
     expect(run.new_errors).toBe(0);
     expect(run.new_findings).toEqual([]);
     expect(record.summary).toContain("Guardrail layers passed: turbo (no new findings vs base; 1 pre-existing)");
@@ -76,7 +74,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
     expect(record.fix_rounds).toBe(1);
     expect(record.guardrail_runs[0]).toMatchObject({ status: "fail", new_errors: 1 });
     expect(record.guardrail_runs[0].new_findings.map((f: { path: string }) => f.path)).toEqual(["new.py"]);
-    expect(record.guardrail_runs[0].findings.map((f: { path: string }) => f.path).sort()).toEqual(["new.py", "old.py"]);
+    expect(record.guardrail_runs[0].findings.map((f: { path: string }) => f.path)).toEqual(["new.py"]);
     expect(record.guardrail_runs[1].new_errors).toBe(0);
     const [, fix] = readFileSync(recordTo, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { prompt: string });
     const findings = fix!.prompt.split("----- GUARDRAIL FINDINGS -----")[1]!.split("----- END GUARDRAIL FINDINGS -----")[0]!;

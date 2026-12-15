@@ -3,7 +3,16 @@ import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
 import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
-import { baselineRecord, gateAgainstBaseline, guardrailsPassed, runCachedBaseline, runGuardrails, type GatedRun, type GuardrailBaseline } from "./guardrail.js";
+import {
+  baselineRecord,
+  changedFilesBetween,
+  gateAgainstBaseline,
+  guardrailsPassed,
+  runCachedBaseline,
+  runGuardrailsOnce,
+  type GatedRun,
+  type GuardrailBaseline,
+} from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
@@ -59,6 +68,7 @@ interface Build {
   session: SafetySession;
   record: TaskRunRecord;
   baselines: GuardrailBaseline[];
+  baseCommit?: string;
   timer: PhaseTimer;
 }
 
@@ -111,9 +121,10 @@ async function implement(b: Build, prompt: string, fixRound?: number): Promise<{
 
 async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   const gate = async (stage: GateStage) => {
-    const results = await b.timer.measure({ phase: "gate", after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) }, async () =>
-      gateAgainstBaseline(await runGuardrails(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot }), b.baselines),
-    );
+    const results = await b.timer.measure({ phase: "gate", after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) }, async () => {
+      const files = b.baseCommit ? await changedFilesBetween(b.sandbox.worktreePath, b.baseCommit, "HEAD") : undefined;
+      return gateAgainstBaseline(await runGuardrailsOnce(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot, files }), b.baselines);
+    });
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;
   };
@@ -169,10 +180,13 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   try {
     const sandbox = await timer.measure({ phase: "worktree" }, () => createSandboxOnPreparedWorktree(ctx.repoRoot, branch, ctx.baseBranch));
     try {
-      const baselines = await timer.measure({ phase: "guardrail_baseline" }, () => runCachedBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot }));
+      const baseCommit = (await git(sandbox.worktreePath, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined;
+      const baselines = await timer.measure({ phase: "guardrail_baseline" }, () =>
+        runCachedBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot, baseCommit }),
+      );
       record.guardrail_baseline = baselines.map(baselineRecord);
       session = await timer.measure({ phase: "safety_hooks" }, () => installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id }));
-      const build: Build = { task, ctx, sandbox, session, record, baselines, timer };
+      const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, timer };
       const { problem, commits } = await implement(build, implementerPrompt(task));
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";

@@ -2,7 +2,18 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { git, gitWithin } from "./git.js";
-import { changedFilesBetween, gateAgainstBaseline, runCachedLayerBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
+import {
+  changedFilesBetween,
+  gateAgainstBaseline,
+  runCachedLayerBaseline,
+  runGuardrail,
+  runGuardrailsOnceTimed,
+  runRepoGuardrail,
+  type GateInput,
+  type GuardrailBaseline,
+  type GuardrailLayer,
+  type GuardrailResult,
+} from "./guardrail.js";
 import { ensureExcluded } from "./target-repo.js";
 import { removeWorktree } from "./worktree.js";
 
@@ -65,6 +76,9 @@ const runChangedHeadLayers = async (input: GateInput): Promise<TimedLayer[]> => 
   return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
 };
 
+const runBaseRulesOnceLayers = (tree: "base" | "head") => async (input: GateInput): Promise<TimedLayer[]> =>
+  runGuardrailsOnceTimed(input[tree].worktree, { repoRoot: input.repoRoot });
+
 /** What Turbo does today: both layers in parallel, each over the whole tree, for the baseline and for every gate. */
 export const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
 
@@ -74,10 +88,18 @@ export const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline",
 /** Like {@link fullGateVariant}, but scopes file-scoped checks on head to files changed since `base.commit`. */
 export const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runBothLayers("base"), gate: runChangedHeadLayers };
 
+/** Like {@link fullGateVariant}, but runs both layers in one engine invocation so shared base rules execute once. */
+export const baseRulesOnceGateVariant: GateVariant = {
+  name: "base-rules-once",
+  baseline: runBaseRulesOnceLayers("base"),
+  gate: runBaseRulesOnceLayers("head"),
+};
+
 export const gateVariants: Record<string, GateVariant> = {
   [fullGateVariant.name]: fullGateVariant,
   [cachedBaselineGateVariant.name]: cachedBaselineGateVariant,
   [changedFilesGateVariant.name]: changedFilesGateVariant,
+  [baseRulesOnceGateVariant.name]: baseRulesOnceGateVariant,
 };
 
 export type MeasuredLayer = GuardrailLayer | "wall";

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { cachedBaselineLayer, computePolicyHash, defaultBaselineCacheDir, readEngineVersion, type BaselineCacheKey } from "./baseline-cache.js";
 import { git } from "./git.js";
@@ -144,6 +145,91 @@ export async function runRepoGuardrail(worktreePath: string, repoRoot: string, o
 export async function runGuardrails(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult[]> {
   const [turbo, repo] = await Promise.all([runGuardrail(worktreePath, options), options.repoRoot ? runRepoGuardrail(worktreePath, options.repoRoot, options) : undefined]);
   return repo ? [turbo, repo] : [turbo];
+}
+
+/** One layer's result from a combined multi-layer engine pass along with its engine-measured duration. */
+export interface TimedGuardrailResult {
+  layer: GuardrailLayer;
+  ms: number;
+  result: GuardrailResult;
+}
+
+/** Run both layers in a single engine invocation so rules with identical effective config execute once, returning each layer's result and duration. */
+export async function runGuardrailsOnceTimed(worktreePath: string, options: GuardrailOptions = {}): Promise<TimedGuardrailResult[]> {
+  const root = turboRoot();
+  const python = pythonExe(options.python);
+  const repoConfig = options.repoRoot ? repoGuardrailConfig(options.repoRoot) : undefined;
+  const expectedLayers: GuardrailLayer[] = repoConfig ? ["turbo", "repo"] : ["turbo"];
+  const scopeArgs = options.files !== undefined ? ["--files-from", "-"] : [];
+  const stdin = options.files !== undefined ? options.files.join("\n") : undefined;
+  const args = [
+    path.join(root, "harness", "cli.py"),
+    "--repo-root",
+    worktreePath,
+    "check-layers",
+    "--fast",
+    "--format",
+    "json",
+    ...scopeArgs,
+    "--config",
+    path.join(root, "guardrail", "turbo-layer.yaml"),
+    "--config-root",
+    root,
+    ...(repoConfig ? ["--repo-config", repoConfig] : []),
+  ];
+  const started = performance.now();
+  let stdout = "";
+  let stderr = "";
+  let exitCode = 0;
+  try {
+    ({ stdout } = await execFileWithInput(
+      python,
+      args,
+      { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
+      stdin,
+    ));
+  } catch (e) {
+    const err = e as { code?: unknown; stdout?: string; stderr?: string; message: string };
+    const elapsed = performance.now() - started;
+    if (typeof err.code !== "number") {
+      return expectedLayers.map((layer) => ({ layer, ms: elapsed, result: { layer, status: "error", exit_code: -1, findings: [], error: err.message } }));
+    }
+    ({ stdout = "", stderr = "" } = err);
+    exitCode = err.code;
+  }
+  const elapsed = performance.now() - started;
+  try {
+    const json = JSON.parse(stdout) as {
+      layers: {
+        layer: GuardrailLayer;
+        status: "pass" | "fail";
+        exit_code: number;
+        duration_ms?: number;
+        summary?: GuardrailResult["summary"];
+        findings: Finding[];
+      }[];
+    };
+    if (!Array.isArray(json.layers) || json.layers.length === 0) throw new Error("missing layers");
+    return json.layers.map((item) => ({
+      layer: item.layer,
+      ms: typeof item.duration_ms === "number" ? item.duration_ms : elapsed,
+      result: {
+        layer: item.layer,
+        status: item.status,
+        exit_code: item.exit_code,
+        summary: item.summary,
+        findings: item.findings,
+      },
+    }));
+  } catch {
+    const message = stderr.trim() || "guardrail engine produced no JSON";
+    return expectedLayers.map((layer) => ({ layer, ms: elapsed, result: { layer, status: "error", exit_code: exitCode, findings: [], error: message } }));
+  }
+}
+
+/** Like {@link runGuardrails}, but runs both layers in a single engine invocation so shared base rules execute once. */
+export async function runGuardrailsOnce(worktreePath: string, options: GuardrailOptions = {}): Promise<GuardrailResult[]> {
+  return (await runGuardrailsOnceTimed(worktreePath, options)).map((item) => item.result);
 }
 
 const unwaivedErrors = (g: GuardrailResult): Finding[] => g.findings.filter((f) => f.severity === "error" && !f.waived_by);
@@ -333,4 +419,11 @@ export const changedFilesGate: Gate = async ({ repoRoot, base, head }) => {
   const baselines = await runBaseline(base.worktree, { repoRoot });
   const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
   return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot, files }), baselines);
+};
+
+/** Like {@link fullGate}, but runs both layers in one engine invocation so shared base rules execute once. */
+export const baseRulesOnceGate: Gate = async ({ repoRoot, base, head }) => {
+  const ran_at = new Date().toISOString();
+  const baselines = (await runGuardrailsOnce(base.worktree, { repoRoot })).map((result) => ({ result, ran_at }));
+  return gateAgainstBaseline(await runGuardrailsOnce(head.worktree, { repoRoot }), baselines);
 };

@@ -85,3 +85,22 @@ def with_repo_exceptions(config: HarnessConfig, repo: HarnessConfig) -> HarnessC
     have = {e.id for e in config.exceptions}
     extra: tuple[ExceptionRecord, ...] = tuple(e for e in repo.exceptions if e.id not in have)
     return replace(config, exceptions=config.exceptions + extra) if extra else config
+
+
+def load_two_layer_configs(
+    worktree_root: Path,
+    *,
+    turbo_config_path: Path | None = None,
+    turbo_config_root: Path | None = None,
+    repo_config_path: Path | None = None,
+) -> list[tuple[str, HarnessConfig]]:
+    """Load the Turbo layer and optional validated target-repo layer in execution order."""
+    turbo_path = turbo_config_path or TURBO_LAYER_CONFIG
+    turbo_root = turbo_config_root or ENGINE_ROOT
+    turbo = load_config(worktree_root, config_path=turbo_path, config_root=turbo_root)
+    if repo_config_path is None:
+        return [("turbo", turbo)]
+    resolved_repo = Path(repo_config_path).resolve()
+    repo = load_config(resolved_repo.parent, config_path=resolved_repo)
+    validate_repo_config(repo, turbo)
+    return [("turbo", with_repo_exceptions(turbo, repo)), ("repo", repo)]
