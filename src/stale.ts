@@ -5,11 +5,9 @@ import type { RunFolder } from "./evidence.js";
 import { taskBranch } from "./task-runner.js";
 import type { Task } from "./task-source.js";
 
-/** `<run>/run.lock`: written when a run starts, removed when it ends. A run that crashed leaves it behind. */
-export interface RunLock {
+interface RunLock {
   pid: number;
   started_at: string;
-  /** Ids of the tasks the run may work on. */
   tasks: string[];
 }
 

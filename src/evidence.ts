@@ -13,7 +13,7 @@ export type Role = "implementer" | "reviewer";
 /** What a guardrail run followed: an agent's commit, or a fix round. */
 export type GateStage = Role | "fix";
 
-export type PhaseName = "worktree" | "guardrail_baseline" | "safety_hooks" | "iteration" | "gate" | "handoff" | "cleanup";
+type PhaseName = "worktree" | "guardrail_baseline" | "safety_hooks" | "iteration" | "gate" | "handoff" | "cleanup";
 
 /** One stretch of a task's cycle time. `role` and `fix_round` describe an iteration, `after` a gate run. */
 export interface PhaseTiming {
@@ -92,7 +92,7 @@ export function handoffSummary(record: TaskRunRecord, maxFixRounds: number, cycl
   ].join("\n");
 }
 
-export function formatDuration(ms: number): string {
+function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   const seconds = Math.round(ms / 1000);
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;

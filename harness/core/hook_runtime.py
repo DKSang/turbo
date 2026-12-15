@@ -27,11 +27,6 @@ AgentName = Literal["antigravity", "claude", "cursor", "codex", "git"]
 HookPhase = Literal["pre-tool-use", "post-tool-use", "stop", "pre-commit", "pre-push"]
 ActionKind = Literal["read", "write", "exec", "stop", "unknown"]
 
-VALID_AGENTS: frozenset[str] = frozenset({"antigravity", "claude", "cursor", "codex", "git"})
-VALID_PHASES: frozenset[str] = frozenset(
-    {"pre-tool-use", "post-tool-use", "stop", "pre-commit", "pre-push"}
-)
-
 DEFAULT_COMPILED_POLICY_REL = Path("harness/.generated/policy.json")
 DEFAULT_STOP_MAX_RETRIES = 3
 

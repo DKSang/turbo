@@ -236,12 +236,7 @@ const unwaivedErrors = (g: GuardrailResult): Finding[] => g.findings.filter((f) 
 
 const findingKey = (f: Finding): string => JSON.stringify([f.rule_id, f.path ?? "", f.message]);
 
-/**
- * The unwaived error findings of `result` that are not in `baseline` (the same layer's run on the base commit).
- * Findings match by rule id, path and message, as a multiset: when the baseline holds 2 identical findings and the
- * result 3, one is new. Without a baseline every unwaived error is new.
- */
-export function newErrors(result: GuardrailResult, baseline?: GuardrailResult): Finding[] {
+function newErrors(result: GuardrailResult, baseline?: GuardrailResult): Finding[] {
   const left = new Map<string, number>();
   for (const f of baseline ? unwaivedErrors(baseline) : []) left.set(findingKey(f), (left.get(findingKey(f)) ?? 0) + 1);
   return unwaivedErrors(result).filter((f) => {
@@ -368,8 +363,7 @@ export function gateAgainstBaseline(results: GuardrailResult[], baselines: Guard
 export const guardrailsPassed = (results: GuardrailResult[], baselines: GuardrailBaseline[] = []): boolean =>
   gateAgainstBaseline(results, baselines).every((r) => r.status !== "error" && r.new_errors === 0);
 
-/** One commit of a target repo, checked out at `worktree`. */
-export interface GateCheckout {
+interface GateCheckout {
   commit: string;
   worktree: string;
 }

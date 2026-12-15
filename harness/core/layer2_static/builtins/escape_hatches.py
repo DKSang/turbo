@@ -99,7 +99,6 @@ class _InlineMetadata:
     reason: str
     owner: str
     expires_raw: str
-    expires_date: date | None
     expired: bool
     invalid_owner: bool
 
@@ -119,7 +118,6 @@ def _parse_inline_metadata(text: str, *, today: date) -> _InlineMetadata | None:
             reason=reason,
             owner=owner,
             expires_raw=expires_raw,
-            expires_date=None,
             expired=True,
             invalid_owner=invalid_owner,
         )
@@ -127,7 +125,6 @@ def _parse_inline_metadata(text: str, *, today: date) -> _InlineMetadata | None:
         reason=reason,
         owner=owner,
         expires_raw=expires_raw,
-        expires_date=parsed_date,
         expired=parsed_date < today,
         invalid_owner=invalid_owner,
     )

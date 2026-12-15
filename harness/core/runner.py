@@ -623,6 +623,15 @@ def _effective_config_payload(plugin_id: str, config: HarnessConfig, risk_tier: 
     if plugin_id == "l2.ast_grep":
         sec = config.layer2_static.get("ast_grep")
         return sec if isinstance(sec, Mapping) else {}
+    if plugin_id in ("l2.dead_code.knip", "l2.dead_code.vulture"):
+        tool_key = plugin_id.rsplit(".", 1)[1]
+        dead_sec = _enabled_section_or_none(config, "dead_code")
+        if not isinstance(dead_sec, Mapping):
+            return None
+        tool_sec = dead_sec.get(tool_key)
+        if not isinstance(tool_sec, Mapping) or tool_sec.get("enabled") is not True:
+            return None
+        return tool_sec
     return _full_rule_config_payload(config, risk_tier=risk_tier)
 
 

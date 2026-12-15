@@ -79,17 +79,13 @@ const runChangedHeadLayers = async (input: GateInput): Promise<TimedLayer[]> => 
 const runBaseRulesOnceLayers = (tree: "base" | "head") => async (input: GateInput): Promise<TimedLayer[]> =>
   runGuardrailsOnceTimed(input[tree].worktree, { repoRoot: input.repoRoot });
 
-/** What Turbo does today: both layers in parallel, each over the whole tree, for the baseline and for every gate. */
-export const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
+const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
 
-/** Like {@link fullGateVariant}, but reuses the per-base-commit disk baseline cache for each layer. */
-export const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBaseLayers, gate: runBothLayers("head") };
+const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBaseLayers, gate: runBothLayers("head") };
 
-/** Like {@link fullGateVariant}, but scopes file-scoped checks on head to files changed since `base.commit`. */
-export const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runBothLayers("base"), gate: runChangedHeadLayers };
+const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runBothLayers("base"), gate: runChangedHeadLayers };
 
-/** Like {@link fullGateVariant}, but runs both layers in one engine invocation so shared base rules execute once. */
-export const baseRulesOnceGateVariant: GateVariant = {
+const baseRulesOnceGateVariant: GateVariant = {
   name: "base-rules-once",
   baseline: runBaseRulesOnceLayers("base"),
   gate: runBaseRulesOnceLayers("head"),
@@ -102,9 +98,9 @@ export const gateVariants: Record<string, GateVariant> = {
   [baseRulesOnceGateVariant.name]: baseRulesOnceGateVariant,
 };
 
-export type MeasuredLayer = GuardrailLayer | "wall";
+type MeasuredLayer = GuardrailLayer | "wall";
 
-export interface Measurement {
+interface Measurement {
   variant: string;
   repo: string;
   base: string;
@@ -130,7 +126,7 @@ export interface GateBenchOptions {
   variant?: GateVariant;
 }
 
-export const median = (values: number[]): number => {
+const median = (values: number[]): number => {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;

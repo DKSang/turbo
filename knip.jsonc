@@ -1,0 +1,15 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    // Public library entrypoint re-exporting Turbo's runtime, agent, and hook APIs.
+    "src/index.ts",
+    // Child-process test stand-ins spawned dynamically via node in Vitest suites rather than statically imported.
+    "test/kit/agy-standin.cjs",
+    "test/kit/claude-standin.cjs",
+    "test/kit/fake-agent-script.mjs"
+  ],
+  "project": [
+    "src/**/*.ts",
+    "test/**/*.{ts,mjs,cjs}"
+  ]
+}

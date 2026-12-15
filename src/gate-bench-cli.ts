@@ -2,9 +2,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { benchmarkGate, DEFAULT_RUNS, formatTable, gateVariants, GateBenchError, toJsonLines } from "./gate-bench.js";
 
-export const DEFAULT_BENCH_REPO = path.join(homedir(), "Code", "turbo-bench", "fma");
-export const DEFAULT_BASE = "docs/7867-phase6-fabric-research";
-export const DEFAULT_HEAD = "0f4eaecb";
+const DEFAULT_BENCH_REPO = path.join(homedir(), "Code", "turbo-bench", "fma");
+const DEFAULT_BASE = "docs/7867-phase6-fabric-research";
+const DEFAULT_HEAD = "0f4eaecb";
 
 const USAGE = `usage: npm run bench:gate -- [--repo <bench-clone>] [--base <ref>] [--head <ref>] [--runs <n>] [--variant <name>]
 defaults: --repo ${DEFAULT_BENCH_REPO} --base ${DEFAULT_BASE} --head ${DEFAULT_HEAD} --runs ${DEFAULT_RUNS} --variant full`;

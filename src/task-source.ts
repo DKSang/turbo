@@ -4,7 +4,7 @@ import path from "node:path";
 /** Status values Turbo itself writes. Only this module changes a task file. */
 export type TurboStatus = "in-progress" | "handed-off" | "ready-for-human";
 
-export const READY = "ready-for-agent";
+const READY = "ready-for-agent";
 
 export interface Task {
   /** `<feature>/<file name without .md>`, unique within a target repo. */
@@ -35,7 +35,7 @@ function write(task: Task, text: string): void {
   known.set(task, text);
 }
 
-export function parseTask(repoRoot: string, file: string, text: string): Task {
+function parseTask(repoRoot: string, file: string, text: string): Task {
   const feature = path.basename(path.dirname(path.dirname(file)));
   const slug = path.basename(file, ".md");
   const blocked = BLOCKED_LINE.exec(text)?.[1] ?? "";

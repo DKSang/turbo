@@ -27,6 +27,7 @@ TURBO_OWNED_GLOBS = (
     "vitest.config.ts",
     "harness/core/turbo_hook.py",
     "harness/core/turbo_layers.py",
+    "harness/core/layer2_static/adapters/dead_code.py",
     "harness/validate_run_record.py",
     "tests/unit/harness/test_turbo_hook.py",
     "tests/unit/harness/test_hook_corpus.py",
@@ -36,6 +37,7 @@ TURBO_OWNED_GLOBS = (
     "tests/unit/harness/test_engine_relocation.py",
     "tests/unit/harness/test_no_comments_rule.py",
     "tests/unit/harness/test_changed_files_scope.py",
+    "tests/unit/harness/test_dead_code.py",
 )
 CODE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
@@ -60,7 +62,7 @@ def _forbidden(files: dict[str, str]) -> list[tuple[str, int]]:
     return [(path, line) for path, line, rule in _run(files) if rule == RULE]
 
 
-class PythonForbidden(unittest.TestCase):
+class TestPythonForbidden(unittest.TestCase):
     def test_standalone_and_trailing_comments_are_flagged_once_each(self) -> None:
         source = "x = 1  # trailing\n# standalone\ny = 2\n"
         self.assertEqual(_forbidden({"a.py": source}), [("a.py", 1), ("a.py", 2)])
@@ -122,7 +124,7 @@ class PythonForbidden(unittest.TestCase):
         self.assertEqual(_forbidden(files), [("a.pyi", 1)])
 
 
-class JsTsForbidden(unittest.TestCase):
+class TestJsTsForbidden(unittest.TestCase):
     def test_line_and_block_comments_are_flagged_once_each(self) -> None:
         source = "const a = 1; // trailing\n// standalone\n/* block\n   spanning */\nconst b = 2;\n"
         self.assertEqual(_forbidden({"a.ts": source}), [("a.ts", 1), ("a.ts", 2), ("a.ts", 3)])
@@ -240,7 +242,7 @@ class JsTsForbidden(unittest.TestCase):
         self.assertEqual(_forbidden({"a.ts": source}), [("a.ts", 5), ("a.ts", 8), ("a.ts", 22)])
 
 
-class DefaultOff(unittest.TestCase):
+class TestDefaultOff(unittest.TestCase):
     SOURCES = {
         "a.py": "# plain note\nx = 1  # another\n# TODO: bare\n",
         "a.ts": "// plain note\nconst a = 1; /* another */\n",
@@ -263,7 +265,7 @@ class DefaultOff(unittest.TestCase):
         self.assertFalse(cfg.layer2_static.get("comments_slop", {}).get("forbid_comments", False))
 
 
-class TurboOwnedCodeFollowsTheRule(unittest.TestCase):
+class TestTurboOwnedCodeFollowsTheRule(unittest.TestCase):
     def test_turbo_layer_enables_the_rule(self) -> None:
         self.assertRegex(TURBO_LAYER.read_text(encoding="utf-8"), r"forbid_comments:\s*true")
 

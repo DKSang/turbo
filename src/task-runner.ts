@@ -47,8 +47,7 @@ export const taskBranch = (task: Task): string =>
 
 const SKIP_TARGET_GIT_HOOKS = "--no-verify";
 
-/** Fix rounds a task gets in total, whichever agent's commit failed the guardrails. */
-export const MAX_FIX_ROUNDS = 3;
+const MAX_FIX_ROUNDS = 3;
 
 const describeLayer = (g: GatedRun): string => {
   if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;

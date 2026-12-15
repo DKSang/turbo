@@ -16,8 +16,7 @@ export interface HookDenial {
   target: string;
 }
 
-/** Claude Code `settings.json` keys that install the safety hook (passed as `--settings`). */
-export type SafetySettings = {
+type SafetySettings = {
   hooks: {
     PreToolUse: {
       matcher: string;
