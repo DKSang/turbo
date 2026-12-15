@@ -20,6 +20,7 @@ Severity = Literal["error", "warn", "info"]
 Layer = Literal["L1_ARCH", "L2_STATIC", "L3_VERIFY", "L4_PROSE"]
 Scope = Literal["code", "docs", "harness"]
 ScopeFilter = Literal["code", "docs", "harness", "all"]
+FileScope = Literal["file_scoped", "repo_wide"]
 CheckMode = Literal["fast", "full"]
 RiskTier = Literal[1, 2, 3]
 Decision = Literal["allow", "deny", "ask"]
@@ -30,6 +31,7 @@ VALID_SEVERITIES: frozenset[str] = frozenset({"error", "warn", "info"})
 VALID_LAYERS: frozenset[str] = frozenset({"L1_ARCH", "L2_STATIC", "L3_VERIFY", "L4_PROSE"})
 VALID_SCOPES: frozenset[str] = frozenset({"code", "docs", "harness"})
 VALID_SCOPE_FILTERS: frozenset[str] = frozenset({"code", "docs", "harness", "all"})
+VALID_FILE_SCOPES: frozenset[str] = frozenset({"file_scoped", "repo_wide"})
 VALID_MODES: frozenset[str] = frozenset({"fast", "full"})
 VALID_RISK_TIERS: frozenset[int] = frozenset({1, 2, 3})
 VALID_DECISIONS: frozenset[str] = frozenset({"allow", "deny", "ask"})
@@ -628,6 +630,7 @@ class CheckContext:
     strict: bool = False
     changed_files: tuple[str, ...] = ()
     target_files: tuple[str, ...] = ()
+    scope_files: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -652,6 +655,12 @@ class CheckContext:
             "target_files",
             tuple(normalize_posix_path(p, resolved_root) for p in self.target_files),
         )
+        if self.scope_files is not None:
+            object.__setattr__(
+                self,
+                "scope_files",
+                tuple(normalize_posix_path(p, resolved_root) for p in self.scope_files),
+            )
 
     def rel_path(self, path: str | Path) -> str:
         return normalize_posix_path(path, self.repo_root)
@@ -676,11 +685,16 @@ class CheckContext:
         exclude_globs: Sequence[str] | None = None,
         ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
     ) -> list[Path]:
-        """Return matching files, honoring --changed-only and pruning ignored dirs."""
+        """Return matching files, honoring --changed-only / scope_files and pruning ignored dirs."""
         matches: list[Path] = []
-        if self.changed_only:
-            candidates = sorted(set(self.target_files))
+        if self.changed_only or self.scope_files is not None:
+            raw_candidates = self.target_files if self.changed_only else (self.scope_files or ())
+            candidates = sorted(set(raw_candidates))
             for rel in candidates:
+                if not rel:
+                    continue
+                if any(part in ignored_dirs for part in rel.split("/")[:-1]):
+                    continue
                 full = self.repo_root / rel
                 if not full.is_file():
                     continue

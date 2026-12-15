@@ -23,6 +23,7 @@ from harness.core.layer2_static.builtins.secrets_hygiene import (
 )
 from harness.core.schema import (
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -649,6 +650,7 @@ class CommentsSlopCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         begin_check_context(ctx, self.id)

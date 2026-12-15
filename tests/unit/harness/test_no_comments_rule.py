@@ -35,6 +35,7 @@ TURBO_OWNED_GLOBS = (
     "tests/unit/harness/test_task_run_record.py",
     "tests/unit/harness/test_engine_relocation.py",
     "tests/unit/harness/test_no_comments_rule.py",
+    "tests/unit/harness/test_changed_files_scope.py",
 )
 CODE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 

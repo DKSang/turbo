@@ -1,7 +1,7 @@
 import { readdirSync, rmSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
 import { defaultBaselineCacheDir } from "../src/baseline-cache.js";
-import { cachedBaselineGate, fullGate, runGuardrails, type Gate, type GatedRun } from "../src/guardrail.js";
+import { cachedBaselineGate, changedFilesGate, fullGate, runGuardrails, type Gate, type GatedRun } from "../src/guardrail.js";
 import { buildGateFixture, expectSameNewFindings, newFindingKeys, type GateFixture } from "./kit/gate-fixture.js";
 
 const NOQA_MESSAGE = "Blanket `# noqa` without a specific rule code is forbidden.";
@@ -32,6 +32,7 @@ const gatesUnderTest: [string, Gate][] = [
   ["the full gate itself", fullGate],
   ["the cached-baseline gate (cold cache)", coldCachedBaselineGate],
   ["the cached-baseline gate (warm cache)", warmCachedBaselineGate],
+  ["the changed-files gate", changedFilesGate],
 ];
 
 const dropOneFinding = (runs: GatedRun[]): GatedRun[] => {

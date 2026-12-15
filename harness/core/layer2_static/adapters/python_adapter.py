@@ -17,6 +17,7 @@ from harness.core.layer2_static.adapters.base import (
 from harness.core.schema import (
     CheckContext,
     CheckPlugin,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -80,9 +81,10 @@ def _str_list(raw: Any) -> list[str]:
 
 
 def _changed_python_files(ctx: CheckContext, roots: Sequence[str]) -> list[str]:
+    source_files = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
     norm_roots = [normalize_posix_path(r).rstrip("/") for r in roots if r.strip()]
     matched: list[str] = []
-    for rel in ctx.target_files:
+    for rel in source_files:
         if not rel.endswith(".py"):
             continue
         if not (ctx.repo_root / rel).is_file():
@@ -551,6 +553,7 @@ class PythonRuffCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -558,8 +561,9 @@ class PythonRuffCheck:
             return []
 
         paths = _str_list(sec.get("paths")) or ["src", "tests"]
+        scoped = ctx.changed_only or ctx.scope_files is not None
         changed_py: list[str] = []
-        if ctx.changed_only:
+        if scoped:
             changed_py = _changed_python_files(ctx, paths)
             if not changed_py:
                 return []
@@ -579,7 +583,7 @@ class PythonRuffCheck:
                 updated = ["check", *paths]
             elif updated[0] != "check" and not updated[0].startswith("-"):
                 updated = ["check", *updated]
-            if ctx.changed_only:
+            if scoped:
                 updated = _replace_positional_targets(updated, changed_py, _RUFF_FLAGS_WITH_VALUE)
                 if not updated or updated[0] != "check":
                     updated = ["check", *updated]
@@ -603,6 +607,7 @@ class PythonFastTypeCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -657,6 +662,7 @@ class PythonTachCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -696,6 +702,7 @@ class PythonMypyCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -751,6 +758,7 @@ class PythonImportLinterCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -787,6 +795,7 @@ class PythonPytestGateCheck:
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
     fast: bool = False
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)

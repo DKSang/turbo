@@ -15,12 +15,14 @@ from types import ModuleType
 from typing import Iterable, Literal, Sequence
 
 from harness.core.schema import (
+    VALID_FILE_SCOPES,
     VALID_LAYERS,
     VALID_SCOPES,
     CheckContext,
     CheckMode,
     CheckPlugin,
     CheckResult,
+    FileScope,
     Finding,
     HarnessConfig,
     RiskTier,
@@ -42,6 +44,16 @@ class HarnessRunnerError(RuntimeError):
     """Raised when plugin discovery, validation, or execution fails."""
 
 
+def plugin_file_scope(plugin: CheckPlugin) -> FileScope:
+    """Return the declared file_scope of a check plugin, defaulting to repo_wide when omitted."""
+    raw = getattr(plugin, "file_scope", "repo_wide")
+    if raw == "file_scoped":
+        return "file_scoped"
+    if raw == "repo_wide":
+        return "repo_wide"
+    raise HarnessRunnerError(f"Plugin {plugin.id!r} has invalid file_scope: {raw!r}")
+
+
 def _validate_plugin(plugin: object, origin: str) -> CheckPlugin:
     if not isinstance(plugin, CheckPlugin):
         raise HarnessRunnerError(
@@ -56,6 +68,10 @@ def _validate_plugin(plugin: object, origin: str) -> CheckPlugin:
         raise HarnessRunnerError(f"Plugin {plugin.id!r} from {origin} has invalid scope: {plugin.scope!r}")
     if not isinstance(plugin.fast, bool):
         raise HarnessRunnerError(f"Plugin {plugin.id!r} from {origin} must define bool 'fast'")
+    if hasattr(plugin, "file_scope") and getattr(plugin, "file_scope") not in VALID_FILE_SCOPES:
+        raise HarnessRunnerError(
+            f"Plugin {plugin.id!r} from {origin} has invalid file_scope: {getattr(plugin, 'file_scope')!r}"
+        )
     return plugin
 
 
@@ -294,6 +310,7 @@ def run_checks(
     strict: bool = False,
     plugins: Sequence[CheckPlugin] | None = None,
     changed_files: Sequence[str] | None = None,
+    scope_files: Sequence[str] | None = None,
     today: date | None = None,
 ) -> CheckResult:
     """Discover, filter, execute checks, apply waivers, and aggregate CheckResult."""
@@ -307,6 +324,12 @@ def run_checks(
         resolved_changed = get_changed_files(root)
     else:
         resolved_changed = ()
+
+    resolved_scope_files: tuple[str, ...] | None = None
+    if scope_files is not None:
+        resolved_scope_files = tuple(
+            sorted({norm for p in scope_files if (norm := normalize_posix_path(p, root))})
+        )
 
     resolved_tier: RiskTier
     if tier == "auto":
@@ -326,6 +349,23 @@ def run_checks(
         strict=strict,
         changed_files=resolved_changed,
         target_files=target_files,
+        scope_files=None,
+    )
+    scoped_ctx = (
+        CheckContext(
+            repo_root=root,
+            config=config,
+            mode=mode,
+            scope=scope,
+            risk_tier=resolved_tier,
+            changed_only=changed_only,
+            strict=strict,
+            changed_files=resolved_changed,
+            target_files=target_files,
+            scope_files=resolved_scope_files,
+        )
+        if resolved_scope_files is not None
+        else None
     )
 
     available_plugins = (
@@ -344,9 +384,12 @@ def run_checks(
             checks_skipped.append(plugin.id)
             continue
 
+        file_scope = plugin_file_scope(plugin)
+        active_ctx = scoped_ctx if (scoped_ctx is not None and file_scope == "file_scoped") else ctx
+
         checks_run.append(plugin.id)
         try:
-            produced = plugin.run(ctx)
+            produced = plugin.run(active_ctx)
         except Exception as exc:
             raise HarnessRunnerError(f"Check plugin {plugin.id!r} raised {type(exc).__name__}: {exc}") from exc
 

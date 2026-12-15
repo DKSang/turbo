@@ -10,6 +10,7 @@ from pathlib import Path
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
+    FileScope,
     Finding,
     Layer,
     Scope,
@@ -71,6 +72,7 @@ class DocTaxonomyCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "docs"
     fast: bool = True
+    file_scope: FileScope = "repo_wide"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_cfg = ctx.config.layer1_arch.get("doc_taxonomy")
@@ -322,6 +324,7 @@ class WorkspaceQuarantineCheck:
     layer: Layer = "L1_ARCH"
     scope: Scope = "code"
     fast: bool = True
+    file_scope: FileScope = "file_scoped"
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         globs = _quarantine_globs(ctx)
@@ -351,8 +354,11 @@ class WorkspaceQuarantineCheck:
                     )
                 )
 
-        if ctx.changed_only:
-            for rel in sorted(ctx.target_files):
+        if ctx.changed_only or ctx.scope_files is not None:
+            raw_targets = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
+            for rel in sorted(set(raw_targets)):
+                if not rel:
+                    continue
                 parts = rel.split("/")
                 if any(part in _QUARANTINE_IGNORED_DIRS for part in parts[:-1]):
                     continue
