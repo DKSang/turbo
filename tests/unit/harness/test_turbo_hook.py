@@ -509,6 +509,8 @@ class TestShellVariableWriteTargets(SessionCase):
     def test_conditional_and_branching_assignment_evasions_are_denied(self) -> None:
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='false && OUT="docs/out"; mkdir -p "$OUT/x"')
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || OUT="docs/out"; mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || OUT="docs/out" && mkdir -p "$OUT/x"')
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='true || A="docs" && B="$A/out" && mkdir -p "$B/x"')
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='if false; then OUT="docs/out"; fi; mkdir -p "$OUT/x"')
         self.assertDenied(
             "Bash",
@@ -519,6 +521,16 @@ class TestShellVariableWriteTargets(SessionCase):
             "Bash",
             "TURBO.WORKTREE.WRITE_OUTSIDE",
             command=f'OUT="docs/out"; false || OUT="{self.out_dir}"; mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="docs/out"; false || OUT="{self.out_dir}" && mkdir -p "$OUT/x"',
+        )
+        self.assertDenied(
+            "Bash",
+            "TURBO.WORKTREE.WRITE_OUTSIDE",
+            command=f'OUT="{self.out_dir}"; true || OUT="docs/out" && mkdir -p "$OUT/x"',
         )
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='if true; then mkdir -p "$SC/out"; fi')
         self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command='for i in 1; do mkdir -p "$SC/out"; done')

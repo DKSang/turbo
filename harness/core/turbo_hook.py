@@ -962,7 +962,7 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                 expanded, came_from_var = _expand_shell_word(raw_t, cur_env) if expand_vars else ([raw_t], False)
                 yield raw_t, expanded, came_from_var
             if prev_op != "|" and next_op not in ("|", "&"):
-                _apply_shell_assignments(cur_env, raw_words, branch_depth)
+                _apply_shell_assignments(cur_env, raw_words, branch_depth + (1 if prev_op == "||" else 0))
 
         if net_inner_opens > 0:
             for _ in range(net_inner_opens):
