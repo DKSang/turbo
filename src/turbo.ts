@@ -8,6 +8,7 @@ import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "
 import { describeStale, findStale, removeRunLock, writeRunLock, type StaleTask } from "./stale.js";
 import { runTask, taskBranch, type TaskResult } from "./task-runner.js";
 import { appendComment, loadTasks, resolveBlockers, selectReady, type Task } from "./task-source.js";
+import { withWorktreePool } from "./worktree.js";
 
 export interface TurboOptions {
   targetRepo: string;
@@ -78,7 +79,7 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     const startedAt = new Date();
     const start = performance.now();
     try {
-      return await runPlanned(options, out, target, tasks, ready, run, stale);
+      return await withWorktreePool(target.root, () => runPlanned(options, out, target, tasks, ready, run, stale));
     } finally {
       removeRunLock(run);
       writeTurboRunRecord(run, {
