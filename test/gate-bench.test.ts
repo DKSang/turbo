@@ -102,9 +102,25 @@ describe("Seam: replaying the gate on a fixed pair of commits", () => {
     expect(gateTurbo).toMatchObject({ variant: "scripted", runs_ms: [30, 10, 20], median_ms: 20, min_ms: 10, max_ms: 30, new_findings: 0 });
   });
 
-  it("registers the full gate under its name so the CLI can select it", () => {
-    expect(Object.keys(gateVariants)).toEqual(["full"]);
+  it("registers the full and cached-baseline gates under their names so the CLI can select them", () => {
+    expect(Object.keys(gateVariants)).toEqual(["full", "cached-baseline"]);
     expect(gateVariants.full!.name).toBe("full");
+    expect(gateVariants["cached-baseline"]!.name).toBe("cached-baseline");
+  });
+
+  it("replays the cached-baseline variant with the same new findings and leaves the repo clean for warm reruns", async () => {
+    const { repo, base, head } = repoWithBaseAndHead();
+
+    const cold = await benchmarkGate({ repo: repo.root, base, head, runs: 1, variant: gateVariants["cached-baseline"]! });
+    const warm = await benchmarkGate({ repo: repo.root, base, head, runs: 2, variant: gateVariants["cached-baseline"]! });
+
+    const newFindings = Object.fromEntries(warm.measurements.filter((m) => m.phase === "gate").map((m) => [m.layer, m.new_findings]));
+    expect(newFindings).toEqual({ turbo: 1, repo: 2, wall: 3 });
+    expect(cold.measurements[0]).toMatchObject({ variant: "cached-baseline", phase: "baseline", layer: "turbo" });
+    expect(warm.measurements.find((m) => m.phase === "baseline" && m.layer === "wall")!.median_ms).toBeLessThan(
+      cold.measurements.find((m) => m.phase === "baseline" && m.layer === "wall")!.median_ms,
+    );
+    expect(repo.git("status", "--porcelain")).toBe("");
   });
 });
 

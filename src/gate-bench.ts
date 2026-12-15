@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { git, gitWithin } from "./git.js";
-import { gateAgainstBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
+import { gateAgainstBaseline, runCachedLayerBaseline, runGuardrail, runRepoGuardrail, type GateInput, type GuardrailBaseline, type GuardrailLayer, type GuardrailResult } from "./guardrail.js";
+import { ensureExcluded } from "./target-repo.js";
 import { removeWorktree } from "./worktree.js";
 
 export class GateBenchError extends Error {}
@@ -40,10 +41,32 @@ const runBothLayers = (tree: "base" | "head") => async (input: GateInput): Promi
   return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
 };
 
+const excludedBenchRepos = new Set<string>();
+
+const runCachedBaseLayers = async (input: GateInput): Promise<TimedLayer[]> => {
+  const { repoRoot, base } = input;
+  if (!excludedBenchRepos.has(repoRoot)) {
+    await ensureExcluded(repoRoot, [".turbo/"]);
+    excludedBenchRepos.add(repoRoot);
+  }
+  const options = { repoRoot, baseCommit: base.commit };
+  const [turbo, repo] = await Promise.all([
+    timed(() => runCachedLayerBaseline("turbo", base.worktree, options)),
+    timed(() => runCachedLayerBaseline("repo", base.worktree, options)),
+  ]);
+  return [{ layer: "turbo", ms: turbo.ms, result: turbo.value!.result }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value.result }] : [])];
+};
+
 /** What Turbo does today: both layers in parallel, each over the whole tree, for the baseline and for every gate. */
 export const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
 
-export const gateVariants: Record<string, GateVariant> = { [fullGateVariant.name]: fullGateVariant };
+/** Like {@link fullGateVariant}, but reuses the per-base-commit disk baseline cache for each layer. */
+export const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBaseLayers, gate: runBothLayers("head") };
+
+export const gateVariants: Record<string, GateVariant> = {
+  [fullGateVariant.name]: fullGateVariant,
+  [cachedBaselineGateVariant.name]: cachedBaselineGateVariant,
+};
 
 export type MeasuredLayer = GuardrailLayer | "wall";
 

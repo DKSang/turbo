@@ -1,12 +1,38 @@
+import { readdirSync, rmSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
-import { fullGate, runGuardrails, type Gate, type GatedRun } from "../src/guardrail.js";
+import { defaultBaselineCacheDir } from "../src/baseline-cache.js";
+import { cachedBaselineGate, fullGate, runGuardrails, type Gate, type GatedRun } from "../src/guardrail.js";
 import { buildGateFixture, expectSameNewFindings, newFindingKeys, type GateFixture } from "./kit/gate-fixture.js";
 
 const NOQA_MESSAGE = "Blanket `# noqa` without a specific rule code is forbidden.";
 const BROKEN_LINK_MESSAGE = "Broken relative Markdown link target 'target.md' (resolved path does not exist).";
 const NOQA_RULE = "L2.ESC.BLANKET_SUPPRESSION";
 
-const gatesUnderTest: [string, Gate][] = [["the full gate itself", fullGate]];
+const coldCachedBaselineGate: Gate = async (input) => {
+  rmSync(defaultBaselineCacheDir(input.repoRoot), { recursive: true, force: true });
+  return cachedBaselineGate(input);
+};
+
+const warmCachedBaselineGate: Gate = async (input) => {
+  const cacheDir = defaultBaselineCacheDir(input.repoRoot);
+  if (readdirSyncSafe(cacheDir).length === 0) await cachedBaselineGate(input);
+  expect(readdirSyncSafe(cacheDir).length).toBeGreaterThanOrEqual(2);
+  return cachedBaselineGate(input);
+};
+
+const readdirSyncSafe = (dir: string): string[] => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+const gatesUnderTest: [string, Gate][] = [
+  ["the full gate itself", fullGate],
+  ["the cached-baseline gate (cold cache)", coldCachedBaselineGate],
+  ["the cached-baseline gate (warm cache)", warmCachedBaselineGate],
+];
 
 const dropOneFinding = (runs: GatedRun[]): GatedRun[] => {
   const victim = runs.find((r) => r.new_findings.length > 0)!;
