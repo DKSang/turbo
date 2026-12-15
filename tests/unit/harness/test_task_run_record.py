@@ -119,9 +119,10 @@ def full_run_record() -> dict:
         "review": {
             "parsed": True,
             "findings": [
-                {"review": "standards", "severity": "minor", "path": "greeting.py", "line": 3, "message": "naming", "status": "fixed"},
-                {"review": "correctness", "message": "edge case", "status": "open"},
+                {"review": "standards-and-spec", "severity": "nit", "path": "greeting.py", "line": 3, "message": "naming", "status": "fixed"},
+                {"review": "correctness", "severity": "important", "message": "edge case", "status": "open"},
             ],
+            "counts_by_severity": {"important": 1, "pre_existing": 0, "nit": 1},
         },
         "hook_denials": [{"at": "2026-12-12T10:16:00.000Z", "tool": "Write", "rule_id": "HOOK.ENV", "reason": "no .env", "target": ".env"}],
         "fix_rounds": 1,
@@ -183,8 +184,57 @@ class TestTaskRunRecordSchema(unittest.TestCase):
 
     def test_unparsed_review_with_output_tail_validates(self) -> None:
         rec = full_run_record()
-        rec["review"] = {"parsed": False, "findings": [], "output_tail": "no block"}
+        rec["review"] = {
+            "parsed": False,
+            "findings": [],
+            "counts_by_severity": {"important": 0, "pre_existing": 0, "nit": 0},
+            "output_tail": "no block",
+        }
         self.assertEqual(validate_task_run_record(rec), [])
+
+    def test_review_finding_requires_valid_severity_enum(self) -> None:
+        rec = full_run_record()
+        rec["review"] = {
+            "parsed": True,
+            "findings": [
+                {"review": "correctness", "severity": "important", "message": "bug", "status": "open"},
+                {"review": "standards-and-spec", "severity": "pre_existing", "message": "old issue", "status": "open"},
+                {"review": "standards-and-spec", "severity": "nit", "message": "style", "status": "fixed"},
+            ],
+            "counts_by_severity": {"important": 1, "pre_existing": 1, "nit": 1},
+        }
+        self.assertEqual(validate_task_run_record(rec), [])
+
+        missing = copy.deepcopy(rec)
+        del missing["review"]["findings"][0]["severity"]
+        self.assertTrue(
+            any("review.findings[0]" in e and "severity" in e for e in validate_task_run_record(missing))
+        )
+
+        unknown = copy.deepcopy(rec)
+        unknown["review"]["findings"][1]["severity"] = "warning"
+        self.assertTrue(
+            any("review.findings[1].severity" in e and "enum" in e for e in validate_task_run_record(unknown))
+        )
+
+    def test_review_counts_by_severity_must_be_present_valid_and_match_findings(self) -> None:
+        rec = full_run_record()
+        del rec["review"]["counts_by_severity"]
+        self.assertTrue(any("counts_by_severity" in e for e in validate_task_run_record(rec)))
+
+        rec = full_run_record()
+        del rec["review"]["counts_by_severity"]["nit"]
+        self.assertTrue(any("counts_by_severity" in e and "nit" in e for e in validate_task_run_record(rec)))
+
+        rec = full_run_record()
+        rec["review"]["counts_by_severity"]["important"] = -1
+        self.assertTrue(any("counts_by_severity.important" in e and "minimum" in e for e in validate_task_run_record(rec)))
+
+        rec = full_run_record()
+        rec["review"]["counts_by_severity"]["important"] = 2
+        self.assertTrue(
+            any("counts_by_severity.important" in e and "expected 1" in e for e in validate_task_run_record(rec))
+        )
 
     def test_missing_required_field_is_reported(self) -> None:
         for field in ("iterations", "guardrail_runs", "hook_denials", "fix_rounds", "open_items", "outcome", "task", "branch"):

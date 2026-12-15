@@ -39,8 +39,8 @@ describe("the evidence record of a full run", () => {
   it("(Implementer, guardrails, Reviewer, one fix round) validates against the task-run-record schema", async () => {
     const repo = buildTargetRepo([ready]);
     const findings = [
-      { review: "standards-and-spec", severity: "warning", path: "bad.py", line: 1, message: "naming", status: "fixed" },
-      { review: "correctness", message: "edge case left for a human", status: "open" },
+      { review: "standards-and-spec", severity: "nit", path: "bad.py", line: 1, message: "naming", status: "fixed" },
+      { review: "correctness", severity: "important", message: "edge case left for a human", status: "open" },
     ];
 
     const r = await turbo(repo, ({ index }) => (index === 0 ? { writes: BAD, commitMessage: "first try" } : { writes: FIXED, commitMessage: "fix findings" }), { text: FINDINGS(findings) });
@@ -51,6 +51,7 @@ describe("the evidence record of a full run", () => {
     expect(record.iterations.map((i: { role: string }) => i.role)).toEqual(["implementer", "implementer", "reviewer"]);
     expect(record.guardrail_runs.map((g: { status: string; after: string }) => `${g.after}:${g.status}`)).toEqual(["implementer:fail", "fix:pass"]);
     expect(record.review.findings).toHaveLength(2);
+    expect(record.review.counts_by_severity).toEqual({ important: 1, pre_existing: 0, nit: 1 });
     const v = validate(recordFiles(repo)[0]!);
     expect(v.out).toContain("OK");
     expect(v.status).toBe(0);
@@ -75,7 +76,7 @@ describe("the evidence record of a full run", () => {
 describe("the final commit of a handoff branch", () => {
   it("is an empty commit by Turbo whose message carries task, outcome, fix rounds, layers passed and open items", async () => {
     const repo = buildTargetRepo([ready]);
-    const findings = [{ review: "correctness", path: "greeting.txt", message: "edge case left for a human", status: "open" }];
+    const findings = [{ review: "correctness", severity: "important", path: "greeting.txt", message: "edge case left for a human", status: "open" }];
 
     await turbo(repo, ({ index }) => (index === 0 ? { writes: BAD, commitMessage: "first try" } : { writes: FIXED, commitMessage: "fix findings" }), { text: FINDINGS(findings) });
 
@@ -102,6 +103,8 @@ describe("the final commit of a handoff branch", () => {
     await turbo(repo, { writes: GOOD }, { text: FINDINGS([]) });
 
     expect(repo.git("log", "-1", "--format=%B", BRANCH)).toContain("Open items: none");
+    expect(readRecord(repo).review.counts_by_severity).toEqual({ important: 0, pre_existing: 0, nit: 0 });
+    expect(validate(recordFiles(repo)[0]!).status).toBe(0);
   });
 
   it("is not added to a branch that goes to ready-for-human", async () => {

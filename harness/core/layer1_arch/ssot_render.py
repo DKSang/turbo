@@ -593,10 +593,15 @@ def validate_task_run_record(
 ) -> list[str]:
     """Validate one Turbo task run record against task-run-record.schema.json (same stdlib validator as entries)."""
     active_schema = load_task_run_schema() if schema is None else schema
-    return _validate_node(record, active_schema, "$") + _phase_sum_errors(record)
+    return (
+        _validate_node(record, active_schema, "$")
+        + _phase_sum_errors(record)
+        + _review_severity_count_errors(record)
+    )
 
 
 PHASE_SUM_TOLERANCE_MS = 1000
+REVIEW_SEVERITIES = ("important", "pre_existing", "nit")
 
 
 def _phase_sum_errors(record: Any) -> list[str]:
@@ -612,6 +617,31 @@ def _phase_sum_errors(record: Any) -> list[str]:
     if abs(total - cycle) > PHASE_SUM_TOLERANCE_MS:
         return [f"$.timing: phase durations sum to {total} ms, more than {PHASE_SUM_TOLERANCE_MS} ms from cycle_time_ms {cycle}"]
     return []
+
+
+def _review_severity_count_errors(record: Any) -> list[str]:
+    review = record.get("review") if isinstance(record, Mapping) else None
+    findings = review.get("findings") if isinstance(review, Mapping) else None
+    counts = review.get("counts_by_severity") if isinstance(review, Mapping) else None
+    if not isinstance(findings, list) or not isinstance(counts, Mapping):
+        return []
+    if not all(_is_int(counts.get(sev)) for sev in REVIEW_SEVERITIES):
+        return []
+    actual = {sev: 0 for sev in REVIEW_SEVERITIES}
+    for finding in findings:
+        if not isinstance(finding, Mapping):
+            return []
+        sev = finding.get("severity")
+        if sev not in actual:
+            return []
+        actual[sev] += 1
+    errors: list[str] = []
+    for sev in REVIEW_SEVERITIES:
+        if counts[sev] != actual[sev]:
+            errors.append(
+                f"$.review.counts_by_severity.{sev}: expected {actual[sev]} from findings, got {counts[sev]}"
+            )
+    return errors
 
 
 def _should_skip_entry_file(rel_path: str) -> bool:
