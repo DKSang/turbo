@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileSafe } from "./evidence.js";
-import { pythonExe, turboRoot } from "./guardrail.js";
+import { pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -214,7 +214,7 @@ export async function installSafetyHooks(o: InstallOptions): Promise<SafetySessi
 }
 
 /** Build per-session `agy --settings` JSON from the compiled session policy for defense-in-depth. */
-export function buildAntigravitySettings(policyPath: string, worktreePath: string, repoRoot?: string): AntigravitySettings {
+export function buildAntigravitySettings(policyPath: string, worktreePath: string, repoRoot?: string, runDir?: string): AntigravitySettings {
   const policy = loadCompiledPolicySync(policyPath);
   const deny = new Set<string>();
   for (const glob of policy.deny_read_write_globs ?? []) {
@@ -230,16 +230,24 @@ export function buildAntigravitySettings(policyPath: string, worktreePath: strin
   for (const ident of policy.customer_workspaces ?? []) {
     deny.add(`command(regex:(?i).*${escapeRegex(ident)}.*)`);
   }
-  const allow: string[] = [];
+  const allow = new Set<string>();
   if (isLinkedGitWorktreeSync(worktreePath)) {
     const commonGitDir = resolveCommonGitDirSync(worktreePath, repoRoot);
-    if (commonGitDir) allow.push(`write_file(${commonGitDir})`);
+    if (commonGitDir) allow.add(`write_file(${commonGitDir})`);
+    allow.add(`read_file(${turboRoot()})`);
+    if (runDir) allow.add(`read_file(${runDir})`);
+    if (repoRoot) {
+      const repoConfig = repoGuardrailConfig(repoRoot);
+      if (repoConfig) allow.add(`read_file(${repoConfig})`);
+      const repoHarnessDir = path.join(repoRoot, "harness");
+      if (existsSync(repoHarnessDir)) allow.add(`read_file(${repoHarnessDir})`);
+    }
   }
   return {
     agentMode: "auto",
     allowNonWorkspaceAccess: false,
     permissions: {
-      ...(allow.length > 0 ? { allow } : {}),
+      ...(allow.size > 0 ? { allow: [...allow] } : {}),
       deny: [...deny],
     },
   };
@@ -290,7 +298,7 @@ export function stageAntigravitySession(session: SafetySession): StagedAntigravi
   };
   writeFileSync(hooksPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
 
-  const settings = buildAntigravitySettings(session.policyPath, worktreePath, session.repoRoot);
+  const settings = buildAntigravitySettings(session.policyPath, worktreePath, session.repoRoot, session.runDir);
   const settingsDir = path.dirname(session.policyPath);
   mkdirSync(settingsDir, { recursive: true });
   const baseName = session.taskId ? fileSafe(session.taskId) : path.basename(session.policyPath, ".policy.json");

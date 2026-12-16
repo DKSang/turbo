@@ -7,6 +7,7 @@ import { agentsFor, antigravityAgents, antigravityCli, providerFor } from "../sr
 import { DEFAULT_AGY_IMPLEMENTER_MODEL, DEFAULT_AGY_REVIEWER_MODEL } from "../src/agy-adapter.js";
 import { runCli } from "../src/cli.js";
 import { handoffSummary, type TaskRunRecord } from "../src/evidence.js";
+import { turboRoot } from "../src/guardrail.js";
 import { cleanupAntigravityHooks, installSafetyHooks, stageAntigravitySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { tapUsage } from "../src/usage.js";
@@ -221,7 +222,14 @@ describe("Antigravity hook staging and cleanup", () => {
       });
       const staged = stageAntigravitySession(session);
       expect(staged.settings.allowNonWorkspaceAccess).toBe(false);
-      expect(staged.settings.permissions.allow).toEqual([`write_file(${path.join(repo.root, ".git")})`]);
+      expect(staged.settings.permissions.allow).toEqual(
+        expect.arrayContaining([
+          `write_file(${path.join(repo.root, ".git")})`,
+          `read_file(${turboRoot()})`,
+          `read_file(${runDir})`,
+          `read_file(${path.join(repo.root, "harness.yaml")})`,
+        ]),
+      );
       expect(staged.settings.permissions.deny).toContain("read_file(.env)");
       expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
       cleanupAntigravityHooks(wtRoot);
@@ -330,7 +338,13 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
     );
     expect(calls[0].settingsContent.agentMode).toBe("auto");
     expect(calls[0].settingsContent.allowNonWorkspaceAccess).toBe(false);
-    expect(calls[0].settingsContent.permissions.allow).toEqual([`write_file(${path.join(repo.root, ".git")})`]);
+    expect(calls[0].settingsContent.permissions.allow).toEqual(
+      expect.arrayContaining([
+        `write_file(${path.join(repo.root, ".git")})`,
+        `read_file(${turboRoot()})`,
+        `read_file(${path.join(repo.root, "harness.yaml")})`,
+      ]),
+    );
     expect(calls[0].message.message.content).toContain('Second line with "quotes" and 100% of %PATH%.');
     expect(calls[1].argv).toEqual(expect.arrayContaining(["--model", DEFAULT_AGY_REVIEWER_MODEL]));
 

@@ -1,12 +1,30 @@
 import { agentsFor, type AgentBackend } from "./agents.js";
+import { runSelfCheck } from "./self-check.js";
 import { runTurbo, type TurboOptions } from "./turbo.js";
 
-const USAGE = "usage: npm run turbo -- [--agent claude|agy] [--agy-bin <path>] <target-repo-path>";
+const USAGE =
+  "usage: npm run turbo -- [--agent claude|agy] [--agy-bin <path>] <target-repo-path>\n" +
+  "   or: node dist/src/bin.js self-check --spec <self-check-spec.json>";
 
 interface ParsedCliArgs {
   target: string;
   agent: AgentBackend;
   agyBin?: string;
+}
+
+function parseSelfCheckSpecArg(argv: string[]): string | undefined {
+  let specPath: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--spec" || arg.startsWith("--spec=")) {
+      const value = arg === "--spec" ? argv[++i] : arg.slice("--spec=".length);
+      if (!value || specPath !== undefined) return undefined;
+      specPath = value;
+      continue;
+    }
+    return undefined;
+  }
+  return specPath;
 }
 
 function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
@@ -36,9 +54,17 @@ function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
   return { target: positional[0]!, agent, ...(agyBin ? { agyBin } : {}) };
 }
 
-/** `turbo [--agent claude|agy] [--agy-bin <path>] <target-repo-path>`: returns the process exit code. */
+/** `turbo [--agent claude|agy] [--agy-bin <path>] <target-repo-path>` or `self-check --spec <path>`: returns the process exit code. */
 export async function runCli(argv: string[], options: Omit<TurboOptions, "targetRepo"> = {}): Promise<number> {
   const out = options.out ?? ((l: string) => console.log(l));
+  if (argv[0] === "self-check") {
+    const specPath = parseSelfCheckSpecArg(argv.slice(1));
+    if (!specPath) {
+      out(USAGE);
+      return 2;
+    }
+    return (await runSelfCheck(specPath, { out })).exitCode;
+  }
   const parsed = parseCliArgs(argv);
   if (!parsed) {
     out(USAGE);

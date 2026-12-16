@@ -38,6 +38,8 @@ from harness.core.schema import (
     Scope,
     match_glob,
     normalize_posix_path,
+    strip_win_long_path,
+    win_long_path,
 )
 
 ENGINE_ROOT = Path(__file__).resolve().parents[4]
@@ -190,8 +192,8 @@ def _collect_python_files(
                     seen.add(resolved)
                     collected.append(str(resolved))
             continue
-        for dirpath, dirnames, filenames in os.walk(resolved):
-            base = Path(dirpath)
+        for dirpath, dirnames, filenames in os.walk(win_long_path(resolved, force=True)):
+            base = Path(strip_win_long_path(dirpath))
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
                 if dname in _VULTURE_IGNORED_DIRS:
@@ -372,17 +374,8 @@ class DeadCodeKnipCheck:
         return cap_findings(parsed, max_per_rule=adapter.max_per_rule)
 
 
-def _win_long_path(path_str: str) -> str:
-    if os.name != "nt" or path_str.startswith("\\\\?\\") or len(path_str) < 248:
-        return path_str
-    resolved = os.path.abspath(path_str)
-    if resolved.startswith("\\\\"):
-        return f"\\\\?\\UNC\\{resolved[2:]}"
-    return f"\\\\?\\{resolved}"
-
-
 def _read_python_source(path_str: str) -> str:
-    target = _win_long_path(path_str)
+    target = win_long_path(path_str)
     try:
         with tokenize.open(target) as handle:
             return handle.read()

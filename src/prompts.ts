@@ -3,12 +3,20 @@ import type { GatedRun } from "./guardrail.js";
 import { FINDINGS_CLOSE, FINDINGS_OPEN } from "./review.js";
 import type { Task } from "./task-source.js";
 
+function selfCheckRuleLines(selfCheckCommand?: string): string[] {
+  if (!selfCheckCommand) return [];
+  return [
+    "- Before committing and finishing, run this read-only guardrail self-check command and fix every new finding it reports (ignore pre-existing repo findings; the final gate still runs after you finish):",
+    `  ${selfCheckCommand}`,
+  ];
+}
+
 /**
  * Implementer prompt. Built in TypeScript as a literal string: no template placeholders and no shell
  * expressions, so nothing depends on POSIX shell features (ADR 0001). The task text is read on the host
  * because `.scratch/` is not in the worktree.
  */
-export function implementerPrompt(task: Task): string {
+export function implementerPrompt(task: Task, selfCheckCommand?: string): string {
   return [
     "You are the Implementer for one task in this repository. Work on this task only.",
     "",
@@ -18,6 +26,7 @@ export function implementerPrompt(task: Task): string {
     "- Commit all of your work to the current branch. Do not switch branches, push, or open a pull request.",
     "- Do not look for or edit the task file or any `.scratch/` folder; the task is given below in full.",
     "- Do not call MCP tools; use local files, shell commands, and web search.",
+    ...selfCheckRuleLines(selfCheckCommand),
     `- When the task is complete and committed, end your final message with ${COMPLETION_SIGNAL}`,
     "",
     `Task: ${task.title}`,
@@ -34,7 +43,7 @@ export function implementerPrompt(task: Task): string {
  * were there before the task are not mentioned. Plain text only (no shell expressions), like the
  * implementer prompt.
  */
-export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRounds: number): string {
+export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRounds: number, selfCheckCommand?: string): string {
   const blocks = results
     .filter((r) => r.status !== "error" && r.new_errors > 0)
     .map((r) => {
@@ -56,6 +65,7 @@ export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRou
     "- Commit all of your fixes to the current branch. Do not switch branches, push, or open a pull request.",
     "- Do not look for or edit the task file or any `.scratch/` folder; the task is given below in full.",
     "- Do not call MCP tools; use local files, shell commands, and web search.",
+    ...selfCheckRuleLines(selfCheckCommand),
     `- When the findings are fixed and committed, end your final message with ${COMPLETION_SIGNAL}`,
     "",
     "----- GUARDRAIL FINDINGS -----",
@@ -75,7 +85,7 @@ export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRou
  * review, then the correctness review with fixing, commits its fixes, and reports its findings in a parseable block.
  * Plain text only (no shell expressions), like the other prompts.
  */
-export function reviewerPrompt(task: Task, baseBranch: string): string {
+export function reviewerPrompt(task: Task, baseBranch: string, selfCheckCommand?: string): string {
   return [
     "You are the Reviewer for one task in this repository. A different agent implemented the task and its work is committed on the current branch. You review that work; you are not the one who wrote it.",
     "",
@@ -91,6 +101,7 @@ export function reviewerPrompt(task: Task, baseBranch: string): string {
     "- Do not add code comments; express intent through names, types and tests (tool directives and doc comments on exported API excepted).",
     "- Do not call MCP tools; use local files, shell commands, and web search.",
     "- Perform the standards, spec, and correctness reviews directly in this session without spawning subagents (do not call invoke_subagent) and without scanning user home or AppData folders for tools.",
+    ...selfCheckRuleLines(selfCheckCommand),
     `- Before your final message, write one block listing every finding of both reviews, starting with the line ${FINDINGS_OPEN} and ending with the line ${FINDINGS_CLOSE}. Between them put only JSON of this shape: {"findings": [{"review": "standards-and-spec", "severity": "important", "path": "src/example.ts", "line": 12, "message": "what is wrong", "status": "fixed"}]}. The review field is "standards-and-spec" or "correctness". The severity field is required on every finding and must be "important", "pre_existing", or "nit". The status field is "fixed" when you fixed and committed it, or "open" when you left it for a human. Use an empty findings list when there are none.`,
     `- End your final message with ${COMPLETION_SIGNAL}`,
     "",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -277,6 +279,26 @@ class TestMarkdownLinksBuiltin(unittest.TestCase):
                 ],
                 [(f.rule_id, f.line, f.message) for f in res.findings],
             )
+
+    def test_reads_long_windows_paths_consistently_without_dropping_findings(self) -> None:
+        tmp = tempfile.mkdtemp()
+        try:
+            root = Path(tmp)
+            _write(root, "harness.yaml", _links_harness_yaml())
+            deep_dir = root / "docs" / ("a" * 80) / ("b" * 80) / ("c" * 80)
+            deep_md = deep_dir / "parity-stage1-report.md"
+            fs_dir = f"\\\\?\\{os.path.abspath(str(deep_dir))}" if os.name == "nt" else str(deep_dir)
+            fs_file = f"\\\\?\\{os.path.abspath(str(deep_md))}" if os.name == "nt" else str(deep_md)
+            os.makedirs(fs_dir, exist_ok=True)
+            with open(fs_file, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("# Report\n\nSee F:\\130-impl-notes\\parity\\ for logs.\n")
+
+            cfg = load_config(root)
+            res = run_checks(root, cfg, mode="full", scope="docs", tier=2, plugins=[MarkdownLinksCheck()])
+            self.assertEqual([(f.rule_id, f.line) for f in res.findings], [("DOC-LINK-004", 3)])
+        finally:
+            rm_target = f"\\\\?\\{os.path.abspath(tmp)}" if os.name == "nt" else tmp
+            shutil.rmtree(rm_target, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from harness.core.schema import (
     Severity,
     match_glob,
     normalize_posix_path,
+    read_text_safe,
 )
 
 StatusKind = Literal["current", "superseded", "doubtful", "unknown", "invalid"]
@@ -818,7 +819,7 @@ def _load_registry_and_check_registers(
         reg_file = ctx.repo_root / rel_reg
         if not reg_file.is_file():
             continue
-        text = reg_file.read_text(encoding="utf-8", errors="replace")
+        text = read_text_safe(reg_file)
         parsed = parse_markdown(text, rel_reg)
         parsed_registers[rel_reg] = parsed
         emit_for_reg = target_set is None or rel_reg in target_set
@@ -1006,7 +1007,7 @@ def _load_registry_and_check_registers(
             full_path = ctx.repo_root / rule.path
             if not full_path.is_file():
                 continue
-            cur_parsed = parse_markdown(full_path.read_text(encoding="utf-8", errors="replace"), rule.path)
+            cur_parsed = parse_markdown(read_text_safe(full_path), rule.path)
             parsed_registers[rule.path] = cur_parsed
         findings.extend(_check_append_only_diff(ctx.repo_root, rule, cur_parsed))
 
@@ -1146,7 +1147,7 @@ def _load_and_validate_yaml_entry(
 ) -> tuple[RegisterEntry | None, list[Finding]]:
     findings: list[Finding] = []
     try:
-        raw_data = parse_yaml_stdlib(file_path.read_text(encoding="utf-8-sig"))
+        raw_data = parse_yaml_stdlib(read_text_safe(file_path, encoding="utf-8-sig"))
     except ConfigError as exc:
         return None, [
             Finding(
@@ -2161,7 +2162,7 @@ class DocEvidenceCheck:
             is_register = rel_path in register_path_set
             parsed = parsed_registers.get(rel_path)
             if parsed is None:
-                text = doc_file.read_text(encoding="utf-8", errors="replace")
+                text = read_text_safe(doc_file)
                 parsed = parse_markdown(text, rel_path)
 
             if not is_register:

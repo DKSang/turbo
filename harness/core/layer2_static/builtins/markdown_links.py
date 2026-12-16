@@ -20,6 +20,11 @@ from harness.core.schema import (
     Scope,
     match_glob,
     normalize_posix_path,
+    path_exists_safe,
+    path_is_file_safe,
+    read_text_safe,
+    strip_win_long_path,
+    win_long_path,
 )
 
 _DEFAULT_ROOTS: tuple[str, ...] = ("docs", "README.md")
@@ -354,9 +359,9 @@ def _collect_markdown_files(ctx: CheckContext, cfg: MarkdownLinksConfig) -> list
                     seen.add(rel)
                     collected.append(candidate)
         elif candidate.is_dir():
-            for dirpath, dirnames, filenames in os.walk(candidate):
+            for dirpath, dirnames, filenames in os.walk(win_long_path(candidate, force=True)):
                 dirnames[:] = sorted(d for d in dirnames if d not in DEFAULT_IGNORED_DIRS)
-                base = Path(dirpath)
+                base = Path(strip_win_long_path(dirpath))
                 for fname in sorted(filenames):
                     if not fname.lower().endswith(".md"):
                         continue
@@ -402,7 +407,7 @@ def _get_anchors_cached(
         anchors = extract_heading_anchors(preloaded_lines)
     else:
         try:
-            lines = _split_lines(path.read_text(encoding="utf-8", errors="replace"))
+            lines = _split_lines(read_text_safe(path))
         except OSError:
             anchors = set()
         else:
@@ -417,7 +422,7 @@ def _get_line_count_cached(path: Path, cache: dict[str, int]) -> int:
     if cached is not None:
         return cached
     try:
-        count = len(_split_lines(path.read_text(encoding="utf-8", errors="replace")))
+        count = len(_split_lines(read_text_safe(path)))
     except OSError:
         count = 0
     cache[key] = count
@@ -443,7 +448,7 @@ class MarkdownLinksCheck:
         for md_file in md_files:
             rel_path = normalize_posix_path(md_file, ctx.repo_root)
             try:
-                raw_text = md_file.read_text(encoding="utf-8", errors="replace")
+                raw_text = read_text_safe(md_file)
             except OSError:
                 continue
             lines = _split_lines(raw_text)
@@ -531,7 +536,7 @@ class MarkdownLinksCheck:
                         else:
                             target_fs = Path(os.path.normpath(str(md_file.parent / decoded_path)))
 
-                        if not target_fs.exists():
+                        if not path_exists_safe(target_fs):
                             findings.append(
                                 Finding(
                                     rule_id="DOC-LINK-001",
@@ -552,7 +557,7 @@ class MarkdownLinksCheck:
                             )
                             continue
 
-                        if decoded_anchor and target_fs.is_file() and target_fs.suffix.lower() == ".md":
+                        if decoded_anchor and path_is_file_safe(target_fs) and target_fs.suffix.lower() == ".md":
                             target_anchors = _get_anchors_cached(target_fs, anchors_cache)
                             if decoded_anchor.lower() not in target_anchors:
                                 target_rel = normalize_posix_path(target_fs, ctx.repo_root)
@@ -601,7 +606,7 @@ class MarkdownLinksCheck:
                         if not clean_rel:
                             continue
                         target_fs = ctx.repo_root / clean_rel
-                        if not target_fs.exists():
+                        if not path_exists_safe(target_fs):
                             findings.append(
                                 Finding(
                                     rule_id="DOC-LINK-003",

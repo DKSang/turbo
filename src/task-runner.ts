@@ -21,6 +21,7 @@ import { createPhaseTimer, type PhaseTimer } from "./timing.js";
 import { tapUsage } from "./usage.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
 import { openReviewItems, parseReview } from "./review.js";
+import { formatSelfCheckCommand, writeSelfCheckSpec } from "./self-check.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
 export interface TaskRunContext {
@@ -68,6 +69,7 @@ interface Build {
   record: TaskRunRecord;
   baselines: GuardrailBaseline[];
   baseCommit?: string;
+  selfCheckCommand: string;
   timer: PhaseTimer;
 }
 
@@ -104,7 +106,7 @@ async function iterate(b: Build, role: Role, prompt: string, fixRound?: number):
 }
 
 async function review(b: Build): Promise<{ problem?: string; commits: number }> {
-  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch));
+  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand));
   b.record.review = parseReview(stdout);
   b.record.open_items.push(
     ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
@@ -133,7 +135,7 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
     if (engineErrored) return describeGuardrails(results);
     if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
     const round = ++b.record.fix_rounds;
-    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS), round);
+    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand), round);
     if (problem) return problem;
     results = await gate("fix");
   }
@@ -185,8 +187,16 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       );
       record.guardrail_baseline = baselines.map(baselineRecord);
       session = await timer.measure({ phase: "safety_hooks" }, () => installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id }));
-      const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, timer };
-      const { problem, commits } = await implement(build, implementerPrompt(task));
+      const selfCheckSpecPath = writeSelfCheckSpec(ctx.run.dir, task.id, {
+        schema_version: 1,
+        repoRoot: ctx.repoRoot,
+        worktreePath: sandbox.worktreePath,
+        ...(baseCommit ? { baseCommit } : {}),
+        baselines,
+      });
+      const selfCheckCommand = formatSelfCheckCommand(selfCheckSpecPath);
+      const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, selfCheckCommand, timer };
+      const { problem, commits } = await implement(build, implementerPrompt(task, selfCheckCommand));
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");

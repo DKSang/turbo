@@ -1,4 +1,6 @@
-import { readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { defaultBaselineCacheDir } from "../src/baseline-cache.js";
 import {
@@ -13,6 +15,7 @@ import {
   type Gate,
   type GatedRun,
 } from "../src/guardrail.js";
+import { runSelfCheck, writeSelfCheckSpec } from "../src/self-check.js";
 import { buildGateFixture, expectSameNewFindings, newFindingKeys, type GateFixture } from "./kit/gate-fixture.js";
 
 const NOQA_MESSAGE = "Blanket `# noqa` without a specific rule code is forbidden.";
@@ -46,6 +49,24 @@ const baseRulesOnceChangedFilesGate: Gate = async ({ repoRoot, base, head }) => 
   return gateAgainstBaseline(await runGuardrailsOnce(head.worktree, { repoRoot, files }), baselines);
 };
 
+const selfCheckGate: Gate = async ({ repoRoot, base, head }) => {
+  const ran_at = new Date().toISOString();
+  const baselines = (await runGuardrailsOnce(base.worktree, { repoRoot })).map((result) => ({ result, ran_at }));
+  const runDir = mkdtempSync(path.join(tmpdir(), "turbo-self-check-diff-"));
+  try {
+    const specPath = writeSelfCheckSpec(runDir, "diff/01-check", {
+      schema_version: 1,
+      repoRoot,
+      worktreePath: head.worktree,
+      baseCommit: base.commit,
+      baselines,
+    });
+    return (await runSelfCheck(specPath, { out: () => {} })).results;
+  } finally {
+    rmSync(runDir, { recursive: true, force: true });
+  }
+};
+
 const gatesUnderTest: [string, Gate][] = [
   ["the full gate itself", fullGate],
   ["the cached-baseline gate (cold cache)", coldCachedBaselineGate],
@@ -53,6 +74,7 @@ const gatesUnderTest: [string, Gate][] = [
   ["the changed-files gate", changedFilesGate],
   ["the base-rules-once gate", baseRulesOnceGate],
   ["the base-rules-once + changed-files gate", baseRulesOnceChangedFilesGate],
+  ["the read-only self-check command", selfCheckGate],
 ];
 
 const dropOneFinding = (runs: GatedRun[]): GatedRun[] => {

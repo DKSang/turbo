@@ -948,3 +948,41 @@ def render_result(
     if fmt == "sarif":
         return render_sarif(result)
     raise SchemaValidationError(f"Unsupported output format: {fmt!r}")
+
+
+def win_long_path(path: Path | str, *, force: bool = False) -> str:
+    """Return a Windows extended-length path when needed so paths >= 248 chars remain readable."""
+    raw = str(path)
+    if os.name != "nt" or raw.startswith("\\\\?\\") or (not force and len(raw) < 248):
+        return raw
+    resolved = os.path.abspath(raw)
+    if resolved.startswith("\\\\"):
+        return f"\\\\?\\UNC\\{resolved[2:]}"
+    return f"\\\\?\\{resolved}"
+
+
+def strip_win_long_path(path_str: str) -> str:
+    """Remove a Windows extended-length prefix so relative path calculations stay portable."""
+    if os.name != "nt":
+        return path_str
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def read_text_safe(path: Path | str, *, encoding: str = "utf-8", errors: str = "replace") -> str:
+    """Read UTF-8 text from a file, transparently handling Windows long paths."""
+    with open(win_long_path(path), encoding=encoding, errors=errors) as handle:
+        return handle.read()
+
+
+def path_exists_safe(path: Path | str) -> bool:
+    """Return True when path exists on disk, transparently handling Windows long paths."""
+    return os.path.exists(win_long_path(path))
+
+
+def path_is_file_safe(path: Path | str) -> bool:
+    """Return True when path is an existing regular file, transparently handling Windows long paths."""
+    return os.path.isfile(win_long_path(path))

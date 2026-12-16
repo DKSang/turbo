@@ -408,6 +408,37 @@ export async function changedFilesBetween(repoRoot: string, baseCommit: string, 
   return diff.stdout.split("\0").filter((p) => p.length > 0);
 }
 
+/**
+ * Repo-relative POSIX paths added or modified relative to `baseCommit` including committed, staged, unstaged,
+ * and untracked non-ignored files in the working tree. Matches {@link changedFilesBetween} on a clean tree.
+ */
+export async function changedFilesInWorkingTree(worktreePath: string, baseCommit?: string): Promise<string[] | undefined> {
+  const files = new Set<string>();
+  if (baseCommit) {
+    const committed = await changedFilesBetween(worktreePath, baseCommit, "HEAD");
+    if (committed === undefined) return undefined;
+    for (const file of committed) files.add(file);
+  }
+  const status = await git(worktreePath, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall");
+  if (status.exitCode !== 0) return undefined;
+  const entries = status.stdout.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.length < 4) continue;
+    const x = entry[0]!;
+    const y = entry[1]!;
+    const filePath = entry.slice(3).replaceAll("\\", "/");
+    if (x === "R" || x === "C") i++;
+    if (!filePath) continue;
+    if (y === "D" || (x === "D" && y === " ")) {
+      files.delete(filePath);
+      continue;
+    }
+    files.add(filePath);
+  }
+  return [...files].sort();
+}
+
 /** Like {@link fullGate}, but scopes file-scoped checks on head to files changed since `base.commit` while repo-wide checks still scan the whole tree. */
 export const changedFilesGate: Gate = async ({ repoRoot, base, head }) => {
   const baselines = await runBaseline(base.worktree, { repoRoot });
