@@ -6,13 +6,16 @@ import fnmatch
 import os
 import re
 from pathlib import Path
+from typing import Any, Mapping
 
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     match_glob,
     normalize_posix_path,
@@ -49,16 +52,26 @@ def _matches_quarantine_glob(rel: str, fname: str, pat: str) -> bool:
     return fnmatch.fnmatch(fname, pat)
 
 
-def _quarantine_globs(ctx: CheckContext) -> tuple[str, ...]:
-    secrets_cfg = ctx.config.layer2_static.get("secrets_hygiene")
+def _quarantine_globs_for_config(config: HarnessConfig) -> tuple[str, ...]:
+    secrets_cfg = config.layer2_static.get("secrets_hygiene")
     extra: tuple[str, ...] = ()
-    if isinstance(secrets_cfg, dict):
+    if isinstance(secrets_cfg, Mapping):
         extra = _as_str_tuple(secrets_cfg.get("forbid_temp_globs"))
     seen: list[str] = list(_DEFAULT_QUARANTINE_GLOBS)
     for pat in extra:
         if pat not in seen:
             seen.append(pat)
     return tuple(seen)
+
+
+def _has_invalid_regex(raw_pattern: object) -> bool:
+    if not isinstance(raw_pattern, str) or not raw_pattern.strip():
+        return False
+    try:
+        re.compile(raw_pattern)
+    except re.error:
+        return True
+    return False
 
 
 def _is_asset_nested(parts_under_subdir: tuple[str, ...]) -> bool:
@@ -73,6 +86,17 @@ class DocTaxonomyCheck:
     scope: Scope = "docs"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        raw_cfg = config.layer1_arch.get("doc_taxonomy")
+        if not isinstance(raw_cfg, Mapping) or not raw_cfg:
+            return {}
+        return {
+            "doc_taxonomy": raw_cfg,
+            "source_path": (config.source_path or "harness.yaml")
+            if _has_invalid_regex(raw_cfg.get("filename_pattern"))
+            else "",
+        }
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_cfg = ctx.config.layer1_arch.get("doc_taxonomy")
@@ -326,8 +350,16 @@ class WorkspaceQuarantineCheck:
     fast: bool = True
     file_scope: FileScope = "file_scoped"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        doc_cfg = config.layer1_arch.get("doc_taxonomy")
+        doc_forbid = doc_cfg.get("forbid_committed_globs") if isinstance(doc_cfg, Mapping) and doc_cfg else None
+        return {
+            "quarantine_globs": list(_quarantine_globs_for_config(config)),
+            "doc_forbid": doc_forbid,
+        }
+
     def run(self, ctx: CheckContext) -> list[Finding]:
-        globs = _quarantine_globs(ctx)
+        globs = _quarantine_globs_for_config(ctx.config)
         doc_forbid = _doc_all_forbid_globs(ctx)
         findings: list[Finding] = []
 

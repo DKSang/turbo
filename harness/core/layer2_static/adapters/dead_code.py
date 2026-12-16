@@ -22,6 +22,7 @@ from harness.core.layer2_static.adapters.base import (
     ToolAdapter,
     ToolCommand,
     cap_findings,
+    enabled_layer2_section,
     ensure_flag,
     execution_error_finding,
     resolve_configured_command,
@@ -34,7 +35,9 @@ from harness.core.schema import (
     CheckPlugin,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     match_glob,
     normalize_posix_path,
@@ -96,14 +99,18 @@ def _diff_touches_relevant(ctx: CheckContext, predicate: Any) -> bool:
     return any(predicate(p) for p in (*ctx.diff_files, *ctx.diff_deleted))
 
 
-def _dead_code_tool_section(ctx: CheckContext, tool_key: str) -> dict[str, Any] | None:
-    raw = ctx.config.layer2_static.get("dead_code")
-    if not isinstance(raw, Mapping) or raw.get("enabled") is False:
+def _dead_code_tool_section_from_config(config: HarnessConfig, tool_key: str) -> dict[str, Any] | None:
+    raw = enabled_layer2_section(config, "dead_code")
+    if not isinstance(raw, Mapping):
         return None
     tool = raw.get(tool_key)
     if not isinstance(tool, Mapping) or tool.get("enabled") is not True:
         return None
     return dict(tool)
+
+
+def _dead_code_tool_section(ctx: CheckContext, tool_key: str) -> dict[str, Any] | None:
+    return _dead_code_tool_section_from_config(ctx.config, tool_key)
 
 
 def _str_list(raw: Any) -> list[str]:
@@ -330,11 +337,17 @@ class DeadCodeKnipCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return _dead_code_tool_section_from_config(config, "knip")
+
+    def is_diff_relevant(self, ctx: CheckContext) -> bool:
+        return _diff_touches_relevant(ctx, _is_knip_relevant_path)
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _dead_code_tool_section(ctx, "knip")
         if sec is None:
             return []
-        if not _diff_touches_relevant(ctx, _is_knip_relevant_path):
+        if not self.is_diff_relevant(ctx):
             return []
         if not sec.get("cmd") and not _has_typescript_project(ctx.repo_root):
             return []
@@ -448,11 +461,17 @@ class DeadCodeVultureCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return _dead_code_tool_section_from_config(config, "vulture")
+
+    def is_diff_relevant(self, ctx: CheckContext) -> bool:
+        return _diff_touches_relevant(ctx, _is_vulture_relevant_path)
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _dead_code_tool_section(ctx, "vulture")
         if sec is None:
             return []
-        if not _diff_touches_relevant(ctx, _is_vulture_relevant_path):
+        if not self.is_diff_relevant(ctx):
             return []
 
         pyproject_cfg = _load_pyproject_vulture(ctx.repo_root)

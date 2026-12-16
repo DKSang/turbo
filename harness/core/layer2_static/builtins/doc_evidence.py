@@ -8,7 +8,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from harness.core.config import ConfigError, parse_yaml_stdlib
 from harness.core.schema import (
@@ -17,7 +17,9 @@ from harness.core.schema import (
     CheckPlugin,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     Severity,
     match_glob,
@@ -2148,6 +2150,26 @@ class DocEvidenceCheck:
     scope: Scope = "docs"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        sec = config.layer2_static.get("doc_evidence")
+        return sec if isinstance(sec, Mapping) else {}
+
+    def is_diff_relevant(self, ctx: CheckContext) -> bool:
+        if ctx.diff_files is None or ctx.diff_deleted is None:
+            return True
+        cfg = parse_doc_evidence_config(ctx.config.layer2_static)
+        register_path_set = set(cfg.register_paths)
+        all_touched = (*ctx.diff_files, *ctx.diff_deleted)
+        if any(
+            p in register_path_set or match_glob(p, cfg.evidence_entries_glob)
+            for p in all_touched
+        ):
+            return True
+        return any(
+            any(match_glob(rel, g) for g in cfg.paths) and path_is_file_safe(ctx.repo_root / rel)
+            for rel in ctx.diff_files
+        )
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         cfg = parse_doc_evidence_config(ctx.config.layer2_static)

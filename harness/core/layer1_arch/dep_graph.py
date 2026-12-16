@@ -10,14 +10,16 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     match_glob,
     normalize_posix_path,
@@ -947,6 +949,12 @@ class DependencyGraphCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return {
+            "dependency_graph": config.layer1_arch.get("dependency_graph"),
+            "extra_rules": config.layer1_arch.get("extra_rules"),
+        }
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         specs, top_extra = _parse_graph_specs(ctx)

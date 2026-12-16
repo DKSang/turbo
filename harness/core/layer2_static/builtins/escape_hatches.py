@@ -3,29 +3,22 @@
 from __future__ import annotations
 
 import ast
-import io
 import re
-import tokenize
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Any
 
-from harness.core.layer2_static.builtins.secrets_hygiene import (
-    begin_check_context,
-    get_cached_code_files,
-    get_cached_diff_added_lines,
-    get_cached_untracked_set,
-    get_py_comments_cache,
-    has_git_dir,
-    read_cached_text,
-)
 from harness.core.schema import (
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
-    normalize_posix_path,
+    configured_code_roots,
+    secrets_globs_config_key,
 )
 
 PYTHON_EXTS: frozenset[str] = frozenset({".py", ".pyi"})
@@ -72,28 +65,6 @@ _PY_SKIP_RE = re.compile(r"\b(?:pytest\.mark\.skip|pytest\.skip|unittest\.skip)\
 _JS_SKIP_ONLY_RE = re.compile(r"\b(?:describe|it|test|context|suite)\.(?:skip|only)\s*\(")
 _ASSERT_TRUE_RE = re.compile(r"\bassert\s+True\b")
 
-_JS_REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "return",
-        "throw",
-        "case",
-        "delete",
-        "void",
-        "typeof",
-        "instanceof",
-        "in",
-        "of",
-        "else",
-        "do",
-        "yield",
-        "await",
-        "new",
-        "export",
-        "default",
-    }
-)
-
-
 @dataclass(frozen=True)
 class _InlineMetadata:
     reason: str
@@ -130,20 +101,6 @@ def _parse_inline_metadata(text: str, *, today: date) -> _InlineMetadata | None:
     )
 
 
-def _configured_code_roots(ctx: CheckContext) -> tuple[str, ...] | None:
-    roots: set[str] = set()
-    for section in ("python", "typescript"):
-        cfg = ctx.config.layer2_static.get(section, {})
-        if isinstance(cfg, dict):
-            paths = cfg.get("paths")
-            if isinstance(paths, list):
-                for item in paths:
-                    norm = normalize_posix_path(str(item))
-                    if norm:
-                        roots.add(norm)
-    return tuple(sorted(roots)) if roots else None
-
-
 def _is_test_file(rel_path: str) -> bool:
     name = Path(rel_path).name.lower()
     parts = rel_path.lower().split("/")
@@ -153,221 +110,6 @@ def _is_test_file(rel_path: str) -> bool:
         or name.startswith("test_")
         or name.endswith(("_test.py", ".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx", ".test.js", ".spec.js"))
     )
-
-
-def extract_python_comments_cached(
-    ctx: CheckContext,
-    rel_path: str,
-    text: str,
-    *,
-    need_code: bool,
-) -> tuple[list[tuple[int, str, bool]], dict[int, str]]:
-    """Return Python (line_no, comment, is_standalone) and optional code-only lines."""
-    py_cache = get_py_comments_cache(ctx)
-    cached_comments = py_cache.get(rel_path)
-    if cached_comments is not None and not need_code:
-        return cached_comments, {}
-
-    lines = text.splitlines()
-    comments: list[tuple[int, str, bool]] = []
-    code_tokens_by_line: dict[int, list[str]] = {}
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.COMMENT:
-                if cached_comments is None:
-                    ln, col = tok.start
-                    src_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
-                    standalone = src_line[:col].strip() == ""
-                    comments.append((ln, tok.string, standalone))
-            elif need_code and tok.type not in (
-                tokenize.STRING,
-                tokenize.NL,
-                tokenize.NEWLINE,
-                tokenize.INDENT,
-                tokenize.DEDENT,
-                tokenize.ENDMARKER,
-                tokenize.ENCODING,
-            ):
-                code_tokens_by_line.setdefault(tok.start[0], []).append(tok.string)
-    except (tokenize.TokenError, IndentationError):
-        # Fallback for malformed Python files: split naive line comments.
-        if cached_comments is None:
-            comments = []
-        for idx, line in enumerate(lines, start=1):
-            hash_pos = line.find("#")
-            if hash_pos != -1:
-                if cached_comments is None:
-                    standalone = line[:hash_pos].strip() == ""
-                    comments.append((idx, line[hash_pos:], standalone))
-                if need_code:
-                    code_tokens_by_line[idx] = [line[:hash_pos]]
-            elif need_code:
-                code_tokens_by_line[idx] = [line]
-        if cached_comments is None:
-            py_cache[rel_path] = comments
-        return (
-            py_cache[rel_path],
-            {ln: "".join(parts) for ln, parts in code_tokens_by_line.items()} if need_code else {},
-        )
-
-    if cached_comments is None:
-        py_cache[rel_path] = comments
-    return (
-        py_cache[rel_path],
-        {ln: _join_code_tokens(parts) for ln, parts in code_tokens_by_line.items()} if need_code else {},
-    )
-
-
-def _join_code_tokens(parts: list[str]) -> str:
-    out: list[str] = []
-    for tok in parts:
-        if (
-            out
-            and tok not in {".", "(", ")", "[", "]", ",", ":"}
-            and out[-1] not in {".", "@", "(", "["}
-        ):
-            out.append(" ")
-        out.append(tok)
-    return "".join(out)
-
-
-def _scan_jsts_regex_literal(text: str, start: int) -> int | None:
-    """Return end index after a JS/TS regex literal starting at '/', or None if unclosed."""
-    n = len(text)
-    i = start + 1
-    in_char_class = False
-    while i < n:
-        ch = text[i]
-        if ch == "\n" or ch == "\r":
-            return None
-        if ch == "\\":
-            if i + 1 < n and text[i + 1] not in ("\n", "\r"):
-                i += 2
-                continue
-            return None
-        if ch == "[":
-            in_char_class = True
-        elif ch == "]" and in_char_class:
-            in_char_class = False
-        elif ch == "/" and not in_char_class:
-            i += 1
-            while i < n and (text[i].isalpha() or text[i] == "_"):
-                i += 1
-            return i
-        i += 1
-    return None
-
-
-def extract_jsts_comments_and_code(
-    text: str,
-) -> tuple[list[tuple[int, str, bool]], dict[int, str]]:
-    """Scan JS/TS source into (line_no, comment, is_standalone) and stripped code lines."""
-    comments: list[tuple[int, str, bool]] = []
-    code_chars: dict[int, list[str]] = {}
-    n = len(text)
-    i = 0
-    line = 1
-    line_start_idx = 0
-    in_quote: str | None = None
-    regex_allowed = True
-
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
-                if text[i + 1] == "\n":
-                    line += 1
-                    line_start_idx = i + 2
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-                regex_allowed = False
-            if ch == "\n":
-                line += 1
-                line_start_idx = i + 1
-            i += 1
-            continue
-
-        if ch in ("'", '"', "`"):
-            in_quote = ch
-            i += 1
-            continue
-
-        if ch == "/" and nxt == "/":
-            standalone = text[line_start_idx:i].strip() == ""
-            end = text.find("\n", i)
-            if end == -1:
-                comments.append((line, text[i:], standalone))
-                break
-            comments.append((line, text[i:end], standalone))
-            line += 1
-            i = end + 1
-            line_start_idx = i
-            continue
-
-        if ch == "/" and nxt == "*":
-            standalone = text[line_start_idx:i].strip() == ""
-            end = text.find("*/", i + 2)
-            block = text[i:] if end == -1 else text[i : end + 2]
-            for offset, part in enumerate(block.splitlines()):
-                ln = line + offset
-                comments.append((ln, part, standalone if offset == 0 else True))
-            if end == -1:
-                break
-            line += block.count("\n")
-            last_nl = block.rfind("\n")
-            if last_nl != -1:
-                line_start_idx = i + last_nl + 1
-            i = end + 2
-            continue
-
-        if ch == "/" and regex_allowed:
-            regex_end = _scan_jsts_regex_literal(text, i)
-            if regex_end is not None:
-                i = regex_end
-                regex_allowed = False
-                continue
-
-        if ch == "\n":
-            line += 1
-            line_start_idx = i + 1
-            i += 1
-            continue
-
-        code_chars.setdefault(line, []).append(ch)
-        if ch.isspace():
-            i += 1
-            continue
-
-        if ch.isalpha() or ch in ("_", "$"):
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
-                j += 1
-            ident = text[i:j]
-            if j > i + 1:
-                code_chars[line].extend(text[i + 1 : j])
-            regex_allowed = ident in _JS_REGEX_PRECEDING_KEYWORDS
-            i = j
-            continue
-
-        if ch.isdigit():
-            regex_allowed = False
-        elif ch in (")", "]", "}", "."):
-            regex_allowed = False
-        elif ch in ("+", "-") and nxt == ch:
-            code_chars[line].append(nxt)
-            regex_allowed = False
-            i += 2
-            continue
-        else:
-            regex_allowed = True
-
-        i += 1
-
-    return comments, {ln: "".join(chars) for ln, chars in code_chars.items()}
 
 
 def _check_suppression_comment(
@@ -581,20 +323,28 @@ class EscapeHatchCheck:
     fast: bool = True
     file_scope: FileScope = "file_scoped"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        roots = configured_code_roots(config)
+        return {
+            "escape_hatches": config.layer2_static.get("escape_hatches"),
+            "code_roots": list(roots) if roots is not None else None,
+            "secrets_globs": secrets_globs_config_key(config),
+        }
+
     def run(self, ctx: CheckContext) -> list[Finding]:
-        begin_check_context(ctx, self.id)
+        ctx.begin_check_pass(self.id)
         today = date.today()
-        target_files = get_cached_code_files(ctx, _configured_code_roots(ctx), CODE_EXTS)
-        has_git = has_git_dir(ctx)
+        target_files = ctx.cached_code_files(configured_code_roots(ctx.config), CODE_EXTS)
+        has_git = ctx.has_git_dir()
 
         diff_lines: dict[str, list[tuple[int, str]]] = {}
         untracked: set[str] = set()
         if ctx.changed_only and has_git and target_files:
             target_rels = [rel for rel, _ in target_files]
-            diff_lines = get_cached_diff_added_lines(ctx, targets=target_rels)
+            diff_lines = ctx.cached_diff_added_lines(targets=target_rels)
             missing = [rel for rel in target_rels if rel not in diff_lines]
             if missing:
-                untracked = get_cached_untracked_set(ctx, targets=missing)
+                untracked = ctx.cached_untracked_set(targets=missing)
 
         findings: list[Finding] = []
         for rel_path, full_path in target_files:
@@ -631,10 +381,9 @@ class EscapeHatchCheck:
                 elif rel_path in untracked:
                     allowed_lines = None
                 else:
-                    # Tracked file with 0 added lines (e.g., deletion-only edit): scan nothing.
                     continue
 
-            text = read_cached_text(ctx, rel_path, full_path)
+            text = ctx.read_cached_text(rel_path, full_path)
             if text is None:
                 continue
 
@@ -654,15 +403,14 @@ class EscapeHatchCheck:
             code_lines: dict[int, str] = {}
             if need_comments or need_skip_scan:
                 if is_python:
-                    detailed_py, code_lines = extract_python_comments_cached(
-                        ctx,
+                    detailed_py, code_lines = ctx.extract_python_comments(
                         rel_path,
                         text,
                         need_code=need_skip_scan,
                     )
                     comments = [(ln, raw) for ln, raw, _standalone in detailed_py]
                 else:
-                    detailed_comments, code_lines = extract_jsts_comments_and_code(text)
+                    detailed_comments, code_lines = ctx.extract_jsts_comments_and_code(rel_path, text)
                     comments = [(ln, raw) for ln, raw, _standalone in detailed_comments]
 
             if need_comments:

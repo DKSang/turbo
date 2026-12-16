@@ -12,9 +12,10 @@ import os
 from pathlib import Path
 import posixpath
 import re
-from typing import Any, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 from harness import __version__ as HARNESS_VERSION
+from harness.core.scan_cache import CheckScanCache
 
 Severity = Literal["error", "warn", "info"]
 Layer = Literal["L1_ARCH", "L2_STATIC", "L3_VERIFY", "L4_PROSE"]
@@ -617,6 +618,52 @@ class HarnessConfig:
         }
 
 
+def full_rule_config_payload(
+    config: HarnessConfig,
+    *,
+    risk_tier: RiskTier | None = None,
+) -> dict[str, Any]:
+    """Return the full rule-governing config payload (excluding waivers and metadata)."""
+    payload: dict[str, Any] = {
+        "layer1_arch": config.layer1_arch,
+        "layer2_static": config.layer2_static,
+        "layer3_verify": config.layer3_verify,
+        "layer4_prose": config.layer4_prose,
+        "anti_tamper": config.anti_tamper.to_dict(),
+        "risk_tiers": config.risk_tiers.to_dict(),
+        "hooks": config.hooks.to_dict(),
+    }
+    if risk_tier is not None:
+        payload["risk_tier"] = risk_tier
+    return payload
+
+
+def configured_code_roots(config: HarnessConfig) -> tuple[str, ...] | None:
+    """Return sorted normalized Python/TypeScript root directories configured in layer2_static."""
+    roots: set[str] = set()
+    for section in ("python", "typescript"):
+        cfg = config.layer2_static.get(section)
+        if isinstance(cfg, Mapping):
+            paths = cfg.get("paths")
+            if isinstance(paths, list):
+                for item in paths:
+                    norm = normalize_posix_path(str(item))
+                    if norm:
+                        roots.add(norm)
+    return tuple(sorted(roots)) if roots else None
+
+
+def secrets_globs_config_key(config: HarnessConfig) -> dict[str, Any]:
+    """Return the effective deny/allow secret glob lists governing scan exclusions."""
+    sec = config.layer2_static.get("secrets_hygiene")
+    raw_deny = sec.get("deny_read_write_globs") if isinstance(sec, Mapping) else None
+    raw_allow = sec.get("allow_example_globs") if isinstance(sec, Mapping) else None
+    return {
+        "deny": list(raw_deny) if isinstance(raw_deny, list) and raw_deny else None,
+        "allow": list(raw_allow) if isinstance(raw_allow, list) else None,
+    }
+
+
 @dataclass(frozen=True)
 class CheckContext:
     """Read-only execution context passed to every CheckPlugin.run(ctx)."""
@@ -634,6 +681,16 @@ class CheckContext:
     diff_files: tuple[str, ...] | None = None
     diff_modified_existing: tuple[str, ...] | None = None
     diff_deleted: tuple[str, ...] | None = None
+    _scan_cache: CheckScanCache = field(
+        default_factory=lambda: CheckScanCache(
+            glob_compiler=glob_to_regex,
+            path_normalizer=normalize_posix_path,
+            ignored_dirs=DEFAULT_IGNORED_DIRS,
+        ),
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -732,6 +789,103 @@ class CheckContext:
                 if _passes_globs(rel, include_globs, exclude_globs):
                     matches.append(full)
         return matches
+
+    def begin_check_pass(self, plugin_id: str) -> None:
+        """Register a plugin pass on this context and reset cached state if rerun."""
+        self._scan_cache.begin_plugin(plugin_id)
+
+    def has_git_dir(self) -> bool:
+        """Return whether repo_root contains a .git entry (cached per context pass)."""
+        return self._scan_cache.has_git_dir(self.repo_root)
+
+    def is_forbidden_secret_path(self, rel_path: str) -> bool:
+        """Return True if rel_path matches deny_read_write_globs and not allow_example_globs."""
+        return self._scan_cache.is_forbidden_secret_path(self.config.layer2_static, rel_path)
+
+    def is_excluded_secret_path(self, rel_path: str) -> bool:
+        """Return True if rel_path is under .claude/ or matches forbidden secret globs."""
+        return self._scan_cache.is_excluded_secret_path(self.config.layer2_static, rel_path)
+
+    def git_repo_paths(self) -> list[str] | None:
+        """Return tracked plus untracked non-ignored repo paths (cached per context pass)."""
+        return self._scan_cache.git_repo_paths(self.repo_root, self.config.layer2_static)
+
+    def cached_untracked_set(self, *, targets: Sequence[str] | None = None) -> set[str]:
+        """Return untracked non-ignored repo paths (filtered to targets when provided)."""
+        return self._scan_cache.untracked_set(
+            self.repo_root,
+            self.config.layer2_static,
+            targets=targets,
+        )
+
+    def cached_diff_added_lines(
+        self,
+        *,
+        targets: Sequence[str] | None = None,
+    ) -> dict[str, list[tuple[int, str]]]:
+        """Return added diff lines per file, excluding forbidden paths before invoking git."""
+        return self._scan_cache.diff_added_lines(
+            self.repo_root,
+            self.config.layer2_static,
+            targets=targets,
+        )
+
+    def cached_walk_roots(self, roots: tuple[str, ...]) -> list[tuple[str, Path]]:
+        """Return root-level files plus cached walks of configured roots."""
+        return self._scan_cache.walk_roots(self.repo_root, roots)
+
+    def cached_code_files(
+        self,
+        roots: tuple[str, ...] | None,
+        exts: frozenset[str],
+    ) -> list[tuple[str, Path]]:
+        """Return sorted (rel_path, full_path) pairs excluding forbidden secret paths."""
+        return self._scan_cache.code_files(
+            self.repo_root,
+            self.config.layer2_static,
+            changed_only=self.changed_only,
+            target_files=self.target_files,
+            scope_files=self.scope_files,
+            iter_full_files=lambda: [
+                (self.rel_path(full), full)
+                for full in self.iter_files(ignored_dirs=DEFAULT_IGNORED_DIRS)
+            ],
+            roots=roots,
+            exts=exts,
+        )
+
+    def read_cached_text(
+        self,
+        rel_path: str,
+        full_path: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> str | None:
+        """Read and cache UTF-8 file text once per CheckContext, refusing forbidden paths."""
+        return self._scan_cache.read_text(
+            self.config.layer2_static,
+            rel_path,
+            full_path,
+            max_bytes=max_bytes,
+        )
+
+    def extract_python_comments(
+        self,
+        rel_path: str,
+        text: str,
+        *,
+        need_code: bool = False,
+    ) -> tuple[list[tuple[int, str, bool]], dict[int, str]]:
+        """Return cached Python (line_no, comment, is_standalone) and optional code-only lines."""
+        return self._scan_cache.extract_python_comments(rel_path, text, need_code=need_code)
+
+    def extract_jsts_comments_and_code(
+        self,
+        rel_path: str,
+        text: str,
+    ) -> tuple[list[tuple[int, str, bool]], dict[int, str]]:
+        """Return cached JS/TS (line_no, comment, is_standalone) and stripped code lines."""
+        return self._scan_cache.extract_jsts_comments_and_code(rel_path, text)
 
 
 def _passes_globs(
@@ -837,6 +991,12 @@ class CheckPlugin(Protocol):
     or `harness/project/rules/` expose either:
       - `CHECKS: Sequence[CheckPlugin]`
       - `register_checks(config: HarnessConfig) -> Sequence[CheckPlugin]`
+
+    Plugins may also define optional seam hooks honored by the runner:
+      - `file_scope: FileScope` (default `"repo_wide"`)
+      - `effective_config_key(config: HarnessConfig, risk_tier: RiskTier) -> Any`
+      - `project_cached_findings(config, risk_tier, lookup) -> list[Finding] | None`
+      - `is_diff_relevant(ctx: CheckContext) -> bool` (default `True`)
     """
 
     id: str

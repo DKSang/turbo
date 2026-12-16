@@ -7,7 +7,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import unquote
 
 from harness.core.schema import (
@@ -16,7 +16,9 @@ from harness.core.schema import (
     CheckPlugin,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     match_glob,
     normalize_posix_path,
@@ -72,10 +74,10 @@ def _str_tuple(raw: Any, default: Sequence[str] = ()) -> tuple[str, ...]:
     return tuple(default)
 
 
-def parse_markdown_links_config(layer2_static: dict[str, Any]) -> MarkdownLinksConfig:
+def parse_markdown_links_config(layer2_static: Mapping[str, Any]) -> MarkdownLinksConfig:
     """Parse layer2_static.markdown_links into a typed MarkdownLinksConfig at the boundary."""
     section = layer2_static.get("markdown_links")
-    if not isinstance(section, dict):
+    if not isinstance(section, Mapping):
         return MarkdownLinksConfig()
 
     roots = _str_tuple(section.get("roots"), _DEFAULT_ROOTS)
@@ -317,6 +319,31 @@ def _is_under_roots(rel_path: str, roots: Sequence[str]) -> bool:
     return False
 
 
+def _matching_added_markdown_files(ctx: CheckContext, cfg: MarkdownLinksConfig) -> list[Path]:
+    added_files: list[Path] = []
+    for rel in sorted(set(ctx.diff_files or ())):
+        if not rel.lower().endswith(".md"):
+            continue
+        if not _is_under_roots(rel, cfg.roots):
+            continue
+        if cfg.exclude_globs and any(match_glob(rel, pat) for pat in cfg.exclude_globs):
+            continue
+        full = ctx.repo_root / rel
+        if path_is_file_safe(full):
+            added_files.append(full)
+    return added_files
+
+
+def _is_pure_addition_diff(ctx: CheckContext) -> bool:
+    return (
+        ctx.diff_files is not None
+        and ctx.diff_deleted is not None
+        and ctx.diff_modified_existing is not None
+        and len(ctx.diff_deleted) == 0
+        and len(ctx.diff_modified_existing) == 0
+    )
+
+
 def _collect_markdown_files(ctx: CheckContext, cfg: MarkdownLinksConfig) -> list[Path]:
     if ctx.changed_only:
         files: list[Path] = []
@@ -332,25 +359,8 @@ def _collect_markdown_files(ctx: CheckContext, cfg: MarkdownLinksConfig) -> list
                 files.append(full)
         return files
 
-    if (
-        ctx.diff_files is not None
-        and ctx.diff_deleted is not None
-        and ctx.diff_modified_existing is not None
-        and len(ctx.diff_deleted) == 0
-        and len(ctx.diff_modified_existing) == 0
-    ):
-        added_files: list[Path] = []
-        for rel in sorted(set(ctx.diff_files)):
-            if not rel.lower().endswith(".md"):
-                continue
-            if not _is_under_roots(rel, cfg.roots):
-                continue
-            if cfg.exclude_globs and any(match_glob(rel, pat) for pat in cfg.exclude_globs):
-                continue
-            full = ctx.repo_root / rel
-            if path_is_file_safe(full):
-                added_files.append(full)
-        return added_files
+    if _is_pure_addition_diff(ctx):
+        return _matching_added_markdown_files(ctx, cfg)
 
     seen: set[str] = set()
     collected: list[Path] = []
@@ -458,7 +468,25 @@ class MarkdownLinksCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        cfg = parse_markdown_links_config(config.layer2_static)
+        return {
+            "roots": list(cfg.roots),
+            "require_relative_links": cfg.require_relative_links,
+            "verify_backticked_repo_paths": cfg.verify_backticked_repo_paths,
+            "backtick_path_prefixes": list(cfg.backtick_path_prefixes),
+            "exclude_globs": list(cfg.exclude_globs),
+        }
+
+    def is_diff_relevant(self, ctx: CheckContext) -> bool:
+        if not _is_pure_addition_diff(ctx):
+            return True
+        cfg = parse_markdown_links_config(ctx.config.layer2_static)
+        return bool(_matching_added_markdown_files(ctx, cfg))
+
     def run(self, ctx: CheckContext) -> list[Finding]:
+        if not self.is_diff_relevant(ctx):
+            return []
         cfg = parse_markdown_links_config(ctx.config.layer2_static)
         md_files = _collect_markdown_files(ctx, cfg)
         findings: list[Finding] = []

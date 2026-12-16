@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 ENGINE_ROOT = Path(__file__).resolve().parents[3]
 if str(ENGINE_ROOT) not in sys.path:
@@ -76,6 +77,9 @@ class _CountingProxy:
         self.scope = inner.scope
         self.fast = inner.fast
         self.file_scope: FileScope = plugin_file_scope(inner)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         self._counts[self.id] = self._counts.get(self.id, 0) + 1

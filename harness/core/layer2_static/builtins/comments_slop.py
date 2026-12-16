@@ -6,28 +6,22 @@ import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Mapping
 
-from harness.core.layer2_static.builtins.escape_hatches import (
-    _JS_REGEX_PRECEDING_KEYWORDS,
-    _scan_jsts_regex_literal,
-    extract_jsts_comments_and_code,
-    extract_python_comments_cached,
-)
-from harness.core.layer2_static.builtins.secrets_hygiene import (
-    begin_check_context,
-    get_cached_code_files,
-    get_cached_diff_added_lines,
-    get_cached_untracked_set,
-    has_git_dir,
-    read_cached_text,
+from harness.core.scan_cache import (
+    JS_REGEX_PRECEDING_KEYWORDS,
+    scan_jsts_regex_literal,
 )
 from harness.core.schema import (
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
-    normalize_posix_path,
+    configured_code_roots,
+    secrets_globs_config_key,
 )
 
 PYTHON_EXTS: frozenset[str] = frozenset({".py", ".pyi"})
@@ -91,20 +85,6 @@ _JS_CODE_COMMENT_RE = re.compile(
 
 _COMMENTED_BLOCK_MIN_LINES = 4
 _STMT_BLOCK_ATTRS: tuple[str, ...] = ("body", "orelse", "finalbody")
-
-
-def _configured_code_roots(ctx: CheckContext) -> tuple[str, ...] | None:
-    roots: set[str] = set()
-    for section in ("python", "typescript"):
-        cfg = ctx.config.layer2_static.get(section, {})
-        if isinstance(cfg, dict):
-            paths = cfg.get("paths")
-            if isinstance(paths, list):
-                for item in paths:
-                    norm = normalize_posix_path(str(item))
-                    if norm:
-                        roots.add(norm)
-    return tuple(sorted(roots)) if roots else None
 
 
 def _is_test_file(rel_path: str) -> bool:
@@ -500,7 +480,7 @@ def _scan_jsts_source_comments(text: str) -> list[_SourceComment]:
             continue
 
         if ch == "/" and regex_allowed:
-            regex_end = _scan_jsts_regex_literal(text, i)
+            regex_end = scan_jsts_regex_literal(text, i)
             if regex_end is not None:
                 i = regex_end
                 statement.append("/")
@@ -531,7 +511,7 @@ def _scan_jsts_source_comments(text: str) -> list[_SourceComment]:
             while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
                 j += 1
             statement.append(text[i:j] + " ")
-            regex_allowed = text[i:j] in _JS_REGEX_PRECEDING_KEYWORDS
+            regex_allowed = text[i:j] in JS_REGEX_PRECEDING_KEYWORDS
             i = j
             continue
         else:
@@ -643,6 +623,31 @@ def _may_have_workaround_phrase(text: str) -> bool:
     )
 
 
+def _comments_slop_config_payload(
+    config: HarnessConfig,
+    *,
+    forbid_comments: bool | None = None,
+) -> dict[str, Any]:
+    cfg = config.layer2_static.get("comments_slop")
+    require_ticket = True
+    ticket_pattern = _DEFAULT_TICKET_PATTERN
+    effective_forbid = False
+    if isinstance(cfg, Mapping):
+        if isinstance(cfg.get("require_ticket_for_todo"), bool):
+            require_ticket = cfg["require_ticket_for_todo"]
+        if isinstance(cfg.get("ticket_pattern"), str) and cfg["ticket_pattern"].strip():
+            ticket_pattern = cfg["ticket_pattern"]
+        effective_forbid = cfg.get("forbid_comments") is True
+    roots = configured_code_roots(config)
+    return {
+        "require_ticket": require_ticket,
+        "ticket_pattern": ticket_pattern,
+        "forbid_comments": effective_forbid if forbid_comments is None else forbid_comments,
+        "code_roots": list(roots) if roots is not None else None,
+        "secrets_globs": secrets_globs_config_key(config),
+    }
+
+
 class CommentsSlopCheck:
     """Detect bare TODO/FIXME/HACK markers, commented-out code, workaround slop, and empty stubs."""
 
@@ -652,21 +657,38 @@ class CommentsSlopCheck:
     fast: bool = True
     file_scope: FileScope = "file_scoped"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return _comments_slop_config_payload(config)
+
+    def project_cached_findings(
+        self,
+        config: HarnessConfig,
+        risk_tier: RiskTier,
+        lookup: Callable[[Any], list[Finding] | None],
+    ) -> list[Finding] | None:
+        payload = _comments_slop_config_payload(config)
+        if payload["forbid_comments"]:
+            return None
+        superset = lookup(_comments_slop_config_payload(config, forbid_comments=True))
+        if superset is None:
+            return None
+        return [f for f in superset if f.rule_id != FORBIDDEN_COMMENT_RULE_ID]
+
     def run(self, ctx: CheckContext) -> list[Finding]:
-        begin_check_context(ctx, self.id)
+        ctx.begin_check_pass(self.id)
         require_ticket, ticket_re = _ticket_config(ctx)
         forbid_comments = _forbid_comments_enabled(ctx)
-        target_files = get_cached_code_files(ctx, _configured_code_roots(ctx), CODE_EXTS)
-        has_git = has_git_dir(ctx)
+        target_files = ctx.cached_code_files(configured_code_roots(ctx.config), CODE_EXTS)
+        has_git = ctx.has_git_dir()
 
         diff_lines: dict[str, list[tuple[int, str]]] = {}
         untracked: set[str] = set()
         if ctx.changed_only and has_git and target_files:
             target_rels = [rel for rel, _ in target_files]
-            diff_lines = get_cached_diff_added_lines(ctx, targets=target_rels)
+            diff_lines = ctx.cached_diff_added_lines(targets=target_rels)
             missing = [rel for rel in target_rels if rel not in diff_lines]
             if missing:
-                untracked = get_cached_untracked_set(ctx, targets=missing)
+                untracked = ctx.cached_untracked_set(targets=missing)
 
         findings: list[Finding] = []
         for rel_path, full_path in target_files:
@@ -698,14 +720,12 @@ class CommentsSlopCheck:
                 elif rel_path in untracked:
                     allowed_lines = None
                 else:
-                    # Tracked file with 0 added lines (e.g., deletion-only edit): scan nothing.
                     continue
 
-            text = read_cached_text(ctx, rel_path, full_path)
+            text = ctx.read_cached_text(rel_path, full_path)
             if text is None:
                 continue
 
-            # Quick pre-filter so files without matching markers skip full tokenization.
             has_comment_marker = ("#" in text) if is_python else ("//" in text or "/*" in text)
             need_todo = require_ticket and ("TODO" in text or "FIXME" in text or "HACK" in text)
             need_workaround = _may_have_workaround_phrase(text) and (_WORKAROUND_RE.search(text) is not None)
@@ -714,7 +734,7 @@ class CommentsSlopCheck:
             )
             if forbid_comments and has_comment_marker:
                 source_comments = (
-                    _python_source_comments(extract_python_comments_cached(ctx, rel_path, text, need_code=False)[0], text)
+                    _python_source_comments(ctx.extract_python_comments(rel_path, text, need_code=False)[0], text)
                     if is_python
                     else _scan_jsts_source_comments(text)
                 )
@@ -747,9 +767,9 @@ class CommentsSlopCheck:
 
             if need_comment_scan:
                 comments = (
-                    extract_python_comments_cached(ctx, rel_path, text, need_code=False)[0]
+                    ctx.extract_python_comments(rel_path, text, need_code=False)[0]
                     if is_python
-                    else extract_jsts_comments_and_code(text)[0]
+                    else ctx.extract_jsts_comments_and_code(rel_path, text)[0]
                 )
                 for line_no, raw_comment, _standalone in comments:
                     if allowed_lines is not None and line_no not in allowed_lines:

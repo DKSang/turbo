@@ -9,7 +9,6 @@ import importlib.util
 import json
 from pathlib import Path
 import pkgutil
-import re
 import subprocess
 import sys
 import time
@@ -30,6 +29,7 @@ from harness.core.schema import (
     RiskTier,
     RiskTiersConfig,
     ScopeFilter,
+    full_rule_config_payload,
     match_glob,
     normalize_posix_path,
 )
@@ -54,6 +54,19 @@ def plugin_file_scope(plugin: CheckPlugin) -> FileScope:
     if raw == "repo_wide":
         return "repo_wide"
     raise HarnessRunnerError(f"Plugin {plugin.id!r} has invalid file_scope: {raw!r}")
+
+
+def plugin_is_diff_relevant(plugin: CheckPlugin, ctx: CheckContext) -> bool:
+    """Return whether `plugin` is relevant for `ctx`'s diff, defaulting to True."""
+    if ctx.diff_files is None:
+        return True
+    predicate = getattr(plugin, "is_diff_relevant", None)
+    if not callable(predicate):
+        return True
+    result = predicate(ctx)
+    if not isinstance(result, bool):
+        raise HarnessRunnerError(f"Check plugin {plugin.id!r} is_diff_relevant must return bool")
+    return result
 
 
 def _validate_plugin(plugin: object, origin: str) -> CheckPlugin:
@@ -415,6 +428,8 @@ def run_checks(
         active_ctx = scoped_ctx if (scoped_ctx is not None and file_scope == "file_scoped") else ctx
 
         checks_run.append(plugin.id)
+        if not plugin_is_diff_relevant(plugin, active_ctx):
+            continue
         try:
             produced = plugin.run(active_ctx)
         except Exception as exc:
@@ -441,254 +456,37 @@ def run_checks(
     )
 
 
-_DEFAULT_QUARANTINE_GLOBS: tuple[str, ...] = ("tmp_*", "debug_*", "*.tmp", "*.bak")
-_DEFAULT_TODO_TICKET_PATTERN = r"(AB#\d+|GH#\d+|#\d+|[A-Z]+-\d+)"
-_FORBIDDEN_COMMENT_RULE_ID = "L2.COMMENT.FORBIDDEN"
-_DEFAULT_MD_LINK_ROOTS: tuple[str, ...] = ("docs", "README.md")
-_DEFAULT_MD_LINK_PREFIXES: tuple[str, ...] = (
-    "docs/",
-    "src/",
-    "scripts/",
-    "harness/",
-    "tests/",
-    "evidence/",
-    "verify/runs/",
-)
-
-
-def _norm_str_list(raw: object, default: Sequence[str] = ()) -> list[str]:
-    if raw is None:
-        return list(default)
-    if isinstance(raw, (list, tuple)):
-        return [str(x) for x in raw if isinstance(x, (str, int, float))]
-    return list(default)
-
-
-def _code_roots_key(config: HarnessConfig) -> list[str] | None:
-    roots: set[str] = set()
-    for section in ("python", "typescript"):
-        cfg = config.layer2_static.get(section)
-        if isinstance(cfg, Mapping):
-            paths = cfg.get("paths")
-            if isinstance(paths, list):
-                for item in paths:
-                    norm = normalize_posix_path(str(item))
-                    if norm:
-                        roots.add(norm)
-    return sorted(roots) if roots else None
-
-
-def _secrets_globs_key(config: HarnessConfig) -> dict[str, Any]:
-    sec = config.layer2_static.get("secrets_hygiene")
-    raw_deny = sec.get("deny_read_write_globs") if isinstance(sec, Mapping) else None
-    raw_allow = sec.get("allow_example_globs") if isinstance(sec, Mapping) else None
-    return {
-        "deny": list(raw_deny) if isinstance(raw_deny, list) and raw_deny else None,
-        "allow": list(raw_allow) if isinstance(raw_allow, list) else None,
-    }
-
-
-def _enabled_section_or_none(config: HarnessConfig, key: str) -> Any:
-    sec = config.layer2_static.get(key)
-    if not isinstance(sec, Mapping) or sec.get("enabled") is False:
-        return None
-    return sec
-
-
-def _has_invalid_banned_regex(entries: Sequence[object]) -> bool:
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            continue
-        raw_regex = entry.get("regex")
-        if isinstance(raw_regex, str) and raw_regex:
-            try:
-                re.compile(raw_regex)
-            except re.error:
-                return True
-    return False
-
-
-def _has_invalid_regex(raw_pattern: object) -> bool:
-    if not isinstance(raw_pattern, str) or not raw_pattern.strip():
-        return False
-    try:
-        re.compile(raw_pattern)
-    except re.error:
-        return True
-    return False
-
-
-def _full_rule_config_payload(config: HarnessConfig, risk_tier: RiskTier | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "layer1_arch": config.layer1_arch,
-        "layer2_static": config.layer2_static,
-        "layer3_verify": config.layer3_verify,
-        "layer4_prose": config.layer4_prose,
-        "anti_tamper": config.anti_tamper.to_dict(),
-        "risk_tiers": config.risk_tiers.to_dict(),
-        "hooks": config.hooks.to_dict(),
-    }
-    if risk_tier is not None:
-        payload["risk_tier"] = risk_tier
-    return payload
-
-
-def _comments_slop_payload(config: HarnessConfig, *, forbid_comments: bool | None = None) -> dict[str, Any]:
-    cfg = config.layer2_static.get("comments_slop")
-    require_ticket = True
-    ticket_pattern = _DEFAULT_TODO_TICKET_PATTERN
-    effective_forbid = False
-    if isinstance(cfg, Mapping):
-        if isinstance(cfg.get("require_ticket_for_todo"), bool):
-            require_ticket = cfg["require_ticket_for_todo"]
-        if isinstance(cfg.get("ticket_pattern"), str) and cfg["ticket_pattern"].strip():
-            ticket_pattern = cfg["ticket_pattern"]
-        effective_forbid = cfg.get("forbid_comments") is True
-    return {
-        "require_ticket": require_ticket,
-        "ticket_pattern": ticket_pattern,
-        "forbid_comments": effective_forbid if forbid_comments is None else forbid_comments,
-        "code_roots": _code_roots_key(config),
-        "secrets_globs": _secrets_globs_key(config),
-    }
-
-
-def _effective_config_payload(plugin_id: str, config: HarnessConfig, risk_tier: RiskTier) -> Any:
-    if plugin_id == "L1.BAN.PATTERNS":
-        raw_list = config.layer1_arch.get("banned_patterns")
-        entries = list(raw_list) if isinstance(raw_list, list) else []
-        return {
-            "banned_patterns": entries,
-            "source_path": (config.source_path or "harness.yaml") if _has_invalid_banned_regex(entries) else "",
-        }
-    if plugin_id == "L1.BAN.PROTECTED_BASELINE":
-        return list(config.anti_tamper.protected_baseline_paths)
-    if plugin_id == "L1.DEP.GRAPH":
-        return {
-            "dependency_graph": config.layer1_arch.get("dependency_graph"),
-            "extra_rules": config.layer1_arch.get("extra_rules"),
-        }
-    if plugin_id == "L1.SSOT.DRIFT":
-        renders = config.layer1_arch.get("ssot_renders")
-        if not isinstance(renders, list) or not renders:
-            return None
-        return _full_rule_config_payload(config)
-    if plugin_id == "L1.TAX.DOC_LAYOUT":
-        raw_cfg = config.layer1_arch.get("doc_taxonomy")
-        if not isinstance(raw_cfg, Mapping) or not raw_cfg:
-            return {}
-        return {
-            "doc_taxonomy": raw_cfg,
-            "source_path": (config.source_path or "harness.yaml")
-            if _has_invalid_regex(raw_cfg.get("filename_pattern"))
-            else "",
-        }
-    if plugin_id == "L1.TAX.QUARANTINE":
-        sec = config.layer2_static.get("secrets_hygiene")
-        raw_temp = sec.get("forbid_temp_globs") if isinstance(sec, Mapping) else None
-        extra_temp: list[str] = []
-        if isinstance(raw_temp, str) and raw_temp.strip():
-            extra_temp = [raw_temp]
-        elif isinstance(raw_temp, (list, tuple)):
-            extra_temp = [item.strip() for item in raw_temp if isinstance(item, str) and item.strip()]
-        quarantine_globs = list(_DEFAULT_QUARANTINE_GLOBS)
-        for pat in extra_temp:
-            if pat not in quarantine_globs:
-                quarantine_globs.append(pat)
-        doc_cfg = config.layer1_arch.get("doc_taxonomy")
-        doc_forbid = doc_cfg.get("forbid_committed_globs") if isinstance(doc_cfg, Mapping) and doc_cfg else None
-        return {"quarantine_globs": quarantine_globs, "doc_forbid": doc_forbid}
-    if plugin_id == "comments_slop":
-        return _comments_slop_payload(config)
-    if plugin_id == "escape_hatches":
-        return {
-            "escape_hatches": config.layer2_static.get("escape_hatches"),
-            "code_roots": _code_roots_key(config),
-            "secrets_globs": _secrets_globs_key(config),
-        }
-    if plugin_id == "l2.doc_evidence":
-        sec = config.layer2_static.get("doc_evidence")
-        return sec if isinstance(sec, Mapping) else {}
-    if plugin_id == "l2.markdown_links":
-        sec = config.layer2_static.get("markdown_links")
-        if not isinstance(sec, Mapping):
-            return {
-                "roots": list(_DEFAULT_MD_LINK_ROOTS),
-                "require_relative_links": True,
-                "verify_backticked_repo_paths": True,
-                "backtick_path_prefixes": list(_DEFAULT_MD_LINK_PREFIXES),
-                "exclude_globs": [],
-            }
-        return {
-            "roots": _norm_str_list(sec.get("roots"), _DEFAULT_MD_LINK_ROOTS),
-            "require_relative_links": bool(sec.get("require_relative_links", True)),
-            "verify_backticked_repo_paths": bool(sec.get("verify_backticked_repo_paths", True)),
-            "backtick_path_prefixes": _norm_str_list(sec.get("backtick_path_prefixes"), _DEFAULT_MD_LINK_PREFIXES),
-            "exclude_globs": _norm_str_list(sec.get("exclude_globs")),
-        }
-    if plugin_id == "secrets_hygiene_paths":
-        return _secrets_globs_key(config)
-    if plugin_id == "secrets_hygiene_literals":
-        sec = config.layer2_static.get("secrets_hygiene")
-        py_cfg = config.layer2_static.get("python")
-        py_paths = py_cfg.get("paths") if isinstance(py_cfg, Mapping) else None
-        return {
-            "secrets_globs": _secrets_globs_key(config),
-            "scan_paths": sec.get("scan_paths") if isinstance(sec, Mapping) else None,
-            "python_paths": py_paths,
-        }
-    if plugin_id in ("fabric_bi", "fabric_bi_doc_symbols"):
-        return _enabled_section_or_none(config, "fabric_bi")
-    if plugin_id.startswith("l2.python."):
-        return _enabled_section_or_none(config, "python")
-    if plugin_id.startswith("l2.ts."):
-        return _enabled_section_or_none(config, "typescript")
-    if plugin_id.startswith("l2.sql."):
-        return _enabled_section_or_none(config, "sql")
-    if plugin_id == "l2.ast_grep":
-        sec = config.layer2_static.get("ast_grep")
-        return sec if isinstance(sec, Mapping) else {}
-    if plugin_id in ("l2.dead_code.knip", "l2.dead_code.vulture"):
-        tool_key = plugin_id.rsplit(".", 1)[1]
-        dead_sec = _enabled_section_or_none(config, "dead_code")
-        if not isinstance(dead_sec, Mapping):
-            return None
-        tool_sec = dead_sec.get(tool_key)
-        if not isinstance(tool_sec, Mapping) or tool_sec.get("enabled") is not True:
-            return None
-        return tool_sec
-    return _full_rule_config_payload(config, risk_tier=risk_tier)
-
-
 def _canonical_json(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def check_effective_config_key(plugin: CheckPlugin, config: HarnessConfig, risk_tier: RiskTier) -> str:
     """Return a canonical JSON key for the effective configuration that governs `plugin`."""
-    return _canonical_json(_effective_config_payload(plugin.id, config, risk_tier))
+    hook = getattr(plugin, "effective_config_key", None)
+    payload = hook(config, risk_tier) if callable(hook) else full_rule_config_payload(config, risk_tier=risk_tier)
+    return _canonical_json(payload)
 
 
 def _project_cached_findings(
-    plugin_id: str,
+    plugin: CheckPlugin,
     config: HarnessConfig,
+    risk_tier: RiskTier,
     file_scope: FileScope,
     executed: Mapping[tuple[str, str, FileScope], list[Finding]],
 ) -> list[Finding] | None:
-    if plugin_id != "comments_slop":
+    projector = getattr(plugin, "project_cached_findings", None)
+    if not callable(projector):
         return None
-    payload = _comments_slop_payload(config)
-    if payload["forbid_comments"]:
+
+    def _lookup(payload: Any) -> list[Finding] | None:
+        return executed.get((plugin.id, _canonical_json(payload), file_scope))
+
+    projected = projector(config, risk_tier, _lookup)
+    if projected is None:
         return None
-    superset_key = (
-        plugin_id,
-        _canonical_json(_comments_slop_payload(config, forbid_comments=True)),
-        file_scope,
-    )
-    superset_findings = executed.get(superset_key)
-    if superset_findings is None:
-        return None
-    return [f for f in superset_findings if f.rule_id != _FORBIDDEN_COMMENT_RULE_ID]
+    if not isinstance(projected, list) or not all(isinstance(f, Finding) for f in projected):
+        raise HarnessRunnerError(f"Check plugin {plugin.id!r} project_cached_findings must return list[Finding] | None")
+    return projected
 
 
 def run_layers(
@@ -810,22 +608,25 @@ def run_layers(
                 continue
 
             file_scope = plugin_file_scope(plugin)
+            active_ctx = scoped_ctx if (scoped_ctx is not None and file_scope == "file_scoped") else ctx
+            checks_run.append(plugin.id)
+            if not plugin_is_diff_relevant(plugin, active_ctx):
+                continue
+
             cache_key = (
                 plugin.id,
                 check_effective_config_key(plugin, config, resolved_tier),
                 file_scope,
             )
-            checks_run.append(plugin.id)
 
             if cache_key in executed:
                 produced = executed[cache_key]
             else:
-                projected = _project_cached_findings(plugin.id, config, file_scope, executed)
+                projected = _project_cached_findings(plugin, config, resolved_tier, file_scope, executed)
                 if projected is not None:
                     produced = projected
                     executed[cache_key] = produced
                 else:
-                    active_ctx = scoped_ctx if (scoped_ctx is not None and file_scope == "file_scoped") else ctx
                     try:
                         produced = plugin.run(active_ctx)
                     except Exception as exc:

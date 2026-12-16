@@ -321,7 +321,7 @@ class TestSecretsHygiene(unittest.TestCase):
             with (
                 patch.object(Path, "read_bytes", spy_bytes),
                 patch.object(Path, "read_text", spy_text),
-                patch("harness.core.layer2_static.builtins.secrets_hygiene.subprocess.run", side_effect=spy_run),
+                patch("subprocess.run", side_effect=spy_run),
             ):
                 ctx_full = CheckContext(repo_root=root, config=_minimal_config(), mode="full", scope="code")
                 SecretLiteralCheck().run(ctx_full)
