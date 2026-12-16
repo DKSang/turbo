@@ -3,6 +3,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TargetRepo, type TaskFixture } from "./kit/target-repo.js";
 import { runFolder } from "./kit/turbo-run.js";
 
@@ -16,7 +18,7 @@ type Script = FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec);
 
 async function turbo(repo: TargetRepo, implementer: Script, reviewer: Script = {}) {
   const lines: string[] = [];
-  const result = await runTurbo({ targetRepo: repo.root, agents: fakeAgents(fakeAgent(implementer), fakeAgent(reviewer)), out: (l) => lines.push(l), idleTimeoutSeconds: 60 });
+  const result = await runTurbo({ targetRepo: repo.root, agents: fakeAgents(fakeAgent(implementer), fakeAgent(reviewer)), out: (l) => lines.push(l), idleTimeoutSeconds: 60, guardrailGate: fastGuardrailGate(repo.root), worktreeManager: fastWorktreeManager });
   return { ...result, output: lines.join("\n") };
 }
 

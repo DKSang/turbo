@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -7,25 +7,35 @@ import { fixPrompt, implementerPrompt, orchestratorPrompt, reviewerPrompt } from
 import { buildRepoContextSnapshot } from "../src/repo-context.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
+let gitWorktreeTemplate: { dir: string; baseCommit: string } | undefined;
+
 function createGitWorktree(): { dir: string; baseCommit: string; git: (...args: string[]) => string } {
+  if (!gitWorktreeTemplate) {
+    const tpl = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-repo-ctx-tpl-")));
+    const tplGit = (...args: string[]) =>
+      execFileSync("git", args, { cwd: tpl, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    tplGit("init", "-q", "-b", "main");
+    tplGit("config", "user.name", "Turbo Test");
+    tplGit("config", "user.email", "turbo@test.local");
+    writeFileSync(path.join(tpl, "README.md"), "# Demo\n");
+    writeFileSync(path.join(tpl, "AGENTS.md"), "# Agents\n");
+    mkdirSync(path.join(tpl, "docs", "adr"), { recursive: true });
+    writeFileSync(path.join(tpl, "docs", "adr", "0001-demo.md"), "# ADR 1\n");
+    mkdirSync(path.join(tpl, "src"), { recursive: true });
+    writeFileSync(path.join(tpl, "src", "index.ts"), "export const ok = true;\n");
+    tplGit("add", "-A");
+    tplGit("commit", "-q", "-m", "initial commit");
+    gitWorktreeTemplate = { dir: tpl, baseCommit: tplGit("rev-parse", "HEAD") };
+  }
   const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-repo-ctx-")));
+  cpSync(gitWorktreeTemplate.dir, dir, { recursive: true });
   const runGit = (...args: string[]) =>
     execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  runGit("init", "-q", "-b", "main");
-  runGit("config", "user.name", "Turbo Test");
-  runGit("config", "user.email", "turbo@test.local");
-  writeFileSync(path.join(dir, "README.md"), "# Demo\n");
-  writeFileSync(path.join(dir, "AGENTS.md"), "# Agents\n");
-  mkdirSync(path.join(dir, "docs", "adr"), { recursive: true });
-  writeFileSync(path.join(dir, "docs", "adr", "0001-demo.md"), "# ADR 1\n");
-  mkdirSync(path.join(dir, "src"), { recursive: true });
-  writeFileSync(path.join(dir, "src", "index.ts"), "export const ok = true;\n");
-  runGit("add", "-A");
-  runGit("commit", "-q", "-m", "initial commit");
-  const baseCommit = runGit("rev-parse", "HEAD");
-  return { dir, baseCommit, git: runGit };
+  return { dir, baseCommit: gitWorktreeTemplate.baseCommit, git: runGit };
 }
 
 describe("buildRepoContextSnapshot", () => {
@@ -119,19 +129,27 @@ describe("buildRepoContextSnapshot", () => {
 
   it("stays strictly at or under 2048 UTF-8 bytes even with 200 changed files and many commits", async () => {
     const { dir, baseCommit, git } = createGitWorktree();
-    git("checkout", "-q", "-b", "turbo/feat/02-large");
-    mkdirSync(path.join(dir, "src", "many"), { recursive: true });
-    for (let i = 0; i < 200; i++) {
-      const name = `file-${String(i).padStart(3, "0")}-long-segment-name.ts`;
-      writeFileSync(path.join(dir, "src", "many", name), `export const v${i} = ${i};\n`);
-    }
-    git("add", "-A");
-    git("commit", "-q", "-m", "add two hundred generated files for stress testing snapshot cap");
+    const stream: string[] = [];
+    const addCommit = (parent: string, msg: string, files: [string, string][]) => {
+      stream.push("commit refs/heads/turbo/feat/02-large");
+      stream.push("committer Turbo Test <turbo@test.local> 1700000000 +0000");
+      stream.push(`data ${Buffer.byteLength(msg, "utf8")}\n${msg}`);
+      if (parent) stream.push(`from ${parent}`);
+      for (const [rel, body] of files) {
+        stream.push(`M 100644 inline ${rel}`);
+        stream.push(`data ${Buffer.byteLength(body, "utf8")}\n${body}`);
+      }
+    };
+    const bulk: [string, string][] = Array.from({ length: 200 }, (_, i) => [
+      `src/many/file-${String(i).padStart(3, "0")}-long-segment-name.ts`,
+      `export const v${i} = ${i};\n`,
+    ]);
+    addCommit(baseCommit, "add two hundred generated files for stress testing snapshot cap\n", bulk);
     for (let i = 0; i < 20; i++) {
-      writeFileSync(path.join(dir, "src", "many", `extra-${i}.ts`), `export const e${i} = ${i};\n`);
-      git("add", "-A");
-      git("commit", "-q", "-m", `commit number ${i} with extra descriptive context message for cap testing`);
+      addCommit("", `commit number ${i} with extra descriptive context message for cap testing\n`, [[`src/many/extra-${i}.ts`, `export const e${i} = ${i};\n`]]);
     }
+    execFileSync("git", ["fast-import", "--quiet"], { cwd: dir, input: stream.join("\n") + "\n", encoding: "utf8" });
+    git("checkout", "-q", "turbo/feat/02-large");
 
     const snapshot = await buildRepoContextSnapshot({
       worktreePath: dir,
@@ -219,6 +237,8 @@ describe("repo context prompt wiring", () => {
       ),
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
+      worktreeManager: fastWorktreeManager,
     });
 
     expect(result.exitCode).toBe(0);

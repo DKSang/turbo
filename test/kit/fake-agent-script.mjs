@@ -57,8 +57,7 @@ for (const [rel, content] of Object.entries(spec.writes ?? {})) {
 if (spec.commit !== false && (Object.keys(spec.writes ?? {}).length > 0 || toolWrites > 0)) {
   const git = (...a) => run("git", ["-c", "user.name=fake-agent", "-c", "user.email=fake@example.invalid", ...a]);
   await git("add", "-A");
-  const nothingStaged = (await git("diff", "--cached", "--quiet")).status === 0;
-  if (!nothingStaged) await git("commit", "-m", spec.commitMessage ?? "fake agent work");
+  await git("commit", "-m", spec.commitMessage ?? "fake agent work");
 }
 
 if (spec.barrier) {

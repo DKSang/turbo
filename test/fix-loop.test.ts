@@ -4,6 +4,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -12,13 +14,15 @@ const GOOD = { "greeting.txt": "hello\n" };
 const BAD = { "bad.py": "x = 1  # noqa\n" };
 const FIXED = { "bad.py": "x = 1\n" };
 
-async function turbo(repo: TargetRepo, script: (call: FakeInvocation) => FakeAgentSpec) {
+async function turbo(repo: TargetRepo, script: (call: FakeInvocation) => FakeAgentSpec, options: { realGuardrail?: boolean } = {}) {
   const lines: string[] = [];
   const result = await runTurbo({
     targetRepo: repo.root,
     agents: fakeAgents(fakeAgent(script)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
+    ...(options.realGuardrail ? {} : { guardrailGate: fastGuardrailGate(repo.root) }),
+    worktreeManager: fastWorktreeManager,
   });
   return { ...result, output: lines.join("\n") };
 }
@@ -101,7 +105,7 @@ describe("the fix loop", () => {
     repo.git("add", "-A");
     repo.git("commit", "-q", "-m", "corrupt guardrail configuration");
 
-    const r = await turbo(repo, () => ({ writes: GOOD }));
+    const r = await turbo(repo, () => ({ writes: GOOD }), { realGuardrail: true });
 
     expect(r.exitCode).toBe(2);
     expect(readRecord(repo).fix_rounds).toBe(0);
@@ -152,6 +156,8 @@ describe("task status belongs to Turbo", () => {
       ),
       out: (l) => lines.push(l),
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
+      worktreeManager: fastWorktreeManager,
     });
 
     expect(result.exitCode).toBe(2);

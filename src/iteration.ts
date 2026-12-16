@@ -1,6 +1,7 @@
 import type { Sandbox } from "@ai-hero/sandcastle";
 import { providerFor, usesAntigravity, type AgentConfig, type Agents } from "./agents.js";
 import type { Role } from "./evidence.js";
+import { git } from "./git.js";
 import { openSafetySession, type HookDenial, type SafetySession } from "./hooks.js";
 import type { EffortLevel } from "./model-config.js";
 import { reapAgentProcesses } from "./process-tree.js";
@@ -117,7 +118,7 @@ export async function runIteration(options: RunIterationOptions): Promise<Iterat
           logging: { type: "file", path: options.logFile },
         }),
       );
-      const dirty = options.checkDirty ? (await sandbox.exec("git status --porcelain")).stdout.trim() !== "" : false;
+      const dirty = options.checkDirty ? (await git(sandbox.worktreePath, "status", "--porcelain")).stdout.trim() !== "" : false;
       const completionSignal = result.completionSignal !== undefined;
       const problem = describeProblem(options.role, options.fixRound, options.completionSignal !== undefined && !completionSignal, dirty);
       return {

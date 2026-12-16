@@ -586,6 +586,7 @@ class HarnessConfig:
     source_path: str = ""
     source_sha256: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    watched_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (

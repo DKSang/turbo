@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { defaultAgents } from "../src/agents.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent", body: "Add a greeting file that says hello." };
@@ -22,6 +24,8 @@ async function turbo(repo: TargetRepo, implementer: Script, reviewer: Script) {
     agents: fakeAgents(fakeAgent(implementer), fakeAgent(reviewer)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
+    guardrailGate: fastGuardrailGate(repo.root),
+    worktreeManager: fastWorktreeManager,
   });
   return { ...result, output: lines.join("\n") };
 }

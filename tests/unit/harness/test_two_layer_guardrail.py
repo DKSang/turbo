@@ -7,12 +7,16 @@ exceptions (they apply to both layers); it can never switch a Turbo layer off wh
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from harness import cli as harness_cli
 
 ENGINE_ROOT = Path(__file__).resolve().parents[3]
 CLI = ENGINE_ROOT / "harness" / "cli.py"
@@ -46,18 +50,20 @@ def _write(root: Path, rel: str, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def _check(worktree: Path, *extra: str) -> tuple[int, dict | None, str]:
-    proc = subprocess.run(
-        [sys.executable, str(CLI), "--repo-root", str(worktree), "check", "--fast", "--format", "json", *extra],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+def _run_in_process(argv: list[str]) -> tuple[int, dict | None, str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+        code = harness_cli.main(argv)
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(stdout_buf.getvalue())
     except ValueError:
         data = None
-    return proc.returncode, data, proc.stderr
+    return code, data, stderr_buf.getvalue()
+
+
+def _check(worktree: Path, *extra: str) -> tuple[int, dict | None, str]:
+    return _run_in_process(["--repo-root", str(worktree), "check", "--fast", "--format", "json", *extra])
 
 
 def _turbo_layer(worktree: Path, repo_config: Path | None = None) -> tuple[int, dict | None, str]:
@@ -171,17 +177,7 @@ class TestRepoCannotSwitchOffATurboLayer(TwoLayerFixture):
 
 
 def _policy_hash(*extra: str) -> tuple[int, dict | None, str]:
-    proc = subprocess.run(
-        [sys.executable, str(CLI), "policy-hash", *extra],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        data = None
-    return proc.returncode, data, proc.stderr
+    return _run_in_process(["policy-hash", *extra])
 
 
 class TestPolicyHashCommand(TwoLayerFixture):

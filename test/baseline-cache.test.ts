@@ -2,7 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createGuardrailGate, defaultBaselineCacheDir } from "../src/guardrail.js";
-import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
+import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 import { A, B, plan, runFolder, taskOf, turbo } from "./kit/turbo-run.js";
 
 const NOQA = "x = 1  # noqa\n";
@@ -44,10 +44,31 @@ function commitFiles(repo: TargetRepo, files: Record<string, string>, message: s
   return repo.git("rev-parse", "HEAD").trim();
 }
 
-function repoWithLayers(files: Record<string, string> = { "harness.yaml": BAN_FOO, "old.py": NOQA + "FORBIDDEN_FOO = 1\n" }) {
+const DEFAULT_LAYER_FILES: Record<string, string> = { "harness.yaml": BAN_FOO, "old.py": NOQA + "FORBIDDEN_FOO = 1\n" };
+let defaultLayersTemplate: { root: string; baseCommit: string } | undefined;
+let populatedLayersTemplate: { root: string; baseCommit: string } | undefined;
+
+function repoWithLayers(files?: Record<string, string>) {
+  if (!files) {
+    if (!defaultLayersTemplate) {
+      const tpl = buildTargetRepo();
+      const baseCommit = commitFiles(tpl, DEFAULT_LAYER_FILES, "base with findings");
+      defaultLayersTemplate = { root: tpl.root, baseCommit };
+    }
+    return { repo: cloneTargetRepo(defaultLayersTemplate.root), baseCommit: defaultLayersTemplate.baseCommit };
+  }
   const repo = buildTargetRepo();
   const baseCommit = commitFiles(repo, files, "base with findings");
   return { repo, baseCommit };
+}
+
+async function repoWithPopulatedCache() {
+  if (!populatedLayersTemplate) {
+    const { repo, baseCommit } = repoWithLayers();
+    await createGuardrailGate({ repoRoot: repo.root }).prepareBaseline(repo.root, { baseCommit });
+    populatedLayersTemplate = { root: repo.root, baseCommit };
+  }
+  return { repo: cloneTargetRepo(populatedLayersTemplate.root), baseCommit: populatedLayersTemplate.baseCommit };
 }
 
 describe("baseline cache hit and invalidation keys", () => {
@@ -180,9 +201,8 @@ describe("corrupt, truncated, unreadable, or schema-invalid cache entries", () =
       }),
     ],
   ])("treats %s as a cache miss and atomically rewrites a valid entry", async (_label, payloadTemplate) => {
-    const { repo, baseCommit } = repoWithLayers();
+    const { repo, baseCommit } = await repoWithPopulatedCache();
     const gate = createGuardrailGate({ repoRoot: repo.root });
-    await gate.prepareBaseline(repo.root, { baseCommit });
 
     const cacheDir = defaultBaselineCacheDir(repo.root);
     const turboFile = readdirSync(cacheDir).find((f) => f.startsWith("turbo-") && f.endsWith(".json"))!;
@@ -209,9 +229,8 @@ describe("corrupt, truncated, unreadable, or schema-invalid cache entries", () =
   });
 
   it("treats an unreadable cache path (directory at entry path) as a miss without crashing", async () => {
-    const { repo, baseCommit } = repoWithLayers();
+    const { repo, baseCommit } = await repoWithPopulatedCache();
     const gate = createGuardrailGate({ repoRoot: repo.root });
-    await gate.prepareBaseline(repo.root, { baseCommit });
 
     const cacheDir = defaultBaselineCacheDir(repo.root);
     const turboFile = readdirSync(cacheDir).find((f) => f.startsWith("turbo-") && f.endsWith(".json"))!;
@@ -261,6 +280,7 @@ describe("two-task Turbo run shares the cached baseline", () => {
     const r = await turbo(repo, {
       orchestrator: { say: plan(["demo/01-alpha"], ["demo/02-beta"]) },
       implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "ok\n" } }),
+      realGuardrail: true,
     });
 
     expect(r.exitCode).toBe(0);

@@ -926,6 +926,10 @@ def load_config(
         loaded_files.append(exceptions_path)
 
     source_sha = compute_config_hash(loaded_files, cfg_root)
+    watched_candidates = list(loaded_files)
+    if exceptions_path is not None:
+        watched_candidates.append(exceptions_path)
+    watched_files = tuple(sorted({str(p.resolve()) for p in watched_candidates}))
 
     ci_provider = hooks_raw.get("ci_provider", "github")
     if not isinstance(ci_provider, str) or not ci_provider.strip():
@@ -975,6 +979,7 @@ def load_config(
             source_path=normalize_posix_path(main_path, cfg_root),
             source_sha256=source_sha,
             raw=merged,
+            watched_files=watched_files,
         )
     except SchemaValidationError as exc:
         raise ConfigError(f"Schema validation failed for {main_path}: {exc}") from exc

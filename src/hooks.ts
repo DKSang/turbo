@@ -1,11 +1,108 @@
 import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileSafe } from "./evidence.js";
 import { pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
 
 const execFileAsync = promisify(execFile);
+
+interface CompiledPolicyTemplate {
+  baseFields: Record<string, unknown>;
+  engineProtected: string[];
+}
+
+const compiledPolicyMemo = new Map<string, CompiledPolicyTemplate>();
+
+function canonPath(raw: string): string {
+  const abs = path.resolve(raw);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let resolved = existsSync(cur) ? realpathSync.native(cur) : cur;
+  if (parts.length > 0) resolved = path.join(resolved, ...parts);
+  if (resolved.startsWith("\\\\?\\")) resolved = resolved.slice(4);
+  const posix = resolved.replaceAll("\\", "/");
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function canonicalPolicyJson(body: Record<string, unknown>, pretty = false): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of Object.keys(body).sort()) ordered[key] = body[key];
+  return pretty ? JSON.stringify(ordered, null, 2) + "\n" : JSON.stringify(ordered);
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function canMemoizeRepoConfig(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  let inExtends = false;
+  for (const line of lines) {
+    if (/^\s*#/.test(line) || line.trim() === "") continue;
+    if (/^extends\s*:/.test(line)) {
+      const rest = line.slice(line.indexOf(":") + 1).trim();
+      if (rest !== "" && rest !== "[]") return false;
+      inExtends = rest === "";
+      continue;
+    }
+    if (inExtends) {
+      const item = /^\s+-\s*(.+)$/.exec(line);
+      if (item) {
+        const value = item[1]!.trim().replace(/^['"]|['"]$/g, "");
+        if (!value.startsWith("builtin:")) return false;
+        continue;
+      }
+      if (!/^\s/.test(line)) inExtends = false;
+    }
+  }
+  return true;
+}
+
+function policyMemoKey(root: string, python: string, repoRoot: string): string | undefined {
+  const turboLayerPath = path.join(root, "guardrail", "turbo-layer.yaml");
+  let turboHash: string;
+  try {
+    turboHash = sha256Hex(readFileSync(turboLayerPath, "utf8"));
+  } catch {
+    return undefined;
+  }
+  const repoConfig = repoGuardrailConfig(repoRoot);
+  if (!repoConfig) return JSON.stringify([root, python, turboHash, "none"]);
+  try {
+    const text = readFileSync(repoConfig, "utf8");
+    if (!canMemoizeRepoConfig(text)) return undefined;
+    return JSON.stringify([root, python, turboHash, sha256Hex(text)]);
+  } catch {
+    return undefined;
+  }
+}
+
+function stampSessionPolicy(
+  template: CompiledPolicyTemplate,
+  worktreePath: string,
+  policyPath: string,
+  runDir: string,
+  agyHooksPath: string,
+): void {
+  const body: Record<string, unknown> = {
+    ...template.baseFields,
+    worktree: canonPath(worktreePath),
+    protected_paths: [
+      ...new Set([...template.engineProtected, canonPath(policyPath), canonPath(runDir), canonPath(agyHooksPath)]),
+    ].sort(),
+  };
+  const digest = sha256Hex(canonicalPolicyJson(body, false));
+  body.policy_sha256 = digest;
+  writeFileSync(policyPath, canonicalPolicyJson(body, true), "utf8");
+}
 
 /** One hook denial, as the hook runtime appends it to the task's denial log. */
 export interface HookDenial {
@@ -282,37 +379,56 @@ export function readDenialLog(denialLog: string): HookDenial[] {
  * unconditionally in a `finally` block so staged `.agents/hooks.json` entries never linger in worktrees.
  */
 export async function openSafetySession(o: SafetySessionOptions): Promise<SafetySession> {
+  const root = turboRoot();
   const python = pythonExe(o.python);
-  const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
+  const script = path.join(root, "harness", "core", "turbo_hook.py");
   const hooksDir = path.join(o.runDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);
   const denialLog = path.join(hooksDir, `${fileSafe(o.taskId)}.denials.jsonl`);
   const agyHooksPath = path.join(o.worktreePath, ".agents", "hooks.json");
-  try {
-    await execFileAsync(
-      python,
-      [
-        "-I",
-        script,
-        "compile",
-        "--target",
-        o.repoRoot,
-        "--worktree",
-        o.worktreePath,
-        "--out",
-        policyPath,
-        "--protect",
-        o.runDir,
-        "--protect",
-        agyHooksPath,
-      ],
-      { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
-    );
-  } catch (e) {
-    const err = e as { stderr?: string; message: string };
-    const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
-    throw new Error(`safety hooks could not be installed: ${detail}`);
+  const memoKey = policyMemoKey(root, python, o.repoRoot);
+  const cached = memoKey ? compiledPolicyMemo.get(memoKey) : undefined;
+  if (cached) {
+    stampSessionPolicy(cached, o.worktreePath, policyPath, o.runDir, agyHooksPath);
+  } else {
+    try {
+      await execFileAsync(
+        python,
+        [
+          "-I",
+          script,
+          "compile",
+          "--target",
+          o.repoRoot,
+          "--worktree",
+          o.worktreePath,
+          "--out",
+          policyPath,
+          "--protect",
+          o.runDir,
+          "--protect",
+          agyHooksPath,
+        ],
+        { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
+      );
+    } catch (e) {
+      const err = e as { stderr?: string; message: string };
+      const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
+      throw new Error(`safety hooks could not be installed: ${detail}`);
+    }
+    if (memoKey) {
+      try {
+        const compiled = JSON.parse(readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+        const sessionProtected = new Set([canonPath(policyPath), canonPath(o.runDir), canonPath(agyHooksPath)]);
+        const rawProtected = Array.isArray(compiled.protected_paths)
+          ? compiled.protected_paths.filter((p): p is string => typeof p === "string")
+          : [];
+        const engineProtected = rawProtected.filter((p) => !sessionProtected.has(p));
+        const { worktree: _w, protected_paths: _p, policy_sha256: _s, ...baseFields } = compiled;
+        compiledPolicyMemo.set(memoKey, { baseFields, engineProtected });
+      } catch {}
+    }
   }
   writeFileSync(denialLog, "");
 

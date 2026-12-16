@@ -6,19 +6,27 @@ import { defaultAgents, providerFor } from "../src/agents.js";
 import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
-import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
+import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
 const CUSTOMER = "99999999-cccc-4ccc-8ccc-999999999999";
 const LAB = "11111111-aaaa-4aaa-8aaa-111111111111";
 const CONFIG = `schema_version: 1\nproject:\n  name: sample-target\nextends:\n  - builtin:base\nturbo:\n  customer_workspaces:\n    - "${CUSTOMER}"\n`;
 
+const configTemplates = new Map<string, string>();
+
 function targetWithConfig(config = CONFIG): TargetRepo {
-  const repo = buildTargetRepo([task]);
-  writeFileSync(path.join(repo.root, "harness.yaml"), config);
-  repo.git("add", "-A");
-  repo.git("commit", "-q", "-m", "add guardrail configuration");
-  return repo;
+  let tplRoot = configTemplates.get(config);
+  if (!tplRoot) {
+    const tpl = buildTargetRepo();
+    writeFileSync(path.join(tpl.root, "harness.yaml"), config);
+    tpl.git("add", "-A");
+    tpl.git("commit", "-q", "-m", "add guardrail configuration");
+    tplRoot = tpl.root;
+    configTemplates.set(config, tplRoot);
+  }
+  return cloneTargetRepo(tplRoot, [task]);
 }
 
 async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
@@ -28,6 +36,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
     agents: fakeAgents(fakeAgentUnderHooks(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
+    worktreeManager: fastWorktreeManager,
   });
   return { ...result, output: lines.join("\n") };
 }

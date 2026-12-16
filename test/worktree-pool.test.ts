@@ -339,6 +339,7 @@ describe("worktree lease end-to-end in runTurbo", () => {
           ? { hang: { pidsTo } }
           : { writes: { "beta.txt": "clean\n" } },
       idleTimeoutSeconds: 3,
+      realWorktree: true,
     });
 
     expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([
@@ -366,6 +367,7 @@ describe("worktree lease end-to-end in runTurbo", () => {
     const r = await turbo(repo, {
       orchestrator: { say: plan(["demo/01-alpha"], ["demo/02-beta"]) },
       implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "ok\n" } }),
+      realWorktree: "pool-only",
     });
 
     expect(r.exitCode).toBe(0);
@@ -388,6 +390,7 @@ describe("worktree lease end-to-end in runTurbo", () => {
         taskOf(call) === "Alpha"
           ? { writes: { "alpha-wip.txt": "unsaved\n" } as Record<string, string>, commit: false }
           : { writes: { "beta.txt": "done\n" } as Record<string, string> },
+      realWorktree: "pool-only",
     });
 
     expect(r.exitCode).toBe(2);
@@ -408,10 +411,11 @@ describe("worktree lease end-to-end in runTurbo", () => {
     const repo1 = buildTargetRepo([A]);
     const repo2 = buildTargetRepo([A, B]);
 
-    const r1 = await turbo(repo1, { implementer: { writes: { "alpha.txt": "1\n" } } });
+    const r1 = await turbo(repo1, { implementer: { writes: { "alpha.txt": "1\n" } }, realWorktree: "pool-only" });
     const r2 = await turbo(repo2, {
       orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
       implementer: (call) => ({ writes: { [`${taskOf(call).toLowerCase()}.txt`]: "2\n" } }),
+      realWorktree: "pool-only",
     });
 
     expect(r1.exitCode).toBe(0);

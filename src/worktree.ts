@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -90,21 +90,83 @@ function prepareSandboxGitConfig(repoRoot: string, target: string): string {
   return file;
 }
 
-const refExists = async (repoRoot: string, ref: string): Promise<boolean> =>
-  (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
-
-async function isLinkedWorktree(worktreePath: string): Promise<boolean> {
-  const dotGit = path.join(worktreePath, ".git");
-  if (!existsSync(dotGit)) return false;
+function resolveCommonGitDir(repoRoot: string): string | undefined {
+  const dotGit = path.join(repoRoot, ".git");
   try {
-    if (!statSync(dotGit).isFile()) return false;
+    const st = statSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (!st.isFile()) return undefined;
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
+    if (!match) return undefined;
+    const gitDir = path.resolve(repoRoot, match[1]!.trim());
+    const commonFile = path.join(gitDir, "commondir");
+    if (existsSync(commonFile)) return path.resolve(gitDir, readFileSync(commonFile, "utf8").trim());
+    return gitDir;
   } catch {
-    return false;
+    return undefined;
   }
-  const top = await gitWithin(worktreePath, WORKTREE_TIMEOUT_MS, ...FLAGS, "rev-parse", "--show-toplevel");
-  if (top.exitCode !== 0 || !top.stdout.trim()) return false;
+}
+
+function resolveWorktreeGitDir(worktreePath: string): string | undefined {
+  const dotGit = path.join(worktreePath, ".git");
   try {
-    return samePath(realpathSync.native(top.stdout.trim()), realpathSync.native(worktreePath));
+    if (!statSync(dotGit).isFile()) return undefined;
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
+    if (!match) return undefined;
+    return path.resolve(worktreePath, match[1]!.trim());
+  } catch {
+    return undefined;
+  }
+}
+
+async function refExists(repoRoot: string, ref: string): Promise<boolean> {
+  const gitDir = resolveCommonGitDir(repoRoot);
+  if (!gitDir) {
+    return (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
+  }
+  if (existsSync(path.join(gitDir, ...ref.split("/")))) return true;
+  const packedRefs = path.join(gitDir, "packed-refs");
+  if (!existsSync(packedRefs)) return false;
+  try {
+    const content = readFileSync(packedRefs, "utf8");
+    for (const line of content.split(/\r?\n/)) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const space = line.indexOf(" ");
+      if (space !== -1 && line.slice(space + 1).trim() === ref) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isBranchRegisteredInWorktree(repoRoot: string, branch: string): boolean {
+  const gitDir = resolveCommonGitDir(repoRoot);
+  if (!gitDir) return false;
+  const expected = `ref: refs/heads/${branch}`;
+  try {
+    if (readFileSync(path.join(gitDir, "HEAD"), "utf8").trim() === expected) return true;
+  } catch {}
+  const worktreesDir = path.join(gitDir, "worktrees");
+  if (!existsSync(worktreesDir)) return false;
+  try {
+    for (const entry of readdirSync(worktreesDir)) {
+      try {
+        if (readFileSync(path.join(worktreesDir, entry, "HEAD"), "utf8").trim() === expected) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+function isLinkedWorktree(worktreePath: string): boolean {
+  const dotGit = path.join(worktreePath, ".git");
+  const gitDir = resolveWorktreeGitDir(worktreePath);
+  if (!gitDir) return false;
+  try {
+    if (!statSync(gitDir).isDirectory()) return false;
+    const backRef = path.join(gitDir, "gitdir");
+    if (!existsSync(backRef)) return false;
+    const recordedDotGit = path.resolve(gitDir, readFileSync(backRef, "utf8").trim());
+    return samePath(realpathSync.native(recordedDotGit), realpathSync.native(dotGit));
   } catch {
     return false;
   }
@@ -117,23 +179,29 @@ async function isCleanWithIgnored(worktreePath: string): Promise<boolean> {
 
 async function destroyWorktree(repoRoot: string, target: string): Promise<void> {
   try {
-    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
-    await rm(toLongPath(target), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 });
-    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
+    const removed = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
+    const longTarget = toLongPath(target);
+    if (existsSync(longTarget)) await rm(longTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    const cfgPath = sandboxGitConfigPath(repoRoot, target);
+    if (existsSync(cfgPath)) await rm(cfgPath, { force: true, maxRetries: 5, retryDelay: 200 });
+    if (removed.exitCode !== 0) await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
   } catch {}
 }
 
 async function resetWorktree(repoRoot: string, slotPath: string, branch: string, baseBranch: string): Promise<boolean> {
-  if (!(await isLinkedWorktree(slotPath))) return false;
-  if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, "reset", "--hard")).exitCode !== 0) return false;
-  if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
+  if (!isLinkedWorktree(slotPath)) return false;
   const checkoutArgs = (await refExists(repoRoot, `refs/heads/${branch}`))
     ? ["checkout", "--force", branch]
     : ["checkout", "--force", "-b", branch, baseBranch];
   if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, ...checkoutArgs)).exitCode !== 0) return false;
   if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
   if (!(await isCleanWithIgnored(slotPath))) return false;
+  const gitDir = resolveWorktreeGitDir(slotPath);
+  if (gitDir) {
+    try {
+      return readFileSync(path.join(gitDir, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
+    } catch {}
+  }
   const head = await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, "symbolic-ref", "--short", "-q", "HEAD");
   return head.exitCode === 0 && head.stdout.trim() === branch;
 }
@@ -146,12 +214,17 @@ export async function removeWorktree(repoRoot: string, target: string): Promise<
   await destroyWorktree(repoRoot, target);
 }
 
+interface WorktreeLeaseManagerOptions {
+  pool?: boolean;
+}
+
 /**
  * Create a run-scoped worktree lease manager for `repoRoot`. Serializes `.git` worktree operations, prepares sandbox
  * gitconfigs with identity fallback, preserves dirty worktrees on release, parks clean worktrees for reuse within this
  * run, and destroys idle slots on `close()`.
  */
-export function createWorktreeLeaseManager(repoRoot: string): WorktreeLeaseManager {
+export function createWorktreeLeaseManager(repoRoot: string, options: WorktreeLeaseManagerOptions = {}): WorktreeLeaseManager {
+  const poolEnabled = options.pool ?? true;
   let lockTail: Promise<unknown> = Promise.resolve();
   const idle: string[] = [];
   let nextSlot = 0;
@@ -196,9 +269,7 @@ export function createWorktreeLeaseManager(repoRoot: string): WorktreeLeaseManag
 
   async function prepareWorktree(branch: string, baseBranch: string): Promise<string> {
     const target = worktreePathFor(repoRoot, branch);
-    const registered = (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "list", "--porcelain")).stdout;
-    const alreadyRegistered = registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`);
-    if (alreadyRegistered) return target;
+    if (isBranchRegisteredInWorktree(repoRoot, branch)) return target;
     if (await acquirePooledWorktree(branch, baseBranch, target)) return target;
     const args = (await refExists(repoRoot, `refs/heads/${branch}`)) ? [target, branch] : ["-b", branch, target, baseBranch];
     const add = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "add", ...args);
@@ -212,8 +283,7 @@ export function createWorktreeLeaseManager(repoRoot: string): WorktreeLeaseManag
 
   async function parkWorktree(target: string): Promise<boolean> {
     await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
-    if (!(await isLinkedWorktree(target))) return false;
-    if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "reset", "--hard")).exitCode !== 0) return false;
+    if (!isLinkedWorktree(target)) return false;
     if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
     if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, ...noHooksFlag(repoRoot), "checkout", "--detach", "--force", "HEAD")).exitCode !== 0) {
       return false;
@@ -253,7 +323,7 @@ export function createWorktreeLeaseManager(repoRoot: string): WorktreeLeaseManag
             const dirty = status.exitCode !== 0 || status.stdout.trim() !== "";
             if (dirty) return;
             let parked = false;
-            if (!closed && isPooledWorktreePath(repoRoot, worktreePath)) {
+            if (poolEnabled && !closed && isPooledWorktreePath(repoRoot, worktreePath)) {
               try {
                 parked = await parkWorktree(worktreePath);
               } catch {}

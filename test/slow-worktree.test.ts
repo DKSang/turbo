@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
 import { buildTargetRepo } from "./kit/target-repo.js";
 
 const SECONDS_PAST_SANDCASTLES_30S_WORKTREE_CAP = 35;
@@ -19,6 +20,7 @@ describe("a target repo whose worktree creation is slow", () => {
       agents: fakeAgents(fakeAgent({ writes: { "greeting.txt": "hello\n" }, commitMessage: "add greeting" })),
       out: (l) => lines.push(l),
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
     });
 
     expect(existsSync(marker)).toBe(true);

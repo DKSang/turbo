@@ -12,7 +12,7 @@ describe("a scripted agent that is slow but not silent", () => {
     const repo = buildTargetRepo([A]);
     writeFileSync(path.join(repo.root, ".git", "hooks", "post-commit"), `#!/bin/sh\nsleep ${COMMIT_HOOK_SECONDS_PAST_THE_IDLE_TIMEOUT}\n`);
 
-    const r = await turbo(repo, { implementer: { writes: { "alpha.txt": "x\n" } }, idleTimeoutSeconds: IDLE_TIMEOUT_SECONDS });
+    const r = await turbo(repo, { implementer: { writes: { "alpha.txt": "x\n" } }, idleTimeoutSeconds: IDLE_TIMEOUT_SECONDS, realWorktree: true });
 
     expect(r.results.map((x) => [x.task.id, x.outcome, x.reason])).toEqual([["demo/01-alpha", "handed-off", undefined]]);
   });
