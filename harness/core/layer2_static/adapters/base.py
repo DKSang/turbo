@@ -11,16 +11,25 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from harness.core.schema import (
     CheckContext,
     Finding,
+    HarnessConfig,
     Layer,
     Scope,
     Severity,
     normalize_posix_path,
 )
+
+
+def enabled_layer2_section(config: HarnessConfig, key: str) -> Any:
+    """Return layer2_static[key] when present and not disabled, else None."""
+    sec = config.layer2_static.get(key)
+    if not isinstance(sec, Mapping) or sec.get("enabled") is False:
+        return None
+    return sec
 
 DEFAULT_MAX_FINDINGS_PER_RULE = 5
 DEFAULT_TIMEOUT_SECONDS = 120.0

@@ -8,14 +8,16 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     Severity,
     match_glob,
@@ -438,6 +440,19 @@ def _git_working_and_staged_paths(
     return sorted(paths)
 
 
+def _has_invalid_banned_regex(entries: Sequence[object]) -> bool:
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_regex = entry.get("regex")
+        if isinstance(raw_regex, str) and raw_regex:
+            try:
+                re.compile(raw_regex)
+            except re.error:
+                return True
+    return False
+
+
 class BannedPatternsCheck:
     """Layer 1 check evaluating declarative and built-in structural banned patterns."""
 
@@ -446,6 +461,14 @@ class BannedPatternsCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "file_scoped"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        raw_list = config.layer1_arch.get("banned_patterns")
+        entries = list(raw_list) if isinstance(raw_list, list) else []
+        return {
+            "banned_patterns": entries,
+            "source_path": (config.source_path or "harness.yaml") if _has_invalid_banned_regex(entries) else "",
+        }
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         rules, findings = _collect_rules(ctx)
@@ -464,6 +487,9 @@ class ProtectedBaselineCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return list(config.anti_tamper.protected_baseline_paths)
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         patterns = ctx.config.anti_tamper.protected_baseline_paths

@@ -6,18 +6,29 @@ import importlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from harness.core.layer2_static.adapters.base import (
     SubprocessOutcome,
     ToolAdapter,
     cap_findings,
+    enabled_layer2_section,
     ensure_flag,
     execution_error_finding,
     parse_json_output,
     safe_rel_path,
 )
-from harness.core.schema import CheckContext, CheckPlugin, FileScope, Finding, Layer, Scope, Severity
+from harness.core.schema import (
+    CheckContext,
+    CheckPlugin,
+    FileScope,
+    Finding,
+    HarnessConfig,
+    Layer,
+    RiskTier,
+    Scope,
+    Severity,
+)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _TSC_LINE_RE = re.compile(
@@ -479,6 +490,9 @@ class TypeScriptTscCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "typescript")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
         if sec is None or sec.get("tsc_enabled") is False:
@@ -516,6 +530,9 @@ class TypeScriptFastLintCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "typescript")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -586,6 +603,9 @@ class TypeScriptEslintCheck:
     fast: bool = False
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "typescript")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
         if sec is None or sec.get("eslint_enabled") is False:
@@ -626,6 +646,9 @@ class TypeScriptDepCruiserCheck:
     fast: bool = False
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "typescript")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
         if sec is None:
@@ -664,6 +687,9 @@ class TypeScriptKnipCheck:
     scope: Scope = "code"
     fast: bool = False
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "typescript")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "typescript")
@@ -1012,6 +1038,9 @@ class SqlglotAstCheck:
     fast: bool = True
     file_scope: FileScope = "file_scoped"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "sql")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "sql")
         if sec is None or sec.get("sqlglot_enabled") is False:
@@ -1073,6 +1102,9 @@ class SqlfluffCheck:
     scope: Scope = "code"
     fast: bool = False
     file_scope: FileScope = "file_scoped"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "sql")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _stack_section(ctx, "sql")
@@ -1190,6 +1222,10 @@ class AstGrepCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "file_scoped"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        sec = config.layer2_static.get("ast_grep")
+        return sec if isinstance(sec, Mapping) else {}
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_sec = ctx.config.layer2_static.get("ast_grep")

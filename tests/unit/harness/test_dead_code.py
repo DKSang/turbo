@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 ENGINE_ROOT = Path(__file__).resolve().parents[3]
@@ -70,6 +71,9 @@ class _CountingPlugin:
         self.scope = inner.scope
         self.fast = inner.fast
         self.file_scope: FileScope = plugin_file_scope(inner)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         self._counts[self.id] = self._counts.get(self.id, 0) + 1

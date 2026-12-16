@@ -9,6 +9,7 @@ from typing import Any, Sequence
 from harness.core.layer2_static.adapters.base import (
     SubprocessOutcome,
     ToolAdapter,
+    enabled_layer2_section,
     ensure_flag,
     execution_error_finding,
     parse_json_output,
@@ -19,7 +20,9 @@ from harness.core.schema import (
     CheckPlugin,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     normalize_posix_path,
 )
@@ -555,6 +558,9 @@ class PythonRuffCheck:
     fast: bool = True
     file_scope: FileScope = "file_scoped"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
         if sec is None or sec.get("ruff_enabled") is False:
@@ -608,6 +614,9 @@ class PythonFastTypeCheck:
     scope: Scope = "code"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -664,6 +673,9 @@ class PythonTachCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
         if sec is None:
@@ -703,6 +715,9 @@ class PythonMypyCheck:
     scope: Scope = "code"
     fast: bool = False
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
@@ -760,6 +775,9 @@ class PythonImportLinterCheck:
     fast: bool = False
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)
         if sec is None:
@@ -796,6 +814,9 @@ class PythonPytestGateCheck:
     scope: Scope = "code"
     fast: bool = False
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "python")
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _python_config(ctx)

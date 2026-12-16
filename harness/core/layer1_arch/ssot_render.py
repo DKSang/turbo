@@ -38,7 +38,9 @@ from harness.core.schema import (
     Finding,
     HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
+    full_rule_config_payload,
     match_glob,
     normalize_posix_path,
 )
@@ -1506,6 +1508,12 @@ class SsotRenderDriftCheck:
     scope: Scope = "docs"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        renders = config.layer1_arch.get("ssot_renders")
+        if not isinstance(renders, list) or not renders:
+            return None
+        return full_rule_config_payload(config)
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         raw_renders = ctx.config.layer1_arch.get("ssot_renders")

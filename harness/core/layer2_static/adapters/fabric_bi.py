@@ -13,12 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
+from harness.core.layer2_static.adapters.base import enabled_layer2_section
 from harness.core.schema import (
     DEFAULT_IGNORED_DIRS,
     CheckContext,
     FileScope,
     Finding,
+    HarnessConfig,
     Layer,
+    RiskTier,
     Scope,
     Severity,
     match_glob,
@@ -1991,6 +1994,9 @@ class FabricBiCodeCheck:
     fast: bool = True
     file_scope: FileScope = "repo_wide"
 
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "fabric_bi")
+
     def run(self, ctx: CheckContext) -> list[Finding]:
         cfg = _parse_fabric_bi_config(ctx)
         if cfg is None:
@@ -2131,6 +2137,9 @@ class FabricBiDocSymbolsCheck:
     scope: Scope = "docs"
     fast: bool = True
     file_scope: FileScope = "repo_wide"
+
+    def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
+        return enabled_layer2_section(config, "fabric_bi")
 
     def _resolve_model_for_doc(self, rel_doc: str, cfg: FabricBiConfig) -> str | None:
         for doc_glob, model_rel in cfg.doc_symbol_targets:
