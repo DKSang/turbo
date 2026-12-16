@@ -852,11 +852,24 @@ export function createGuardrailGate(gateOptions: GuardrailGateOptions = {}): Gua
   };
 }
 
+async function resolveWorktreeOverride(rawPath: string): Promise<string> {
+  const abs = path.resolve(rawPath);
+  try {
+    const top = await git(abs, "rev-parse", "--show-toplevel");
+    const root = top.stdout.trim();
+    if (top.exitCode === 0 && root) return path.resolve(root);
+  } catch {}
+  return abs;
+}
+
 /**
  * Run both guardrail layers on the worktree's changed files against the task's staged baseline snapshot.
  * Strictly read-only: never writes the baseline, policy, cache, worktree, or task run record.
  */
-export async function runSelfCheck(specPath: string, options: { out?: (line: string) => void } = {}): Promise<SelfCheckOutcome> {
+export async function runSelfCheck(
+  specPath: string,
+  options: { out?: (line: string) => void; worktreePath?: string } = {},
+): Promise<SelfCheckOutcome> {
   const out = options.out ?? ((l: string) => console.log(l));
   let spec: SelfCheckSpec;
   try {
@@ -865,8 +878,9 @@ export async function runSelfCheck(specPath: string, options: { out?: (line: str
     out(`self-check error: ${(e as Error).message}`);
     return { exitCode: 2, results: [] };
   }
+  const targetWorktree = options.worktreePath ? await resolveWorktreeOverride(options.worktreePath) : spec.worktreePath;
   const gate = createGuardrailGate({ repoRoot: spec.repoRoot, ...(spec.python ? { python: spec.python } : {}) });
-  const { passed, results } = await gate.evaluate(spec.worktreePath, {
+  const { passed, results } = await gate.evaluate(targetWorktree, {
     baseCommit: spec.baseCommit,
     baselines: spec.baselines,
     includeWorkingTree: true,
