@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
@@ -692,6 +693,38 @@ def compute_config_hash(source_files: Sequence[Path], repo_root: Path) -> str:
         hasher.update(full.read_bytes())
         hasher.update(b"\0")
     return hasher.hexdigest()
+
+
+def compute_layers_policy_hash(
+    layer_configs: Sequence[tuple[str, HarnessConfig]],
+    *,
+    today: str | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 of the resolved effective guardrail layer configurations."""
+    if today is not None:
+        try:
+            date.fromisoformat(today)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid --today date (expected YYYY-MM-DD): {today!r}") from exc
+    has_exceptions = any(bool(cfg.exceptions) for _, cfg in layer_configs)
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "layers": [
+            {"layer": layer_name, "config": cfg.to_dict()}
+            for layer_name, cfg in layer_configs
+        ],
+    }
+    if has_exceptions:
+        payload["utc_today"] = (
+            today if today is not None else datetime.now(timezone.utc).date().isoformat()
+        )
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def load_exceptions(

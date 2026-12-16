@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeF
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { guardrailsPassed, runGuardrails } from "../src/guardrail.js";
+import { createGuardrailGate } from "../src/guardrail.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
@@ -50,45 +50,45 @@ describe("Seam 2: two guardrail layers on one engine", () => {
   it("fails on a repo rule violation even though the Turbo layer passes", async () => {
     const { repoRoot, worktree } = twoDirs({ yaml: BAN_FOO }, { "a.py": "FORBIDDEN_FOO = 1\n" });
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results.map((r) => [r.layer, r.status])).toEqual([["turbo", "pass"], ["repo", "fail"]]);
     expect(results[1]!.findings.map((f) => f.rule_id)).toContain("REPO.BAN.FOO");
-    expect(guardrailsPassed(results)).toBe(false);
+    expect(passed).toBe(false);
   });
 
   it("fails on a Turbo rule violation even though the repo layer passes", async () => {
     const { repoRoot, worktree } = twoDirs({ yaml: "layer2_static:\n  comments_slop:\n    require_ticket_for_todo: false\n" }, { "a.py": "# TODO: later\n" });
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results.map((r) => [r.layer, r.status])).toEqual([["turbo", "fail"], ["repo", "pass"]]);
-    expect(guardrailsPassed(results)).toBe(false);
+    expect(passed).toBe(false);
   });
 
   it("passes when both layers pass", async () => {
     const { repoRoot, worktree } = twoDirs({ yaml: BAN_FOO }, { "a.py": "x = 1\n" });
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
     expect(results.map((r) => [r.layer, r.status])).toEqual([["turbo", "pass"], ["repo", "pass"]]);
-    expect(guardrailsPassed(results)).toBe(true);
+    expect(passed).toBe(true);
   });
 
   it("lets a declared repo exception suppress the matching Turbo-layer finding", async () => {
     const { repoRoot, worktree } = twoDirs({ yaml: "", exceptions: waiver(NOQA_RULE) }, { "bad.py": NOQA });
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results[0]!.layer).toBe("turbo");
     expect(results[0]!.status).toBe("pass");
     expect(results[0]!.findings.map((f) => [f.rule_id, f.waived_by])).toEqual([[NOQA_RULE, "EXC-1"]]);
-    expect(guardrailsPassed(results)).toBe(true);
+    expect(passed).toBe(true);
   });
 
   it("does not let a file in the task's worktree waive anything", async () => {
     const { repoRoot, worktree } = twoDirs(undefined, { "bad.py": NOQA, "harness/project/exceptions.yaml": waiver(NOQA_RULE) });
     put(worktree, "harness.yaml", HEADER);
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results.map((r) => [r.layer, r.status])).toEqual([["turbo", "fail"]]);
   });
@@ -99,20 +99,20 @@ describe("Seam 2: two guardrail layers on one engine", () => {
   ])("rejects repo configuration with %s, with a clear error", async (_name, config, message) => {
     const { repoRoot, worktree } = twoDirs(config, { "bad.py": NOQA });
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results.map((r) => r.status)).toEqual(["error", "error"]);
     for (const r of results) expect(r.error).toContain(message);
-    expect(guardrailsPassed(results)).toBe(false);
+    expect(passed).toBe(false);
   });
 
   it("runs the Turbo layer only when the target has no guardrail configuration of its own", async () => {
     const { repoRoot, worktree } = twoDirs(undefined, { "a.py": "x = 1\n" });
 
-    const results = await runGuardrails(worktree, { repoRoot });
+    const { passed, results } = await createGuardrailGate({ repoRoot }).evaluate(worktree);
 
     expect(results.map((r) => [r.layer, r.status])).toEqual([["turbo", "pass"]]);
-    expect(guardrailsPassed(results)).toBe(true);
+    expect(passed).toBe(true);
   });
 });
 

@@ -3,16 +3,12 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { git, gitWithin } from "./git.js";
 import {
-  changedFilesBetween,
+  createGuardrailGate,
   gateAgainstBaseline,
-  runCachedLayerBaseline,
-  runGuardrail,
-  runGuardrailsOnceTimed,
-  runRepoGuardrail,
   type GateInput,
   type GuardrailBaseline,
   type GuardrailLayer,
-  type GuardrailResult,
+  type TimedGuardrailResult,
 } from "./guardrail.js";
 import { ensureExcluded } from "./target-repo.js";
 import { removeWorktree } from "./worktree.js";
@@ -21,11 +17,7 @@ export class GateBenchError extends Error {}
 
 export const DEFAULT_RUNS = 3;
 
-export interface TimedLayer {
-  layer: GuardrailLayer;
-  ms: number;
-  result: GuardrailResult;
-}
+export type TimedLayer = TimedGuardrailResult;
 
 /**
  * A way to run the guardrail baseline (on `input.base`) and the gate (on `input.head`), timed per layer: the two phases of
@@ -44,51 +36,51 @@ const timed = async <T>(run: () => Promise<T>) => {
   return { value, ms: performance.now() - start };
 };
 
-const runBothLayers = (tree: "base" | "head") => async (input: GateInput): Promise<TimedLayer[]> => {
-  const { repoRoot } = input;
-  const worktreePath = input[tree].worktree;
-  const options = { repoRoot };
-  const [turbo, repo] = await Promise.all([timed(() => runGuardrail(worktreePath, options)), timed(() => runRepoGuardrail(worktreePath, repoRoot, options))]);
-  return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
-};
-
 const excludedBenchRepos = new Set<string>();
 
-const runCachedBaseLayers = async (input: GateInput): Promise<TimedLayer[]> => {
-  const { repoRoot, base } = input;
+async function ensureBenchExcluded(repoRoot: string): Promise<void> {
   if (!excludedBenchRepos.has(repoRoot)) {
     await ensureExcluded(repoRoot, [".turbo/"]);
     excludedBenchRepos.add(repoRoot);
   }
-  const options = { repoRoot, baseCommit: base.commit };
-  const [turbo, repo] = await Promise.all([
-    timed(() => runCachedLayerBaseline("turbo", base.worktree, options)),
-    timed(() => runCachedLayerBaseline("repo", base.worktree, options)),
-  ]);
-  return [{ layer: "turbo", ms: turbo.ms, result: turbo.value!.result }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value.result }] : [])];
+}
+
+const runSeparateBase = async (input: GateInput): Promise<TimedLayer[]> =>
+  (await createGuardrailGate({ repoRoot: input.repoRoot }).prepareBaseline(input.base.worktree, { cache: false, separateLayers: true })).timed;
+
+const runSeparateHead = async (input: GateInput): Promise<TimedLayer[]> =>
+  (await createGuardrailGate({ repoRoot: input.repoRoot }).evaluate(input.head.worktree, { diffAware: false, separateLayers: true })).timed;
+
+const runCachedBase = async (input: GateInput): Promise<TimedLayer[]> => {
+  await ensureBenchExcluded(input.repoRoot);
+  return (await createGuardrailGate({ repoRoot: input.repoRoot }).prepareBaseline(input.base.worktree, { baseCommit: input.base.commit, cache: true })).timed;
 };
 
-const runChangedHeadLayers = async (input: GateInput): Promise<TimedLayer[]> => {
-  const { repoRoot, base, head } = input;
-  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
-  const options = { repoRoot, files };
-  const [turbo, repo] = await Promise.all([timed(() => runGuardrail(head.worktree, options)), timed(() => runRepoGuardrail(head.worktree, repoRoot, options))]);
-  return [{ layer: "turbo", ms: turbo.ms, result: turbo.value }, ...(repo.value ? [{ layer: "repo" as const, ms: repo.ms, result: repo.value }] : [])];
-};
+const runDiffHead = (separateLayers: boolean) => async (input: GateInput): Promise<TimedLayer[]> =>
+  (await createGuardrailGate({ repoRoot: input.repoRoot }).evaluate(input.head.worktree, { baseCommit: input.base.commit, diffAware: true, separateLayers })).timed;
 
-const runBaseRulesOnceLayers = (tree: "base" | "head") => async (input: GateInput): Promise<TimedLayer[]> =>
-  runGuardrailsOnceTimed(input[tree].worktree, { repoRoot: input.repoRoot });
+const runSinglePassBase = async (input: GateInput): Promise<TimedLayer[]> =>
+  (await createGuardrailGate({ repoRoot: input.repoRoot }).prepareBaseline(input.base.worktree, { cache: false })).timed;
 
-const fullGateVariant: GateVariant = { name: "full", baseline: runBothLayers("base"), gate: runBothLayers("head") };
+const runSinglePassHead = async (input: GateInput): Promise<TimedLayer[]> =>
+  (await createGuardrailGate({ repoRoot: input.repoRoot }).evaluate(input.head.worktree, { diffAware: false })).timed;
 
-const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBaseLayers, gate: runBothLayers("head") };
+const fullGateVariant: GateVariant = { name: "full", baseline: runSeparateBase, gate: runSeparateHead };
 
-const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runBothLayers("base"), gate: runChangedHeadLayers };
+const cachedBaselineGateVariant: GateVariant = { name: "cached-baseline", baseline: runCachedBase, gate: runSeparateHead };
+
+const changedFilesGateVariant: GateVariant = { name: "changed-files", baseline: runSeparateBase, gate: runDiffHead(true) };
 
 const baseRulesOnceGateVariant: GateVariant = {
   name: "base-rules-once",
-  baseline: runBaseRulesOnceLayers("base"),
-  gate: runBaseRulesOnceLayers("head"),
+  baseline: runSinglePassBase,
+  gate: runSinglePassHead,
+};
+
+const turboGateVariant: GateVariant = {
+  name: "turbo",
+  baseline: runCachedBase,
+  gate: runDiffHead(false),
 };
 
 export const gateVariants: Record<string, GateVariant> = {
@@ -96,6 +88,7 @@ export const gateVariants: Record<string, GateVariant> = {
   [cachedBaselineGateVariant.name]: cachedBaselineGateVariant,
   [changedFilesGateVariant.name]: changedFilesGateVariant,
   [baseRulesOnceGateVariant.name]: baseRulesOnceGateVariant,
+  [turboGateVariant.name]: turboGateVariant,
 };
 
 type MeasuredLayer = GuardrailLayer | "wall";
