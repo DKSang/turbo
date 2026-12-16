@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { git } from "../src/git.js";
+import { inspectTarget, PreflightError } from "../src/target-repo.js";
 import { createWorktreeLeaseManager, removeWorktree, toLongPath } from "../src/worktree.js";
 import { buildTargetRepo } from "./kit/target-repo.js";
 import { A, B, plan, taskOf, turbo } from "./kit/turbo-run.js";
@@ -299,6 +300,13 @@ describe("worktree lease manager", () => {
       if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
       else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
     }
+  });
+
+  it("rejects a corrupt HEAD ref in inspectTarget instead of trusting raw .git/HEAD existence", async () => {
+    const repo = buildTargetRepo([A]);
+    const refFile = path.join(repo.root, ".git", "refs", "heads", "main");
+    writeFileSync(refFile, "0000000000000000000000000000000000000000\n", "utf8");
+    await expect(inspectTarget(repo.root)).rejects.toThrow(PreflightError);
   });
 
   it("serializes concurrent lease acquisitions and releases safely", async () => {

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
 import { COMPLETION_SIGNAL, usesAntigravity, type Agents } from "./agents.js";
@@ -6,12 +6,12 @@ import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome
 import {
   baselineRecord,
   createGuardrailGate,
-  type GatedRun,
+  describeGuardrails,
   type GuardrailBaseline,
   type GuardrailGate,
 } from "./guardrail.js";
 import { openSafetySession, type SafetySession } from "./hooks.js";
-import { git } from "./git.js";
+import { git, hasHostGitEmail, resolveHeadSha } from "./git.js";
 import { runIteration } from "./iteration.js";
 import type { WorktreeLeaseManager } from "./worktree.js";
 import { createPhaseTimer, type PhaseTimer } from "./timing.js";
@@ -45,18 +45,8 @@ export const taskBranch = (task: Task): string =>
 
 const SKIP_TARGET_GIT_HOOKS = "--no-verify";
 
-const MAX_FIX_ROUNDS = 3;
-
-const describeLayer = (g: GatedRun): string => {
-  if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;
-  const rules = [...new Set(g.new_findings.map((f) => f.rule_id))].slice(0, 5).join(", ");
-  return `${g.layer} layer ${g.new_errors} new error(s)${rules ? ` (${rules})` : ""}`;
-};
-
-const describeGuardrails = (results: GatedRun[]): string => {
-  const bad = results.filter((g) => g.status === "error" || g.new_errors > 0);
-  return `guardrail ${bad.every((g) => g.status === "error") ? "error" : "failed"}: ${bad.map(describeLayer).join("; ")}`;
-};
+/** Maximum number of fix rounds allowed per task. */
+export const MAX_FIX_ROUNDS = 3;
 
 interface Build {
   task: Task;
@@ -165,71 +155,15 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   return undefined;
 }
 
-function fastReadHeadSha(cwd: string): string | undefined {
-  try {
-    const dotGit = path.join(cwd, ".git");
-    let gitDir: string;
-    let commonDir: string;
-    if (statSync(dotGit).isDirectory()) {
-      gitDir = dotGit;
-      commonDir = dotGit;
-    } else {
-      const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
-      if (!match) return undefined;
-      gitDir = path.resolve(cwd, match[1]!.trim());
-      const commonFile = path.join(gitDir, "commondir");
-      commonDir = existsSync(commonFile) ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim()) : gitDir;
-    }
-    const head = readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
-    if (/^[0-9a-f]{40}$/i.test(head)) return head;
-    const refMatch = /^ref:\s*(.+)$/.exec(head);
-    if (!refMatch) return undefined;
-    const refPath = path.join(commonDir, ...refMatch[1]!.trim().split("/"));
-    if (existsSync(refPath)) {
-      const sha = readFileSync(refPath, "utf8").trim();
-      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
-    }
-  } catch {}
-  return undefined;
-}
-
-async function resolveHeadSha(cwd: string): Promise<string | undefined> {
-  return fastReadHeadSha(cwd) ?? ((await git(cwd, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined);
-}
-
-function hasHostGitEmail(): boolean {
-  const cfg = process.env.GIT_CONFIG_GLOBAL;
-  if (!cfg || !existsSync(cfg)) return false;
-  try {
-    let inUserSection = false;
-    let email = "";
-    for (const rawLine of readFileSync(cfg, "utf8").split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
-      if (line.startsWith("[")) {
-        inUserSection = /^\[\s*user\s*\]$/i.test(line);
-        continue;
-      }
-      if (!inUserSection) continue;
-      const entry = /^email\s*=\s*(.*)$/i.exec(line);
-      if (!entry) continue;
-      email = entry[1]!.replace(/\s*[#;].*$/, "").trim().replace(/^"(.*)"$/, "$1").trim();
-    }
-    return email !== "";
-  } catch {
-    return false;
-  }
-}
-
-async function commitSummary(b: Build, message: string): Promise<string | undefined> {
-  const cwd = b.sandbox.worktreePath;
-  const file = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.handoff-message.txt`);
-  writeFileSync(file, message + "\n");
-  const hasIdentity = hasHostGitEmail() || (await git(cwd, "config", "user.email")).stdout.trim() !== "";
+/** Write the empty handoff summary commit on `worktreePath`, skipping target git hooks and supplying fallback identity when unset. */
+export async function commitSummary(worktreePath: string, runDir: string, taskId: string, message: string): Promise<string | undefined> {
+  const file = path.join(runDir, `${fileSafe(taskId)}.handoff-message.txt`);
+  writeFileSync(file, message + "\n", "utf8");
+  const hasIdentity = hasHostGitEmail() || (await git(worktreePath, "config", "user.email")).stdout.trim() !== "";
   const identity = hasIdentity ? [] : ["-c", "user.name=Turbo", "-c", "user.email=turbo@localhost"];
-  const commit = await git(cwd, ...identity, "commit", "--allow-empty", SKIP_TARGET_GIT_HOOKS, "-q", "-F", file);
+  const commit = await git(worktreePath, ...identity, "commit", "--allow-empty", SKIP_TARGET_GIT_HOOKS, "-q", "-F", file);
   if (commit.exitCode !== 0) return undefined;
-  return resolveHeadSha(cwd);
+  return resolveHeadSha(worktreePath);
 }
 
 /** Run one task: Implementer in its own worktree, both guardrail layers, then the Reviewer and the guardrails again. Never throws for a task failure. */
@@ -300,7 +234,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       if (reason === undefined) {
         await timer.measure({ phase: "handoff" }, async () => {
           const summary = handoffSummary(record, MAX_FIX_ROUNDS, timer.elapsedMs());
-          const sha = await commitSummary(build, summary);
+          const sha = await commitSummary(build.sandbox.worktreePath, build.ctx.run.dir, build.task.id, summary);
           if (sha) {
             record.summary = summary;
             record.handoff_commit = sha;

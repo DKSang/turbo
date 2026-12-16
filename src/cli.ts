@@ -1,13 +1,14 @@
 import { agentsFor, type AgentBackend } from "./agents.js";
 import { runSelfCheck } from "./guardrail.js";
-import { swarmHandoff, swarmPrepare } from "./swarm-bridge.js";
+import { swarmHandoff, swarmPrepare, swarmStageHooks } from "./swarm-bridge.js";
 import { runTurbo, type TurboOptions } from "./turbo.js";
 
 const USAGE =
   "usage: npm run turbo -- [--agent claude|agy] [--config <path>] [--agy-bin <path>] <target-repo-path>\n" +
   "   or: node dist/src/bin.js self-check --spec <self-check-spec.json> [--worktree <path>]\n" +
   "   or: node dist/src/bin.js swarm prepare <target-repo-path>\n" +
-  "   or: node dist/src/bin.js swarm handoff --manifest <path> --task <task-id> --worktree <path> [--review-file <path>]";
+  "   or: node dist/src/bin.js swarm stage-hooks --manifest <path> --task <task-id> --worktree <path>\n" +
+  "   or: node dist/src/bin.js swarm handoff --manifest <path> --task <task-id> --worktree <path> [--review-file <path>] [--fix-rounds <n>]";
 
 interface ParsedCliArgs {
   target: string;
@@ -21,21 +22,52 @@ interface ParsedSelfCheckArgs {
   worktreePath?: string;
 }
 
+interface ParsedSwarmStageHooksArgs {
+  manifestPath: string;
+  taskId: string;
+  worktreePath: string;
+}
+
+interface ParsedSwarmHandoffArgs extends ParsedSwarmStageHooksArgs {
+  reviewFile?: string;
+  fixRounds?: number;
+}
+
+function readFlagValue(argv: string[], index: number, flag: string): { value: string; nextIndex: number } | undefined | null {
+  const arg = argv[index]!;
+  if (arg === flag) {
+    const value = argv[index + 1];
+    return value ? { value, nextIndex: index + 1 } : undefined;
+  }
+  if (arg.startsWith(`${flag}=`)) {
+    const value = arg.slice(flag.length + 1);
+    return value ? { value, nextIndex: index } : undefined;
+  }
+  return null;
+}
+
+function parseNonNegativeInt(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 function parseSelfCheckArgs(argv: string[]): ParsedSelfCheckArgs | undefined {
   let specPath: string | undefined;
   let worktreePath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === "--spec" || arg.startsWith("--spec=")) {
-      const value = arg === "--spec" ? argv[++i] : arg.slice("--spec=".length);
-      if (!value || specPath !== undefined) return undefined;
-      specPath = value;
+    const spec = readFlagValue(argv, i, "--spec");
+    if (spec !== null) {
+      if (!spec || specPath !== undefined) return undefined;
+      specPath = spec.value;
+      i = spec.nextIndex;
       continue;
     }
-    if (arg === "--worktree" || arg.startsWith("--worktree=")) {
-      const value = arg === "--worktree" ? argv[++i] : arg.slice("--worktree=".length);
-      if (!value || worktreePath !== undefined) return undefined;
-      worktreePath = value;
+    const wt = readFlagValue(argv, i, "--worktree");
+    if (wt !== null) {
+      if (!wt || worktreePath !== undefined) return undefined;
+      worktreePath = wt.value;
+      i = wt.nextIndex;
       continue;
     }
     return undefined;
@@ -44,16 +76,41 @@ function parseSelfCheckArgs(argv: string[]): ParsedSelfCheckArgs | undefined {
   return { specPath, ...(worktreePath ? { worktreePath } : {}) };
 }
 
-interface ParsedSwarmHandoffArgs {
-  manifestPath: string;
-  taskId: string;
-  worktreePath: string;
-  reviewFile?: string;
-}
-
 function parseSwarmPrepareArg(argv: string[]): string | undefined {
   if (argv.length !== 1 || !argv[0] || argv[0].startsWith("-")) return undefined;
   return argv[0];
+}
+
+function parseSwarmStageHooksArgs(argv: string[]): ParsedSwarmStageHooksArgs | undefined {
+  let manifestPath: string | undefined;
+  let taskId: string | undefined;
+  let worktreePath: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const manifest = readFlagValue(argv, i, "--manifest");
+    if (manifest !== null) {
+      if (!manifest || manifestPath !== undefined) return undefined;
+      manifestPath = manifest.value;
+      i = manifest.nextIndex;
+      continue;
+    }
+    const task = readFlagValue(argv, i, "--task");
+    if (task !== null) {
+      if (!task || taskId !== undefined) return undefined;
+      taskId = task.value;
+      i = task.nextIndex;
+      continue;
+    }
+    const wt = readFlagValue(argv, i, "--worktree");
+    if (wt !== null) {
+      if (!wt || worktreePath !== undefined) return undefined;
+      worktreePath = wt.value;
+      i = wt.nextIndex;
+      continue;
+    }
+    return undefined;
+  }
+  if (!manifestPath || !taskId || !worktreePath) return undefined;
+  return { manifestPath, taskId, worktreePath };
 }
 
 function parseSwarmHandoffArgs(argv: string[]): ParsedSwarmHandoffArgs | undefined {
@@ -61,36 +118,55 @@ function parseSwarmHandoffArgs(argv: string[]): ParsedSwarmHandoffArgs | undefin
   let taskId: string | undefined;
   let worktreePath: string | undefined;
   let reviewFile: string | undefined;
+  let fixRounds: number | undefined;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === "--manifest" || arg.startsWith("--manifest=")) {
-      const value = arg === "--manifest" ? argv[++i] : arg.slice("--manifest=".length);
-      if (!value || manifestPath !== undefined) return undefined;
-      manifestPath = value;
+    const manifest = readFlagValue(argv, i, "--manifest");
+    if (manifest !== null) {
+      if (!manifest || manifestPath !== undefined) return undefined;
+      manifestPath = manifest.value;
+      i = manifest.nextIndex;
       continue;
     }
-    if (arg === "--task" || arg.startsWith("--task=")) {
-      const value = arg === "--task" ? argv[++i] : arg.slice("--task=".length);
-      if (!value || taskId !== undefined) return undefined;
-      taskId = value;
+    const task = readFlagValue(argv, i, "--task");
+    if (task !== null) {
+      if (!task || taskId !== undefined) return undefined;
+      taskId = task.value;
+      i = task.nextIndex;
       continue;
     }
-    if (arg === "--worktree" || arg.startsWith("--worktree=")) {
-      const value = arg === "--worktree" ? argv[++i] : arg.slice("--worktree=".length);
-      if (!value || worktreePath !== undefined) return undefined;
-      worktreePath = value;
+    const wt = readFlagValue(argv, i, "--worktree");
+    if (wt !== null) {
+      if (!wt || worktreePath !== undefined) return undefined;
+      worktreePath = wt.value;
+      i = wt.nextIndex;
       continue;
     }
-    if (arg === "--review-file" || arg.startsWith("--review-file=")) {
-      const value = arg === "--review-file" ? argv[++i] : arg.slice("--review-file=".length);
-      if (!value || reviewFile !== undefined) return undefined;
-      reviewFile = value;
+    const review = readFlagValue(argv, i, "--review-file");
+    if (review !== null) {
+      if (!review || reviewFile !== undefined) return undefined;
+      reviewFile = review.value;
+      i = review.nextIndex;
+      continue;
+    }
+    const rounds = readFlagValue(argv, i, "--fix-rounds");
+    if (rounds !== null) {
+      if (!rounds || fixRounds !== undefined) return undefined;
+      const parsed = parseNonNegativeInt(rounds.value);
+      if (parsed === undefined) return undefined;
+      fixRounds = parsed;
+      i = rounds.nextIndex;
       continue;
     }
     return undefined;
   }
   if (!manifestPath || !taskId || !worktreePath) return undefined;
-  return { manifestPath, taskId, worktreePath, ...(reviewFile ? { reviewFile } : {}) };
+  return {
+    manifestPath,
+    taskId,
+    worktreePath,
+    ...(reviewFile ? { reviewFile } : {}),
+    ...(fixRounds !== undefined ? { fixRounds } : {}),
+  };
 }
 
 function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
@@ -100,25 +176,28 @@ function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
   const positional: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
+    const ag = readFlagValue(argv, i, "--agent");
+    if (ag !== null) {
+      if (!ag || (ag.value !== "claude" && ag.value !== "agy")) return undefined;
+      agent = ag.value;
+      i = ag.nextIndex;
+      continue;
+    }
+    const cfg = readFlagValue(argv, i, "--config");
+    if (cfg !== null) {
+      if (!cfg) return undefined;
+      configPath = cfg.value;
+      i = cfg.nextIndex;
+      continue;
+    }
+    const bin = readFlagValue(argv, i, "--agy-bin");
+    if (bin !== null) {
+      if (!bin) return undefined;
+      agyBin = bin.value;
+      i = bin.nextIndex;
+      continue;
+    }
     const arg = argv[i]!;
-    if (arg === "--agent" || arg.startsWith("--agent=")) {
-      const value = arg === "--agent" ? argv[++i] : arg.slice("--agent=".length);
-      if (value !== "claude" && value !== "agy") return undefined;
-      agent = value;
-      continue;
-    }
-    if (arg === "--config" || arg.startsWith("--config=")) {
-      const value = arg === "--config" ? argv[++i] : arg.slice("--config=".length);
-      if (!value) return undefined;
-      configPath = value;
-      continue;
-    }
-    if (arg === "--agy-bin" || arg.startsWith("--agy-bin=")) {
-      const value = arg === "--agy-bin" ? argv[++i] : arg.slice("--agy-bin=".length);
-      if (!value) return undefined;
-      agyBin = value;
-      continue;
-    }
     if (arg.startsWith("-")) return undefined;
     positional.push(arg);
   }
@@ -132,7 +211,7 @@ function parseCliArgs(argv: string[]): ParsedCliArgs | undefined {
   };
 }
 
-/** `turbo [--agent claude|agy] [--config <path>] [--agy-bin <path>] <target-repo-path>`, `self-check`, or `swarm prepare|handoff`: returns the process exit code. */
+/** `turbo [--agent claude|agy] [--config <path>] [--agy-bin <path>] <target-repo-path>`, `self-check`, or `swarm prepare|stage-hooks|handoff`: returns the process exit code. */
 export async function runCli(argv: string[], options: Omit<TurboOptions, "targetRepo"> = {}): Promise<number> {
   const out = options.out ?? ((l: string) => console.log(l));
   if (argv[0] === "self-check") {
@@ -151,6 +230,14 @@ export async function runCli(argv: string[], options: Omit<TurboOptions, "target
         return 1;
       }
       return (await swarmPrepare({ targetRepo, out })).exitCode;
+    }
+    if (argv[1] === "stage-hooks") {
+      const parsedStage = parseSwarmStageHooksArgs(argv.slice(2));
+      if (!parsedStage) {
+        out(USAGE);
+        return 1;
+      }
+      return (await swarmStageHooks({ ...parsedStage, out })).exitCode;
     }
     if (argv[1] === "handoff") {
       const parsedHandoff = parseSwarmHandoffArgs(argv.slice(2));

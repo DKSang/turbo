@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -15,24 +15,21 @@ import { git } from "./git.js";
 import {
   baselineRecord,
   createGuardrailGate,
+  describeGuardrails,
   pythonExe,
   turboRoot,
-  type GatedRun,
   type GuardrailBaseline,
 } from "./guardrail.js";
-import { openSafetySession, readDenialLog } from "./hooks.js";
+import { cleanupAntigravityHooks, openSafetySession, readDenialLog } from "./hooks.js";
 import { openReviewItems, parseReview } from "./review.js";
 import { findStale } from "./stale.js";
 import { ensureExcluded, inspectTarget, PreflightError } from "./target-repo.js";
-import { taskBranch } from "./task-runner.js";
+import { commitSummary, MAX_FIX_ROUNDS, taskBranch } from "./task-runner.js";
 import { appendComment, loadTasks, resolveBlockers, selectReady, setStatus } from "./task-source.js";
 import { createPhaseTimer } from "./timing.js";
 import type { IterationUsage } from "./usage.js";
 
 const execFileAsync = promisify(execFile);
-
-const SKIP_TARGET_GIT_HOOKS = "--no-verify";
-const MAX_FIX_ROUNDS = 3;
 
 const SWARM_USAGE: IterationUsage = {
   input_tokens: null,
@@ -88,11 +85,31 @@ interface SwarmPrepareOptions {
   python?: string;
 }
 
+interface SwarmStageHooksOptions {
+  manifestPath: string;
+  taskId: string;
+  worktreePath: string;
+  out?: (line: string) => void;
+  python?: string;
+}
+
+interface SwarmStageHooksResult {
+  schemaVersion: 1;
+  runId: string;
+  taskId: string;
+  worktreePath: string;
+  policyPath: string;
+  denialLog: string;
+  hooksPath: string;
+  settingsPath: string;
+}
+
 interface SwarmHandoffOptions {
   manifestPath: string;
   taskId: string;
   worktreePath: string;
   reviewFile?: string;
+  fixRounds?: number;
   out?: (line: string) => void;
   python?: string;
 }
@@ -108,19 +125,12 @@ interface SwarmHandoffResult {
   reason?: string;
   newErrors: number;
   hookDenials: number;
+  fixRounds: number;
   validated: boolean;
 }
 
-const describeLayer = (g: GatedRun): string => {
-  if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;
-  const rules = [...new Set(g.new_findings.map((f) => f.rule_id))].slice(0, 5).join(", ");
-  return `${g.layer} layer ${g.new_errors} new error(s)${rules ? ` (${rules})` : ""}`;
-};
-
-const describeGuardrails = (results: GatedRun[]): string => {
-  const bad = results.filter((g) => g.status === "error" || g.new_errors > 0);
-  return `guardrail ${bad.every((g) => g.status === "error") ? "error" : "failed"}: ${bad.map(describeLayer).join("; ")}`;
-};
+const stagedHooksMarkerPath = (runDir: string, taskId: string): string =>
+  path.join(runDir, "swarm", `${fileSafe(taskId)}.staged-hooks.json`);
 
 function loadManifest(manifestPath: string): SwarmManifest {
   if (!existsSync(manifestPath)) throw new PreflightError(`Manifest not found: ${manifestPath}`);
@@ -178,16 +188,6 @@ async function resolveWorktreeRoot(worktreePath: string): Promise<string> {
     throw new PreflightError(`Worktree is not a git repository: ${worktreePath}`);
   }
   return realpathSync.native(top.stdout.trim());
-}
-
-async function commitSummary(worktreePath: string, runDir: string, taskId: string, message: string): Promise<string | undefined> {
-  const file = path.join(runDir, `${fileSafe(taskId)}.handoff-message.txt`);
-  writeFileSync(file, message + "\n", "utf8");
-  const hasIdentity = (await git(worktreePath, "config", "user.email")).stdout.trim() !== "";
-  const identity = hasIdentity ? [] : ["-c", "user.name=Turbo", "-c", "user.email=turbo@localhost"];
-  const commit = await git(worktreePath, ...identity, "commit", "--allow-empty", SKIP_TARGET_GIT_HOOKS, "-q", "-F", file);
-  if (commit.exitCode !== 0) return undefined;
-  return (await git(worktreePath, "rev-parse", "HEAD")).stdout.trim();
 }
 
 async function syncBranchToTargetRepo(repoRoot: string, worktreeRoot: string, branch: string, commitSha: string): Promise<boolean> {
@@ -336,10 +336,75 @@ export async function swarmPrepare(options: SwarmPrepareOptions): Promise<{ exit
   }
 }
 
-/** Verify a Swarm worker's branch unconditionally through Turbo's two-layer differential Guardrail gate, emit a schema-valid ADR-0002 Task run record, update Task status, and create the Handoff branch summary commit on pass. */
+/** Compile a task's safety policy pinned to `options.worktreePath` and stage git-excluded `.agents/hooks.json` for an Implementer worktree. */
+export async function swarmStageHooks(options: SwarmStageHooksOptions): Promise<{ exitCode: 0 | 1; result?: SwarmStageHooksResult }> {
+  const out = options.out ?? ((l: string) => console.log(l));
+  try {
+    const manifest = loadManifest(options.manifestPath);
+    const prepared = manifest.tasks.find((t) => t.taskId === options.taskId);
+    if (!prepared) {
+      throw new PreflightError(`Task ${options.taskId} is not listed in manifest ${options.manifestPath}`);
+    }
+    const worktreeRoot = await resolveWorktreeRoot(options.worktreePath);
+    const priorDenials = existsSync(prepared.denialLog) ? readFileSync(prepared.denialLog, "utf8") : "";
+    const session = await openSafetySession({
+      repoRoot: manifest.repoRoot,
+      worktreePath: worktreeRoot,
+      runDir: manifest.runDir!,
+      taskId: prepared.taskId,
+      antigravity: true,
+      ...(options.python ? { python: options.python } : {}),
+    });
+    if (priorDenials.trim() !== "") {
+      writeFileSync(session.denialLog, priorDenials, "utf8");
+    }
+    const staged = session.antigravity!;
+    const markerPath = stagedHooksMarkerPath(manifest.runDir!, prepared.taskId);
+    mkdirSync(path.dirname(markerPath), { recursive: true });
+    writeFileSync(
+      markerPath,
+      JSON.stringify(
+        {
+          worktreePath: worktreeRoot,
+          hooksPath: staged.hooksPath,
+          settingsPath: staged.settingsPath,
+          policyPath: session.policyPath,
+          denialLog: session.denialLog,
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    const result: SwarmStageHooksResult = {
+      schemaVersion: 1,
+      runId: manifest.runId!,
+      taskId: prepared.taskId,
+      worktreePath: worktreeRoot,
+      policyPath: session.policyPath,
+      denialLog: session.denialLog,
+      hooksPath: staged.hooksPath,
+      settingsPath: staged.settingsPath,
+    };
+    out(JSON.stringify(result, null, 2));
+    return { exitCode: 0, result };
+  } catch (e) {
+    if (e instanceof PreflightError || (e instanceof Error && e.message.startsWith("safety hooks"))) {
+      out(`turbo swarm stage-hooks: ${e.message}`);
+      return { exitCode: 1 };
+    }
+    throw e;
+  }
+}
+
+/** Verify an Implementer's branch unconditionally through Turbo's two-layer differential Guardrail gate, emit a schema-valid ADR-0002 Task run record, update Task status, and create the Handoff branch summary commit on pass. */
 export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exitCode: 0 | 1 | 2; result?: SwarmHandoffResult }> {
   const out = options.out ?? ((l: string) => console.log(l));
   try {
+    const fixRounds = options.fixRounds ?? 0;
+    if (!Number.isInteger(fixRounds) || fixRounds < 0) {
+      throw new PreflightError(`Invalid fix rounds count: ${String(options.fixRounds)}`);
+    }
     const manifest = loadManifest(options.manifestPath);
     const prepared = manifest.tasks.find((t) => t.taskId === options.taskId);
     if (!prepared) {
@@ -359,6 +424,18 @@ export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exit
       }
       reviewText = readFileSync(options.reviewFile, "utf8");
     }
+
+    const markerPath = stagedHooksMarkerPath(manifest.runDir!, prepared.taskId);
+    if (existsSync(markerPath)) {
+      try {
+        const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { worktreePath?: string };
+        if (marker.worktreePath && marker.worktreePath !== worktreeRoot) {
+          cleanupAntigravityHooks(marker.worktreePath);
+        }
+      } catch {}
+      rmSync(markerPath, { force: true });
+    }
+    cleanupAntigravityHooks(worktreeRoot);
 
     const handoffStartedAt = new Date();
     const preparedMs = Date.parse(manifest.preparedAt);
@@ -386,7 +463,7 @@ export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exit
       guardrail_baseline: baselines.map(baselineRecord),
       guardrail_runs: [],
       hook_denials: denials,
-      fix_rounds: 0,
+      fix_rounds: fixRounds,
       open_items: [],
     };
 
@@ -494,10 +571,11 @@ export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exit
     await validateRunRecord(evidencePath, options.python);
 
     setStatus(hostTask, outcome);
+    const rounds = fixRounds === 0 ? "" : ` after ${fixRounds} fix round${fixRounds === 1 ? "" : "s"}`;
     appendComment(
       hostTask,
       outcome === "handed-off"
-        ? `handed-off on branch ${prepared.branch}; no new guardrail findings.`
+        ? `handed-off on branch ${prepared.branch}; no new guardrail findings${rounds}.`
         : `ready-for-human: ${reason}. Branch ${prepared.branch} kept.`,
     );
 
@@ -512,6 +590,7 @@ export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exit
       ...(reason ? { reason } : {}),
       newErrors,
       hookDenials: denials.length,
+      fixRounds,
       validated: true,
     };
     out(JSON.stringify(result, null, 2));
