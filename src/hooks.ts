@@ -267,7 +267,8 @@ function stageAntigravityFiles(
   }
 }
 
-function readDenialLog(denialLog: string): HookDenial[] {
+/** Read recorded PreToolUse hook denials from a session's JSONL denial log, oldest first. */
+export function readDenialLog(denialLog: string): HookDenial[] {
   if (!existsSync(denialLog)) return [];
   return readFileSync(denialLog, "utf8")
     .split(/\r?\n/)
