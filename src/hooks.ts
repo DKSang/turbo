@@ -45,8 +45,9 @@ export interface SafetySession {
 /** Per-session `agy --settings` keys enforcing defense-in-depth alongside `.agents/hooks.json`. */
 export interface AntigravitySettings {
   agentMode: "auto";
-  allowNonWorkspaceAccess: boolean;
+  allowNonWorkspaceAccess: false;
   permissions: {
+    allow?: string[];
     deny: string[];
   };
 }
@@ -213,7 +214,7 @@ export async function installSafetyHooks(o: InstallOptions): Promise<SafetySessi
 }
 
 /** Build per-session `agy --settings` JSON from the compiled session policy for defense-in-depth. */
-export function buildAntigravitySettings(policyPath: string, worktreePath: string): AntigravitySettings {
+export function buildAntigravitySettings(policyPath: string, worktreePath: string, repoRoot?: string): AntigravitySettings {
   const policy = loadCompiledPolicySync(policyPath);
   const deny = new Set<string>();
   for (const glob of policy.deny_read_write_globs ?? []) {
@@ -229,10 +230,18 @@ export function buildAntigravitySettings(policyPath: string, worktreePath: strin
   for (const ident of policy.customer_workspaces ?? []) {
     deny.add(`command(regex:(?i).*${escapeRegex(ident)}.*)`);
   }
+  const allow: string[] = [];
+  if (isLinkedGitWorktreeSync(worktreePath)) {
+    const commonGitDir = resolveCommonGitDirSync(worktreePath, repoRoot);
+    if (commonGitDir) allow.push(`write_file(${commonGitDir})`);
+  }
   return {
     agentMode: "auto",
-    allowNonWorkspaceAccess: isLinkedGitWorktreeSync(worktreePath),
-    permissions: { deny: [...deny] },
+    allowNonWorkspaceAccess: false,
+    permissions: {
+      ...(allow.length > 0 ? { allow } : {}),
+      deny: [...deny],
+    },
   };
 }
 
@@ -281,7 +290,7 @@ export function stageAntigravitySession(session: SafetySession): StagedAntigravi
   };
   writeFileSync(hooksPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
 
-  const settings = buildAntigravitySettings(session.policyPath, worktreePath);
+  const settings = buildAntigravitySettings(session.policyPath, worktreePath, session.repoRoot);
   const settingsDir = path.dirname(session.policyPath);
   mkdirSync(settingsDir, { recursive: true });
   const baseName = session.taskId ? fileSafe(session.taskId) : path.basename(session.policyPath, ".policy.json");

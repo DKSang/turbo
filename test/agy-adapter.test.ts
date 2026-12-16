@@ -207,7 +207,7 @@ describe("Antigravity hook staging and cleanup", () => {
     expect(existsSync(path.join(repo.root, ".agents"))).toBe(false);
   });
 
-  it("sets allowNonWorkspaceAccess true for linked git worktrees so git can reach common gitdir while hooks guard writes", async () => {
+  it("mounts the common gitdir via permissions.allow for linked worktrees while keeping allowNonWorkspaceAccess false", async () => {
     const repo = targetWithConfig();
     const wtRoot = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-wt-"))), "linked");
     repo.git("worktree", "add", "-q", "-b", "linked-wt-branch", wtRoot);
@@ -220,7 +220,8 @@ describe("Antigravity hook staging and cleanup", () => {
         taskId: "greet/01-add-greeting",
       });
       const staged = stageAntigravitySession(session);
-      expect(staged.settings.allowNonWorkspaceAccess).toBe(true);
+      expect(staged.settings.allowNonWorkspaceAccess).toBe(false);
+      expect(staged.settings.permissions.allow).toEqual([`write_file(${path.join(repo.root, ".git")})`]);
       expect(staged.settings.permissions.deny).toContain("read_file(.env)");
       expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
       cleanupAntigravityHooks(wtRoot);
@@ -328,7 +329,8 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       ]),
     );
     expect(calls[0].settingsContent.agentMode).toBe("auto");
-    expect(calls[0].settingsContent.allowNonWorkspaceAccess).toBe(true);
+    expect(calls[0].settingsContent.allowNonWorkspaceAccess).toBe(false);
+    expect(calls[0].settingsContent.permissions.allow).toEqual([`write_file(${path.join(repo.root, ".git")})`]);
     expect(calls[0].message.message.content).toContain('Second line with "quotes" and 100% of %PATH%.');
     expect(calls[1].argv).toEqual(expect.arrayContaining(["--model", DEFAULT_AGY_REVIEWER_MODEL]));
 
