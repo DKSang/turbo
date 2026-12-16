@@ -201,7 +201,21 @@ function hasHostGitEmail(): boolean {
   const cfg = process.env.GIT_CONFIG_GLOBAL;
   if (!cfg || !existsSync(cfg)) return false;
   try {
-    return /^\s*email\s*=/m.test(readFileSync(cfg, "utf8"));
+    let inUserSection = false;
+    let email = "";
+    for (const rawLine of readFileSync(cfg, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+      if (line.startsWith("[")) {
+        inUserSection = /^\[\s*user\s*\]$/i.test(line);
+        continue;
+      }
+      if (!inUserSection) continue;
+      const entry = /^email\s*=\s*(.*)$/i.exec(line);
+      if (!entry) continue;
+      email = entry[1]!.replace(/\s*[#;].*$/, "").trim().replace(/^"(.*)"$/, "$1").trim();
+    }
+    return email !== "";
   } catch {
     return false;
   }

@@ -337,7 +337,8 @@ interface MemoizedPolicyHash {
 
 const policyHashMemo = new Map<string, MemoizedPolicyHash>();
 
-function fingerprintWatchedFiles(files: readonly string[]): string {
+/** Compute a deterministic SHA-256 content and presence fingerprint for a list of watched config files. */
+export function fingerprintWatchedFiles(files: readonly string[]): string {
   const hash = createHash("sha256");
   for (const file of files) {
     hash.update(file);

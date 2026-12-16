@@ -4,13 +4,15 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileSafe } from "./evidence.js";
-import { pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
+import { fingerprintWatchedFiles, pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
 
 const execFileAsync = promisify(execFile);
 
 interface CompiledPolicyTemplate {
   baseFields: Record<string, unknown>;
   engineProtected: string[];
+  watchedFiles: string[];
+  fingerprint: string;
 }
 
 const compiledPolicyMemo = new Map<string, CompiledPolicyTemplate>();
@@ -42,44 +44,19 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function canMemoizeRepoConfig(text: string): boolean {
-  const lines = text.split(/\r?\n/);
-  let inExtends = false;
-  for (const line of lines) {
-    if (/^\s*#/.test(line) || line.trim() === "") continue;
-    if (/^extends\s*:/.test(line)) {
-      const rest = line.slice(line.indexOf(":") + 1).trim();
-      if (rest !== "" && rest !== "[]") return false;
-      inExtends = rest === "";
-      continue;
-    }
-    if (inExtends) {
-      const item = /^\s+-\s*(.+)$/.exec(line);
-      if (item) {
-        const value = item[1]!.trim().replace(/^['"]|['"]$/g, "");
-        if (!value.startsWith("builtin:")) return false;
-        continue;
-      }
-      if (!/^\s/.test(line)) inExtends = false;
-    }
-  }
-  return true;
+function compiledPolicyMemoKey(root: string, python: string, repoRoot: string): string {
+  const repoConfig = repoGuardrailConfig(repoRoot);
+  if (!repoConfig) return JSON.stringify([root, python, "no-repo-config"]);
+  return JSON.stringify([root, python, "repo", canonPath(repoRoot)]);
 }
 
-function policyMemoKey(root: string, python: string, repoRoot: string): string | undefined {
-  const turboLayerPath = path.join(root, "guardrail", "turbo-layer.yaml");
-  let turboHash: string;
+function parseWatchedFiles(stdout: string): string[] | undefined {
   try {
-    turboHash = sha256Hex(readFileSync(turboLayerPath, "utf8"));
-  } catch {
-    return undefined;
-  }
-  const repoConfig = repoGuardrailConfig(repoRoot);
-  if (!repoConfig) return JSON.stringify([root, python, turboHash, "none"]);
-  try {
-    const text = readFileSync(repoConfig, "utf8");
-    if (!canMemoizeRepoConfig(text)) return undefined;
-    return JSON.stringify([root, python, turboHash, sha256Hex(text)]);
+    const parsed = JSON.parse(stdout) as { watched_files?: unknown };
+    if (!Array.isArray(parsed.watched_files)) return undefined;
+    if (parsed.watched_files.length === 0) return undefined;
+    if (!parsed.watched_files.every((f): f is string => typeof f === "string" && f.length > 0)) return undefined;
+    return parsed.watched_files;
   } catch {
     return undefined;
   }
@@ -387,13 +364,14 @@ export async function openSafetySession(o: SafetySessionOptions): Promise<Safety
   const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);
   const denialLog = path.join(hooksDir, `${fileSafe(o.taskId)}.denials.jsonl`);
   const agyHooksPath = path.join(o.worktreePath, ".agents", "hooks.json");
-  const memoKey = policyMemoKey(root, python, o.repoRoot);
-  const cached = memoKey ? compiledPolicyMemo.get(memoKey) : undefined;
-  if (cached) {
+  const memoKey = compiledPolicyMemoKey(root, python, o.repoRoot);
+  const cached = compiledPolicyMemo.get(memoKey);
+  if (cached && fingerprintWatchedFiles(cached.watchedFiles) === cached.fingerprint) {
     stampSessionPolicy(cached, o.worktreePath, policyPath, o.runDir, agyHooksPath);
   } else {
+    let compileStdout = "";
     try {
-      await execFileAsync(
+      ({ stdout: compileStdout } = await execFileAsync(
         python,
         [
           "-I",
@@ -411,13 +389,15 @@ export async function openSafetySession(o: SafetySessionOptions): Promise<Safety
           agyHooksPath,
         ],
         { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
-      );
+      ));
     } catch (e) {
+      compiledPolicyMemo.delete(memoKey);
       const err = e as { stderr?: string; message: string };
       const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
       throw new Error(`safety hooks could not be installed: ${detail}`);
     }
-    if (memoKey) {
+    const watchedFiles = parseWatchedFiles(compileStdout);
+    if (watchedFiles) {
       try {
         const compiled = JSON.parse(readFileSync(policyPath, "utf8")) as Record<string, unknown>;
         const sessionProtected = new Set([canonPath(policyPath), canonPath(o.runDir), canonPath(agyHooksPath)]);
@@ -426,7 +406,12 @@ export async function openSafetySession(o: SafetySessionOptions): Promise<Safety
           : [];
         const engineProtected = rawProtected.filter((p) => !sessionProtected.has(p));
         const { worktree: _w, protected_paths: _p, policy_sha256: _s, ...baseFields } = compiled;
-        compiledPolicyMemo.set(memoKey, { baseFields, engineProtected });
+        compiledPolicyMemo.set(memoKey, {
+          baseFields,
+          engineProtected,
+          watchedFiles,
+          fingerprint: fingerprintWatchedFiles(watchedFiles),
+        });
       } catch {}
     }
   }

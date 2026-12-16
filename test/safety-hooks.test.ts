@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -103,6 +103,55 @@ describe("hook denials reach the task's evidence record", () => {
     expect(existsSync(recordTo)).toBe(false);
     expect(repo.readTask("greet", "01-add-greeting")).toContain("**Status:** ready-for-human");
     expect(readRecord(repo).iterations).toEqual([]);
+  });
+
+  it("invalidates the session policy memo and fails closed when harness/project/exceptions.yaml is added and corrupt", async () => {
+    const repo = targetWithConfig();
+    const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-exc-")));
+    const first = await openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t1" });
+    expect(existsSync(first.policyPath)).toBe(true);
+
+    const exceptionsPath = path.join(repo.root, "harness", "project", "exceptions.yaml");
+    mkdirSync(path.dirname(exceptionsPath), { recursive: true });
+    writeFileSync(exceptionsPath, "exceptions:\n  - id: broken-without-required-fields\n", "utf8");
+
+    await expect(
+      openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t2" }),
+    ).rejects.toThrow(/^safety hooks could not be installed/);
+  });
+
+  it("invalidates the session policy memo when a profile extended by harness.json changes or becomes corrupt", async () => {
+    const repo = buildTargetRepo([task]);
+    const localProfile = path.join(repo.root, "local-profile.yaml");
+    writeFileSync(
+      localProfile,
+      "layer2_static:\n  secrets_hygiene:\n    deny_read_write_globs:\n      - \"vault/**\"\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(repo.root, "harness.json"),
+      JSON.stringify({ schema_version: 1, project: { name: "json-target" }, extends: ["builtin:base", "./local-profile.yaml"] }, null, 2),
+      "utf8",
+    );
+    const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-json-")));
+
+    const first = await openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t1" });
+    const firstPolicy = JSON.parse(readFileSync(first.policyPath, "utf8")) as { deny_read_write_globs: string[] };
+    expect(firstPolicy.deny_read_write_globs).toContain("vault/**");
+
+    writeFileSync(
+      localProfile,
+      "layer2_static:\n  secrets_hygiene:\n    deny_read_write_globs:\n      - \"vault/**\"\n      - \"private-keys/**\"\n",
+      "utf8",
+    );
+    const second = await openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t2" });
+    const secondPolicy = JSON.parse(readFileSync(second.policyPath, "utf8")) as { deny_read_write_globs: string[] };
+    expect(secondPolicy.deny_read_write_globs).toContain("private-keys/**");
+
+    writeFileSync(localProfile, "layer2_static:\n  secrets_hygiene:\n    deny_read_write_globs: not-a-list\n", "utf8");
+    await expect(
+      openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t3" }),
+    ).rejects.toThrow(/^safety hooks could not be installed/);
   });
 });
 
