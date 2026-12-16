@@ -77,10 +77,11 @@ export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeA
     env: { ...(typeof spec === "function" ? {} : { FAKE_AGENT_SPEC: JSON.stringify(spec) }), ...(settings ? { FAKE_AGENT_SETTINGS: JSON.stringify(settings) } : {}) },
     captureSessions: false,
     buildPrintCommand: ({ prompt }) => {
-      if (typeof spec !== "function") return { command: `node ${posixQuote(script)}`, stdin: prompt };
+      const nodeBin = posixQuote(process.execPath);
+      if (typeof spec !== "function") return { command: `${nodeBin} ${posixQuote(script)}`, stdin: prompt };
       const file = path.join(specDir!, `spec-${index}.json`);
       writeFileSync(file, JSON.stringify(spec({ index: index++, prompt })));
-      return { command: `node ${posixQuote(script)} ${posixQuote(file)}`, stdin: prompt };
+      return { command: `${nodeBin} ${posixQuote(script)} ${posixQuote(file)}`, stdin: prompt };
     },
     parseStreamLine(line) {
       try {

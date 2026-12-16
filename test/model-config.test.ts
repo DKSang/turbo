@@ -10,6 +10,8 @@ import { openSafetySession } from "../src/hooks.js";
 import { loadTurboModelConfig } from "../src/model-config.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -131,6 +133,8 @@ describe("per-role model and effort configuration (ticket 11)", () => {
       },
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
+      worktreeManager: fastWorktreeManager,
     });
 
     expect(result.exitCode).toBe(0);
@@ -180,6 +184,8 @@ describe("per-role model and effort configuration (ticket 11)", () => {
       },
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
+      worktreeManager: fastWorktreeManager,
     });
 
     expect(result.exitCode).toBe(0);

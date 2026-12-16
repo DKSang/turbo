@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
 import { COMPLETION_SIGNAL, usesAntigravity, type Agents } from "./agents.js";
@@ -26,6 +26,7 @@ export interface TaskRunContext {
   agents: Agents;
   idleTimeoutSeconds: number;
   worktrees: WorktreeLeaseManager;
+  guardrailGate?: GuardrailGate;
 }
 
 export interface TaskResult {
@@ -164,15 +165,71 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   return undefined;
 }
 
+function fastReadHeadSha(cwd: string): string | undefined {
+  try {
+    const dotGit = path.join(cwd, ".git");
+    let gitDir: string;
+    let commonDir: string;
+    if (statSync(dotGit).isDirectory()) {
+      gitDir = dotGit;
+      commonDir = dotGit;
+    } else {
+      const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
+      if (!match) return undefined;
+      gitDir = path.resolve(cwd, match[1]!.trim());
+      const commonFile = path.join(gitDir, "commondir");
+      commonDir = existsSync(commonFile) ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim()) : gitDir;
+    }
+    const head = readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    if (/^[0-9a-f]{40}$/i.test(head)) return head;
+    const refMatch = /^ref:\s*(.+)$/.exec(head);
+    if (!refMatch) return undefined;
+    const refPath = path.join(commonDir, ...refMatch[1]!.trim().split("/"));
+    if (existsSync(refPath)) {
+      const sha = readFileSync(refPath, "utf8").trim();
+      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+    }
+  } catch {}
+  return undefined;
+}
+
+async function resolveHeadSha(cwd: string): Promise<string | undefined> {
+  return fastReadHeadSha(cwd) ?? ((await git(cwd, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined);
+}
+
+function hasHostGitEmail(): boolean {
+  const cfg = process.env.GIT_CONFIG_GLOBAL;
+  if (!cfg || !existsSync(cfg)) return false;
+  try {
+    let inUserSection = false;
+    let email = "";
+    for (const rawLine of readFileSync(cfg, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+      if (line.startsWith("[")) {
+        inUserSection = /^\[\s*user\s*\]$/i.test(line);
+        continue;
+      }
+      if (!inUserSection) continue;
+      const entry = /^email\s*=\s*(.*)$/i.exec(line);
+      if (!entry) continue;
+      email = entry[1]!.replace(/\s*[#;].*$/, "").trim().replace(/^"(.*)"$/, "$1").trim();
+    }
+    return email !== "";
+  } catch {
+    return false;
+  }
+}
+
 async function commitSummary(b: Build, message: string): Promise<string | undefined> {
   const cwd = b.sandbox.worktreePath;
   const file = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.handoff-message.txt`);
   writeFileSync(file, message + "\n");
-  const hasIdentity = (await git(cwd, "config", "user.email")).stdout.trim() !== "";
+  const hasIdentity = hasHostGitEmail() || (await git(cwd, "config", "user.email")).stdout.trim() !== "";
   const identity = hasIdentity ? [] : ["-c", "user.name=Turbo", "-c", "user.email=turbo@localhost"];
   const commit = await git(cwd, ...identity, "commit", "--allow-empty", SKIP_TARGET_GIT_HOOKS, "-q", "-F", file);
   if (commit.exitCode !== 0) return undefined;
-  return (await git(cwd, "rev-parse", "HEAD")).stdout.trim();
+  return resolveHeadSha(cwd);
 }
 
 /** Run one task: Implementer in its own worktree, both guardrail layers, then the Reviewer and the guardrails again. Never throws for a task failure. */
@@ -206,8 +263,8 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
     );
     const { sandbox } = lease;
     try {
-      const gate = createGuardrailGate({ repoRoot: ctx.repoRoot });
-      const baseCommit = (await git(sandbox.worktreePath, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined;
+      const gate = ctx.guardrailGate ?? createGuardrailGate({ repoRoot: ctx.repoRoot });
+      const baseCommit = await resolveHeadSha(sandbox.worktreePath);
       const { baselines } = await timer.measure({ phase: "guardrail_baseline" }, () =>
         gate.prepareBaseline(sandbox.worktreePath, { baseCommit }),
       );

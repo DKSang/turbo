@@ -11,7 +11,8 @@ import { turboRoot } from "../src/guardrail.js";
 import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { tapUsage } from "../src/usage.js";
-import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
+import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
 const CUSTOMER = "99999999-cccc-4ccc-8ccc-999999999999";
@@ -32,12 +33,17 @@ function createAgyStandinBin(): { binPath: string; dir: string } {
   return { binPath, dir };
 }
 
+let agyConfigTemplate: string | undefined;
+
 function targetWithConfig(body?: string): TargetRepo {
-  const repo = buildTargetRepo([{ ...task, ...(body ? { body } : {}) }]);
-  writeFileSync(path.join(repo.root, "harness.yaml"), CONFIG);
-  repo.git("add", "-A");
-  repo.git("commit", "-q", "-m", "add guardrail configuration");
-  return repo;
+  if (!agyConfigTemplate) {
+    const tpl = buildTargetRepo();
+    writeFileSync(path.join(tpl.root, "harness.yaml"), CONFIG);
+    tpl.git("add", "-A");
+    tpl.git("commit", "-q", "-m", "add guardrail configuration");
+    agyConfigTemplate = tpl.root;
+  }
+  return cloneTargetRepo(agyConfigTemplate, [{ ...task, ...(body ? { body } : {}) }]);
 }
 
 function readTaskRecordPath(repo: TargetRepo): string {
@@ -335,6 +341,7 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
     const exitCode = await runCli(["--agent", "agy", "--agy-bin", binPath, repo.root], {
       out: (l) => lines.push(l),
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
     });
 
     expect(exitCode).toBe(0);
@@ -428,6 +435,7 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       agents: antigravityAgents({ bin: binPath }),
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
     });
 
     expect(r.exitCode).toBe(0);
@@ -446,6 +454,7 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       agents: antigravityAgents({ bin: binPath }),
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
     });
 
     expect(r.exitCode).toBe(2);
@@ -476,6 +485,7 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       agents: antigravityAgents({ bin: binPath }),
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
     });
 
     expect(r.exitCode).toBe(0);

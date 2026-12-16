@@ -1,11 +1,85 @@
 import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileSafe } from "./evidence.js";
-import { pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
+import { fingerprintWatchedFiles, pythonExe, repoGuardrailConfig, turboRoot } from "./guardrail.js";
 
 const execFileAsync = promisify(execFile);
+
+interface CompiledPolicyTemplate {
+  baseFields: Record<string, unknown>;
+  engineProtected: string[];
+  watchedFiles: string[];
+  fingerprint: string;
+}
+
+const compiledPolicyMemo = new Map<string, CompiledPolicyTemplate>();
+
+function canonPath(raw: string): string {
+  const abs = path.resolve(raw);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let resolved = existsSync(cur) ? realpathSync.native(cur) : cur;
+  if (parts.length > 0) resolved = path.join(resolved, ...parts);
+  if (resolved.startsWith("\\\\?\\")) resolved = resolved.slice(4);
+  const posix = resolved.replaceAll("\\", "/");
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function canonicalPolicyJson(body: Record<string, unknown>, pretty = false): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of Object.keys(body).sort()) ordered[key] = body[key];
+  return pretty ? JSON.stringify(ordered, null, 2) + "\n" : JSON.stringify(ordered);
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function compiledPolicyMemoKey(root: string, python: string, repoRoot: string): string {
+  const repoConfig = repoGuardrailConfig(repoRoot);
+  if (!repoConfig) return JSON.stringify([root, python, "no-repo-config"]);
+  return JSON.stringify([root, python, "repo", canonPath(repoRoot)]);
+}
+
+function parseWatchedFiles(stdout: string): string[] | undefined {
+  try {
+    const parsed = JSON.parse(stdout) as { watched_files?: unknown };
+    if (!Array.isArray(parsed.watched_files)) return undefined;
+    if (parsed.watched_files.length === 0) return undefined;
+    if (!parsed.watched_files.every((f): f is string => typeof f === "string" && f.length > 0)) return undefined;
+    return parsed.watched_files;
+  } catch {
+    return undefined;
+  }
+}
+
+function stampSessionPolicy(
+  template: CompiledPolicyTemplate,
+  worktreePath: string,
+  policyPath: string,
+  runDir: string,
+  agyHooksPath: string,
+): void {
+  const body: Record<string, unknown> = {
+    ...template.baseFields,
+    worktree: canonPath(worktreePath),
+    protected_paths: [
+      ...new Set([...template.engineProtected, canonPath(policyPath), canonPath(runDir), canonPath(agyHooksPath)]),
+    ].sort(),
+  };
+  const digest = sha256Hex(canonicalPolicyJson(body, false));
+  body.policy_sha256 = digest;
+  writeFileSync(policyPath, canonicalPolicyJson(body, true), "utf8");
+}
 
 /** One hook denial, as the hook runtime appends it to the task's denial log. */
 export interface HookDenial {
@@ -282,37 +356,64 @@ export function readDenialLog(denialLog: string): HookDenial[] {
  * unconditionally in a `finally` block so staged `.agents/hooks.json` entries never linger in worktrees.
  */
 export async function openSafetySession(o: SafetySessionOptions): Promise<SafetySession> {
+  const root = turboRoot();
   const python = pythonExe(o.python);
-  const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
+  const script = path.join(root, "harness", "core", "turbo_hook.py");
   const hooksDir = path.join(o.runDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);
   const denialLog = path.join(hooksDir, `${fileSafe(o.taskId)}.denials.jsonl`);
   const agyHooksPath = path.join(o.worktreePath, ".agents", "hooks.json");
-  try {
-    await execFileAsync(
-      python,
-      [
-        "-I",
-        script,
-        "compile",
-        "--target",
-        o.repoRoot,
-        "--worktree",
-        o.worktreePath,
-        "--out",
-        policyPath,
-        "--protect",
-        o.runDir,
-        "--protect",
-        agyHooksPath,
-      ],
-      { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
-    );
-  } catch (e) {
-    const err = e as { stderr?: string; message: string };
-    const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
-    throw new Error(`safety hooks could not be installed: ${detail}`);
+  const memoKey = compiledPolicyMemoKey(root, python, o.repoRoot);
+  const cached = compiledPolicyMemo.get(memoKey);
+  if (cached && fingerprintWatchedFiles(cached.watchedFiles) === cached.fingerprint) {
+    stampSessionPolicy(cached, o.worktreePath, policyPath, o.runDir, agyHooksPath);
+  } else {
+    let compileStdout = "";
+    try {
+      ({ stdout: compileStdout } = await execFileAsync(
+        python,
+        [
+          "-I",
+          script,
+          "compile",
+          "--target",
+          o.repoRoot,
+          "--worktree",
+          o.worktreePath,
+          "--out",
+          policyPath,
+          "--protect",
+          o.runDir,
+          "--protect",
+          agyHooksPath,
+        ],
+        { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
+      ));
+    } catch (e) {
+      compiledPolicyMemo.delete(memoKey);
+      const err = e as { stderr?: string; message: string };
+      const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
+      throw new Error(`safety hooks could not be installed: ${detail}`);
+    }
+    const watchedFiles = parseWatchedFiles(compileStdout);
+    if (watchedFiles) {
+      try {
+        const compiled = JSON.parse(readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+        const sessionProtected = new Set([canonPath(policyPath), canonPath(o.runDir), canonPath(agyHooksPath)]);
+        const rawProtected = Array.isArray(compiled.protected_paths)
+          ? compiled.protected_paths.filter((p): p is string => typeof p === "string")
+          : [];
+        const engineProtected = rawProtected.filter((p) => !sessionProtected.has(p));
+        const { worktree: _w, protected_paths: _p, policy_sha256: _s, ...baseFields } = compiled;
+        compiledPolicyMemo.set(memoKey, {
+          baseFields,
+          engineProtected,
+          watchedFiles,
+          fingerprint: fingerprintWatchedFiles(watchedFiles),
+        });
+      } catch {}
+    }
   }
   writeFileSync(denialLog, "");
 

@@ -327,12 +327,50 @@ type PolicyHashOutcome =
   | { ok: true; hash: string }
   | { ok: false; exitCode: number; error: string; ms: number };
 
+interface MemoizedPolicyHash {
+  hash: string;
+  hasExceptions: boolean;
+  today: string;
+  watchedFiles: string[];
+  fingerprint: string;
+}
+
+const policyHashMemo = new Map<string, MemoizedPolicyHash>();
+
+/** Compute a deterministic SHA-256 content and presence fingerprint for a list of watched config files. */
+export function fingerprintWatchedFiles(files: readonly string[]): string {
+  const hash = createHash("sha256");
+  for (const file of files) {
+    hash.update(file);
+    hash.update("\0");
+    try {
+      hash.update("F");
+      hash.update(readFileSync(file));
+    } catch {
+      hash.update("M");
+    }
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
 async function resolvePolicyHash(
   root: string,
   repoConfig: string | undefined,
   options: { python?: string; today?: string },
 ): Promise<PolicyHashOutcome> {
   const python = pythonExe(options.python);
+  const effectiveToday = options.today ?? new Date().toISOString().slice(0, 10);
+  const memoKey = JSON.stringify([root, repoConfig ?? "", python]);
+  const validTodayFormat = /^\d{4}-\d{2}-\d{2}$/.test(effectiveToday);
+  const cached = validTodayFormat ? policyHashMemo.get(memoKey) : undefined;
+  if (
+    cached &&
+    (!cached.hasExceptions || cached.today === effectiveToday) &&
+    fingerprintWatchedFiles(cached.watchedFiles) === cached.fingerprint
+  ) {
+    return { ok: true, hash: cached.hash };
+  }
   const args = [
     path.join(root, "harness", "cli.py"),
     "policy-hash",
@@ -365,8 +403,17 @@ async function resolvePolicyHash(
     return { ok: false, exitCode, error: stderr.trim() || "guardrail engine failed to compute policy hash", ms };
   }
   try {
-    const json = JSON.parse(stdout) as { policy_hash?: unknown };
+    const json = JSON.parse(stdout) as { policy_hash?: unknown; has_exceptions?: unknown; watched_files?: unknown };
     if (typeof json.policy_hash !== "string" || !json.policy_hash) throw new Error("missing policy_hash");
+    if (Array.isArray(json.watched_files) && json.watched_files.every((f): f is string => typeof f === "string") && json.watched_files.length > 0) {
+      policyHashMemo.set(memoKey, {
+        hash: json.policy_hash,
+        hasExceptions: Boolean(json.has_exceptions),
+        today: effectiveToday,
+        watchedFiles: json.watched_files,
+        fingerprint: fingerprintWatchedFiles(json.watched_files),
+      });
+    }
     return { ok: true, hash: json.policy_hash };
   } catch {
     return { ok: false, exitCode: 2, error: stderr.trim() || "guardrail engine produced invalid policy hash JSON", ms };

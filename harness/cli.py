@@ -460,6 +460,7 @@ def _run_policy_hash_command(args: argparse.Namespace, repo_root: Path) -> int:
         "policy_hash": policy_hash,
         "layers": [name for name, _ in layer_configs],
         "has_exceptions": any(bool(cfg.exceptions) for _, cfg in layer_configs),
+        "watched_files": sorted({p for _, cfg in layer_configs for p in cfg.watched_files}),
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0

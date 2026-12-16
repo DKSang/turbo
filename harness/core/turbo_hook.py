@@ -214,20 +214,20 @@ def _str_list(raw: Any, what: str) -> list[str]:
     return [x.strip() for x in raw]
 
 
-def compile_session_policy(
+def _compile_session_policy_with_watched(
     *,
     target_root: Path,
     worktree: Path,
     out: Path,
     protect: Sequence[Path] = (),
     engine_root: Path | None = None,
-) -> Path:
-    """Compile one task's session policy (Turbo layer plus the target repo's own configuration)."""
+) -> tuple[Path, tuple[str, ...]]:
     from harness.core.config import DEFAULT_CONFIG_FILENAMES, load_config
 
     engine = Path(engine_root) if engine_root else Path(__file__).resolve().parents[2]
     turbo_layer = engine / "guardrail" / "turbo-layer.yaml"
     layer = load_config(engine, config_path=turbo_layer, force_stdlib_yaml=True)
+    watched: set[str] = set(layer.watched_files)
     secrets = list(TURBO_SECRET_GLOBS)
     immutable = list(layer.anti_tamper.immutable_paths)
     baseline = list(layer.anti_tamper.protected_baseline_paths)
@@ -238,6 +238,8 @@ def compile_session_policy(
     target = Path(target_root)
     if any((target / name).is_file() for name in DEFAULT_CONFIG_FILENAMES):
         repo = load_config(target, force_stdlib_yaml=True)
+        watched.update(repo.watched_files)
+        watched.update(str((target / name).resolve()) for name in DEFAULT_CONFIG_FILENAMES)
         sec = repo.layer2_static.get("secrets_hygiene", {})
         secrets += _str_list(sec.get("deny_read_write_globs") if isinstance(sec, dict) else None, "secrets_hygiene.deny_read_write_globs")
         immutable += repo.anti_tamper.immutable_paths
@@ -271,7 +273,26 @@ def compile_session_policy(
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    return out
+    return out, tuple(sorted(watched))
+
+
+def compile_session_policy(
+    *,
+    target_root: Path,
+    worktree: Path,
+    out: Path,
+    protect: Sequence[Path] = (),
+    engine_root: Path | None = None,
+) -> Path:
+    """Compile one task's session policy (Turbo layer plus the target repo's own configuration)."""
+    compiled_out, _ = _compile_session_policy_with_watched(
+        target_root=target_root,
+        worktree=worktree,
+        out=out,
+        protect=protect,
+        engine_root=engine_root,
+    )
+    return compiled_out
 
 
 def load_session_policy(path: Path) -> SessionPolicy:
@@ -1311,7 +1332,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         comp.add_argument("--protect", action="append", default=[])
         args = parser.parse_args(argv)
         if args.cmd == "compile":
-            compile_session_policy(target_root=Path(args.target), worktree=Path(args.worktree), out=Path(args.out), protect=[Path(p) for p in args.protect])
+            _, watched = _compile_session_policy_with_watched(
+                target_root=Path(args.target),
+                worktree=Path(args.worktree),
+                out=Path(args.out),
+                protect=[Path(p) for p in args.protect],
+            )
+            sys.stdout.write(json.dumps({"watched_files": list(watched)}) + "\n")
             return 0
         stdin_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
         code, out, err = run_hook(args.policy, args.denial_log, stdin_text)

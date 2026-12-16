@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -38,10 +38,27 @@ function taskText(t: TaskFixture): string {
 }
 
 let baseRepoTemplate: string | undefined;
+const trackedTempDirs = new Set<string>();
+let exitHookRegistered = false;
+
+function trackTempDir(dir: string): string {
+  trackedTempDirs.add(dir);
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.once("exit", () => {
+      for (const d of trackedTempDirs) {
+        try {
+          rmSync(d, { recursive: true, force: true });
+        } catch {}
+      }
+    });
+  }
+  return dir;
+}
 
 function getBaseRepoTemplate(): string {
   if (baseRepoTemplate) return baseRepoTemplate;
-  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-template-")));
+  const dir = trackTempDir(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-template-"))));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   git("init", "-q", "-b", "main");
   writeFileSync(path.join(dir, "README.md"), "# Target\n");
@@ -52,16 +69,25 @@ function getBaseRepoTemplate(): string {
   return dir;
 }
 
-/** Build a throwaway target repo in a temp dir: git init, one commit, `.scratch/` tasks (git-excluded). */
-export function buildTargetRepo(tasks: TaskFixture[] = []): TargetRepo {
-  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-target-")));
-  cpSync(getBaseRepoTemplate(), root, { recursive: true });
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+function writeTasks(root: string, tasks: TaskFixture[]): void {
   for (const t of tasks) {
     const dir = path.join(root, ".scratch", t.feature, "issues");
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, `${t.slug}.md`), taskText(t));
   }
+}
+
+/** Clone a pre-initialized template git repo into a fresh temp dir and write `.scratch/` tasks. */
+export function cloneTargetRepo(templateRoot: string, tasks: TaskFixture[] = []): TargetRepo {
+  const root = trackTempDir(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-target-"))));
+  cpSync(templateRoot, root, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  writeTasks(root, tasks);
   const taskPath = (feature: string, slug: string) => path.join(root, ".scratch", feature, "issues", `${slug}.md`);
   return { root, git, taskPath, readTask: (f, s) => readFileSync(taskPath(f, s), "utf8") };
+}
+
+/** Build a throwaway target repo in a temp dir: git init, one commit, `.scratch/` tasks (git-excluded). */
+export function buildTargetRepo(tasks: TaskFixture[] = []): TargetRepo {
+  return cloneTargetRepo(getBaseRepoTemplate(), tasks);
 }

@@ -1097,26 +1097,20 @@ class TestTicket10HardeningRegressions(unittest.TestCase):
                     self.assertEqual(detected.python_roots, (), msg=shape)
                     self.assertNotIn("python", detected.profiles, msg=shape)
 
-                init_proc = subprocess.run(
-                    [sys.executable, "harness/cli.py", "init"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(init_proc.returncode, 0, msg=f"{shape}: {init_proc.stderr}")
+                init_out = io.StringIO()
+                init_err = io.StringIO()
+                with patch("sys.stdout", init_out), patch("sys.stderr", init_err):
+                    init_rc = cli.main(["--repo-root", str(root), "init"])
+                self.assertEqual(init_rc, 0, msg=f"{shape}: {init_err.getvalue()}")
 
-                audit_proc = subprocess.run(
-                    [sys.executable, "harness/cli.py", "audit", "--strict"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                audit_out = io.StringIO()
+                audit_err = io.StringIO()
+                with patch("sys.stdout", audit_out), patch("sys.stderr", audit_err):
+                    audit_rc = cli.main(["--repo-root", str(root), "audit", "--strict"])
                 self.assertEqual(
-                    audit_proc.returncode,
+                    audit_rc,
                     0,
-                    msg=f"{shape} audit failed:\n{audit_proc.stdout}\n{audit_proc.stderr}",
+                    msg=f"{shape} audit failed:\n{audit_out.getvalue()}\n{audit_err.getvalue()}",
                 )
 
     def test_finding9_yaml_escaping_whitespace_name_and_ci_provider_idempotency(self) -> None:
@@ -1426,14 +1420,11 @@ class TestTicket10HardeningRegressions(unittest.TestCase):
                 (root / "src").mkdir()
                 (root / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
 
-                init_proc = subprocess.run(
-                    [sys.executable, "harness/cli.py", "init", "--name", project_name],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(init_proc.returncode, 0, msg=init_proc.stderr)
+                init_out = io.StringIO()
+                init_err = io.StringIO()
+                with patch("sys.stdout", init_out), patch("sys.stderr", init_err):
+                    init_rc = cli.main(["--repo-root", str(root), "init", "--name", project_name])
+                self.assertEqual(init_rc, 0, msg=init_err.getvalue())
 
                 yaml_text = (root / "harness.yaml").read_text(encoding="utf-8")
                 pyyaml_doc = yaml.safe_load(yaml_text)
@@ -1446,23 +1437,17 @@ class TestTicket10HardeningRegressions(unittest.TestCase):
                 cfg = load_config(root, force_stdlib_yaml=False)
                 self.assertEqual(cfg.project.name, project_name)
 
-                chk_proc = subprocess.run(
-                    [sys.executable, "harness/cli.py", "check", "--fast"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(chk_proc.returncode, 0, msg=chk_proc.stdout + "\n" + chk_proc.stderr)
+                chk_out = io.StringIO()
+                chk_err = io.StringIO()
+                with patch("sys.stdout", chk_out), patch("sys.stderr", chk_err):
+                    chk_rc = cli.main(["--repo-root", str(root), "check", "--fast"])
+                self.assertEqual(chk_rc, 0, msg=chk_out.getvalue() + "\n" + chk_err.getvalue())
 
-                aud_proc = subprocess.run(
-                    [sys.executable, "harness/cli.py", "audit", "--strict"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(aud_proc.returncode, 0, msg=aud_proc.stdout + "\n" + aud_proc.stderr)
+                aud_out = io.StringIO()
+                aud_err = io.StringIO()
+                with patch("sys.stdout", aud_out), patch("sys.stderr", aud_err):
+                    aud_rc = cli.main(["--repo-root", str(root), "audit", "--strict"])
+                self.assertEqual(aud_rc, 0, msg=aud_out.getvalue() + "\n" + aud_err.getvalue())
 
     def test_round2_invalid_schema_regex_raises_clean_ssot_render_error(self) -> None:
         bad_schema = {

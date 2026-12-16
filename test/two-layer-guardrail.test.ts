@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createGuardrailGate } from "../src/guardrail.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const HEADER = "schema_version: 1\nproject:\n  name: sample-target\nextends:\n  - builtin:base\n";
@@ -133,6 +134,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
     agents: fakeAgents(fakeAgent(spec)),
     out: () => undefined,
     idleTimeoutSeconds: 60,
+    worktreeManager: fastWorktreeManager,
   });
 }
 

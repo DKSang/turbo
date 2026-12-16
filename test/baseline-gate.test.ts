@@ -2,9 +2,11 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeF
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { createGuardrailGate } from "../src/guardrail.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec, type FakeInvocation } from "./kit/fake-agent.js";
-import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
+import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const ready = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
 const NOQA = "x = 1  # noqa\n";
@@ -22,19 +24,29 @@ layer1_arch:
       fix_hint: "Do not use FORBIDDEN_FOO."
 `;
 
-function targetWithDebt(files: Record<string, string> = { "old.py": NOQA }): TargetRepo {
-  const repo = buildTargetRepo([ready]);
-  for (const [rel, text] of Object.entries(files)) {
-    mkdirSync(path.dirname(path.join(repo.root, rel)), { recursive: true });
-    writeFileSync(path.join(repo.root, rel), text);
+const debtTemplates = new Map<string, string>();
+
+async function targetWithDebt(files: Record<string, string> = { "old.py": NOQA }): Promise<TargetRepo> {
+  const key = JSON.stringify(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
+  let templateRoot = debtTemplates.get(key);
+  if (!templateRoot) {
+    const tpl = buildTargetRepo();
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(tpl.root, rel)), { recursive: true });
+      writeFileSync(path.join(tpl.root, rel), text);
+    }
+    tpl.git("add", "-A");
+    tpl.git("commit", "-q", "-m", "existing debt");
+    const baseCommit = tpl.git("rev-parse", "HEAD").trim();
+    await createGuardrailGate({ repoRoot: tpl.root }).prepareBaseline(tpl.root, { baseCommit });
+    templateRoot = tpl.root;
+    debtTemplates.set(key, templateRoot);
   }
-  repo.git("add", "-A");
-  repo.git("commit", "-q", "-m", "existing debt");
-  return repo;
+  return cloneTargetRepo(templateRoot, [ready]);
 }
 
 async function turbo(repo: TargetRepo, script: (call: FakeInvocation) => FakeAgentSpec) {
-  return runTurbo({ targetRepo: repo.root, agents: fakeAgents(fakeAgent(script)), out: () => undefined, idleTimeoutSeconds: 60 });
+  return runTurbo({ targetRepo: repo.root, agents: fakeAgents(fakeAgent(script)), out: () => undefined, idleTimeoutSeconds: 60, worktreeManager: fastWorktreeManager });
 }
 
 const readRecord = (repo: TargetRepo) => {
@@ -45,7 +57,7 @@ const readRecord = (repo: TargetRepo) => {
 
 describe("Seam 1: the gate is relative to the base commit's own findings", () => {
   it("hands off a task that adds nothing bad although its base already violates a rule, and shows the pre-existing count", async () => {
-    const repo = targetWithDebt();
+    const repo = await targetWithDebt();
 
     const r = await turbo(repo, () => ({ writes: { "greeting.txt": "hello\n" } }));
 
@@ -64,7 +76,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("does not hand off a task that adds a new violation of the same rule, and the fix prompt lists only the new finding", async () => {
-    const repo = targetWithDebt();
+    const repo = await targetWithDebt();
     const recordTo = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-rec-"))), "calls.jsonl");
 
     const r = await turbo(repo, ({ index }) => ({ recordTo, ...(index === 0 ? { writes: { "new.py": NOQA } } : { writes: { "new.py": "x = 1\n" } }) }));
@@ -84,7 +96,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("gives up on a task that keeps adding new violations, naming the new errors", async () => {
-    const repo = targetWithDebt();
+    const repo = await targetWithDebt();
 
     const r = await turbo(repo, ({ index }) => ({ writes: { [`new${index}.py`]: NOQA } }));
 
@@ -94,7 +106,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("counts findings as a multiset: a second identical finding in another place of the same file is new", async () => {
-    const repo = targetWithDebt({ "old.py": NOQA });
+    const repo = await targetWithDebt({ "old.py": NOQA });
 
     const r = await turbo(repo, () => ({ writes: { "old.py": NOQA + NOQA } }));
 
@@ -103,7 +115,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("ignores line numbers: an old finding that only moved is not new", async () => {
-    const repo = targetWithDebt();
+    const repo = await targetWithDebt();
 
     const r = await turbo(repo, () => ({ writes: { "old.py": "y = 2\n\n\n" + NOQA } }));
 
@@ -112,7 +124,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("hands off a task that removes the old debt", async () => {
-    const repo = targetWithDebt();
+    const repo = await targetWithDebt();
 
     const r = await turbo(repo, () => ({ writes: { "old.py": "x = 1\n" } }));
 
@@ -123,7 +135,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("baselines each layer on its own: a pre-existing repo-layer error and a clean Turbo layer", async () => {
-    const repo = targetWithDebt({ "harness.yaml": BAN_FOO, "old.py": "FORBIDDEN_FOO = 1\n" });
+    const repo = await targetWithDebt({ "harness.yaml": BAN_FOO, "old.py": "FORBIDDEN_FOO = 1\n" });
 
     const r = await turbo(repo, () => ({ writes: { "greeting.txt": "hello\n" } }));
 
@@ -134,7 +146,7 @@ describe("Seam 1: the gate is relative to the base commit's own findings", () =>
   });
 
   it("does not hand off a task that adds a new repo-layer violation next to an old one", async () => {
-    const repo = targetWithDebt({ "harness.yaml": BAN_FOO, "old.py": "FORBIDDEN_FOO = 1\n" });
+    const repo = await targetWithDebt({ "harness.yaml": BAN_FOO, "old.py": "FORBIDDEN_FOO = 1\n" });
 
     const r = await turbo(repo, () => ({ writes: { "new.py": "FORBIDDEN_FOO = 2\n" } }));
 

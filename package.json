@@ -10,6 +10,8 @@
     "bench:gate": "npm run build --silent && node dist/src/gate-bench-bin.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "test:fast": "vitest run test/scaffold.test.ts test/vitest-config.test.ts test/repo-context.test.ts test/model-config.test.ts",
+    "test:e2e": "vitest run",
     "test:py": "python -m unittest discover -s tests/unit/harness -t . -q",
     "test:all": "npm test && npm run test:py",
     "hook-corpus": "python -m tests.unit.harness.hook_corpus"

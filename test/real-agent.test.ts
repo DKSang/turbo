@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { defaultAgents } from "../src/agents.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
+import { fastGuardrailGate } from "./kit/fast-gate.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -16,6 +17,7 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec, idleTimeoutSeconds: 
     agents: fakeAgents(fakeAgent(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds,
+    guardrailGate: fastGuardrailGate(repo.root),
   });
   return { ...result, output: lines.join("\n") };
 }
@@ -93,7 +95,7 @@ describe.runIf(process.platform === "win32")("Claude Code installed as a Windows
     const repo = buildTargetRepo([{ ...task, body: "Say hello on two lines.\nSecond line with \"quotes\" and 100% of %PATH%." }]);
 
     const lines: string[] = [];
-    const r = await runTurbo({ targetRepo: repo.root, agents: defaultAgents(), out: (l) => lines.push(l), idleTimeoutSeconds: 60 });
+    const r = await runTurbo({ targetRepo: repo.root, agents: defaultAgents(), out: (l) => lines.push(l), idleTimeoutSeconds: 60, guardrailGate: fastGuardrailGate(repo.root) });
 
     expect(r.exitCode).toBe(0);
     expect(repo.git("show", "turbo/greet/01-add-greeting:greeting.txt")).toBe("hello\n");

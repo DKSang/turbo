@@ -1,7 +1,9 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
 import { createRunFolder, writeOrchestratorRecord, writeTurboRunRecord, type RunFolder } from "./evidence.js";
 import { git } from "./git.js";
+import type { GuardrailGate } from "./guardrail.js";
 import { orchestrate } from "./orchestrator.js";
 import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "./target-repo.js";
 import { describeStale, findStale, removeRunLock, writeRunLock, type StaleTask } from "./stale.js";
@@ -15,6 +17,10 @@ export interface TurboOptions {
   /** Where the one-screen summary and messages go, one line per call. */
   out?: (line: string) => void;
   idleTimeoutSeconds?: number;
+  /** Optional guardrail gate override (defaults to Turbo's real Python two-layer gate). */
+  guardrailGate?: GuardrailGate;
+  /** Optional worktree lease manager factory override (defaults to Sandcastle-backed `createWorktreeLeaseManager`). */
+  worktreeManager?: (repoRoot: string, options: { pool: boolean }) => WorktreeLeaseManager;
 }
 
 interface HeldBack {
@@ -36,8 +42,24 @@ export interface TurboResult {
   worktreePool?: WorktreePoolStats;
 }
 
-const branchExists = async (repoRoot: string, branch: string): Promise<boolean> =>
-  (await git(repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).exitCode === 0;
+async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  const dotGit = path.join(repoRoot, ".git");
+  try {
+    if (statSync(dotGit).isDirectory()) {
+      if (existsSync(path.join(dotGit, ...ref.split("/")))) return true;
+      const packed = path.join(dotGit, "packed-refs");
+      if (!existsSync(packed)) return false;
+      for (const line of readFileSync(packed, "utf8").split(/\r?\n/)) {
+        if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+        const space = line.indexOf(" ");
+        if (space !== -1 && line.slice(space + 1).trim() === ref) return true;
+      }
+      return false;
+    }
+  } catch {}
+  return (await git(repoRoot, "rev-parse", "--verify", "--quiet", ref)).exitCode === 0;
+}
 
 async function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>, repoRoot: string): Promise<{ heldBack: string } | { baseBranch?: string }> {
   const bases: { id: string; branch: string }[] = [];
@@ -78,7 +100,9 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     writeRunLock(run, ready);
     const startedAt = new Date();
     const start = performance.now();
-    const worktrees = createWorktreeLeaseManager(target.root);
+    const worktrees = options.worktreeManager
+      ? options.worktreeManager(target.root, { pool: ready.length > 1 })
+      : createWorktreeLeaseManager(target.root, { pool: ready.length > 1 });
     try {
       const result = await runPlanned(options, out, target, tasks, ready, run, stale, worktrees);
       await worktrees.close();
@@ -143,7 +167,15 @@ async function runPlanned(
     }
     const settled = await Promise.allSettled(
       starting.map(({ task, baseBranch }) => {
-        const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds, worktrees };
+        const ctx = {
+          repoRoot: target.root,
+          baseBranch,
+          run,
+          agents,
+          idleTimeoutSeconds,
+          worktrees,
+          ...(options.guardrailGate ? { guardrailGate: options.guardrailGate } : {}),
+        };
         return runTask(task, ctx);
       }),
     );

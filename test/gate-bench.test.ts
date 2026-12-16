@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { benchmarkGate, formatTable, gateVariants, toJsonLines, type GateVariant, type TimedLayer } from "../src/gate-bench.js";
 import { runGateBenchCli } from "../src/gate-bench-cli.js";
 import type { GuardrailResult } from "../src/guardrail.js";
-import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
+import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const NOQA = "x = 1  # noqa\n";
 const BAN_FOO = `schema_version: 1
@@ -30,11 +30,16 @@ function commitFiles(repo: TargetRepo, files: Record<string, string>, message: s
   return repo.git("rev-parse", "HEAD").trim();
 }
 
+let baseHeadTemplate: { root: string; base: string; head: string } | undefined;
+
 function repoWithBaseAndHead() {
-  const repo = buildTargetRepo();
-  const base = commitFiles(repo, { "harness.yaml": BAN_FOO, "old.py": NOQA + "FORBIDDEN_FOO = 1\n" }, "base with debt");
-  const head = commitFiles(repo, { "new.py": NOQA + "FORBIDDEN_FOO = 2\n" }, "head adds a comment and a banned pattern");
-  return { repo, base, head };
+  if (!baseHeadTemplate) {
+    const tpl = buildTargetRepo();
+    const base = commitFiles(tpl, { "harness.yaml": BAN_FOO, "old.py": NOQA + "FORBIDDEN_FOO = 1\n" }, "base with debt");
+    const head = commitFiles(tpl, { "new.py": NOQA + "FORBIDDEN_FOO = 2\n" }, "head adds a comment and a banned pattern");
+    baseHeadTemplate = { root: tpl.root, base, head };
+  }
+  return { repo: cloneTargetRepo(baseHeadTemplate.root), base: baseHeadTemplate.base, head: baseHeadTemplate.head };
 }
 
 const passing = (layer: GuardrailResult["layer"]): GuardrailResult => ({ layer, status: "pass", exit_code: 0, findings: [] });

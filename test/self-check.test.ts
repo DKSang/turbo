@@ -8,6 +8,7 @@ import { createGuardrailGate, pythonExe, runSelfCheck, turboRoot } from "../src/
 import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
+import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, type TaskFixture } from "./kit/target-repo.js";
 
 const ready: TaskFixture = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -145,6 +146,7 @@ describe("read-only self-check command (ticket 09)", () => {
       agents: fakeAgents(fixingImplementer),
       out: () => {},
       idleTimeoutSeconds: 60,
+      worktreeManager: fastWorktreeManager,
     });
 
     expect(result.exitCode).toBe(0);

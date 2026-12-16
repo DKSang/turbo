@@ -249,6 +249,8 @@ describe("the Orchestrator's own prompt", () => {
   it("carries every ready task in full, the Blocked by lines and the Fabric rule", async () => {
     const repo = buildTargetRepo([A, { ...B, blockedBy: "01", body: "Deploy to the Fabric Lab workspace." }]);
     const { fakeAgent, fakeAgents } = await import("./kit/fake-agent.js");
+    const { fastGuardrailGate } = await import("./kit/fast-gate.js");
+    const { fastWorktreeManager } = await import("./kit/fast-worktree.js");
     const { runTurbo } = await import("../src/turbo.js");
     const recordTo = path.join(scratch(), "calls.jsonl");
 
@@ -260,6 +262,8 @@ describe("the Orchestrator's own prompt", () => {
       },
       out: () => {},
       idleTimeoutSeconds: 60,
+      guardrailGate: fastGuardrailGate(repo.root),
+      worktreeManager: fastWorktreeManager,
     });
 
     const [call] = readFileSync(recordTo, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { prompt: string });
@@ -290,6 +294,7 @@ describe("cleaning up after a task that ends badly", () => {
       orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
       implementer: (call) => (taskOf(call) === "Alpha" ? { barrier, hang: { pidsTo } } : { writes: { "beta.txt": "x\n" }, barrier, busyMs: BETA_BUSY_MS_PAST_ALPHAS_IDLE_TIMEOUT }),
       idleTimeoutSeconds: ALPHA_IDLE_TIMEOUT_SECONDS,
+      realWorktree: true,
     });
 
     expect(r.results.map((x) => [x.task.id, x.outcome])).toEqual([["demo/01-alpha", "ready-for-human"], ["demo/02-beta", "handed-off"]]);
