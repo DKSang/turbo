@@ -1,10 +1,8 @@
 import path from "node:path";
 import { providerFor, usesAntigravity, type AgentConfig } from "./agents.js";
 import { writeOrchestratorRecord, type OrchestratorRecord, type RunFolder } from "./evidence.js";
-import { git } from "./git.js";
 import { openSafetySession, type SafetySession } from "./hooks.js";
-import { withRepoLock } from "./lock.js";
-import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
+import type { WorktreeLeaseManager } from "./worktree.js";
 import { reapAgentProcesses } from "./process-tree.js";
 import { PreflightError } from "./target-repo.js";
 import { resolveBlockers, type Task } from "./task-source.js";
@@ -93,6 +91,7 @@ export interface OrchestrateOptions {
   baseBranch: string;
   run: RunFolder;
   idleTimeoutSeconds: number;
+  worktrees: WorktreeLeaseManager;
 }
 
 /**
@@ -126,17 +125,17 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   let reply: string;
   try {
     reply = await reapAgentProcesses(async () => {
-      const sandbox = await createSandboxOnPreparedWorktree(o.repoRoot, branch, o.baseBranch);
+      const lease = await o.worktrees.acquire({ branch, baseBranch: o.baseBranch, deleteBranchOnRelease: true });
       let session: SafetySession | undefined;
       try {
         session = await openSafetySession({
           repoRoot: o.repoRoot,
-          worktreePath: sandbox.worktreePath,
+          worktreePath: lease.worktreePath,
           runDir: o.run.dir,
           taskId: "orchestrator",
           antigravity: usesAntigravity(o.agent),
         });
-        const result = await sandbox.run({
+        const result = await lease.sandbox.run({
           agent: providerFor(o.agent!, session),
           prompt: orchestratorPrompt(o.ready, o.all),
           maxIterations: 1,
@@ -146,11 +145,7 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
         return result.stdout;
       } finally {
         session?.close();
-        const { preservedWorktreePath } = await withRepoLock(o.repoRoot, () => sandbox.close());
-        await withRepoLock(o.repoRoot, async () => {
-          await removeWorktree(o.repoRoot, preservedWorktreePath ?? sandbox.worktreePath);
-          await git(o.repoRoot, "branch", "-D", branch);
-        });
+        await lease.release();
       }
     });
   } catch (e) {

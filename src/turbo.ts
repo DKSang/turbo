@@ -8,7 +8,7 @@ import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "
 import { describeStale, findStale, removeRunLock, writeRunLock, type StaleTask } from "./stale.js";
 import { runTask, taskBranch, type TaskResult } from "./task-runner.js";
 import { appendComment, loadTasks, resolveBlockers, selectReady, type Task } from "./task-source.js";
-import { withWorktreePool } from "./worktree.js";
+import { createWorktreeLeaseManager, type WorktreeLeaseManager, type WorktreePoolStats } from "./worktree.js";
 
 export interface TurboOptions {
   targetRepo: string;
@@ -33,6 +33,8 @@ export interface TurboResult {
   heldBack: HeldBack[];
   /** Tasks found `in-progress` with no live run at start. Reported, never changed. */
   stale: StaleTask[];
+  /** Worktree lease pool counters for this run, when at least one task was planned. */
+  worktreePool?: WorktreePoolStats;
 }
 
 const branchExists = async (repoRoot: string, branch: string): Promise<boolean> =>
@@ -77,9 +79,13 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
     writeRunLock(run, ready);
     const startedAt = new Date();
     const start = performance.now();
+    const worktrees = createWorktreeLeaseManager(target.root);
     try {
-      return await withWorktreePool(target.root, () => runPlanned(options, out, target, tasks, ready, run, stale));
+      const result = await runPlanned(options, out, target, tasks, ready, run, stale, worktrees);
+      await worktrees.close();
+      return { ...result, worktreePool: worktrees.stats() };
     } finally {
+      await worktrees.close();
       removeRunLock(run);
       writeTurboRunRecord(run, {
         schema_version: 1,
@@ -99,10 +105,28 @@ export async function runTurbo(options: TurboOptions): Promise<TurboResult> {
   }
 }
 
-async function runPlanned(options: TurboOptions, out: (line: string) => void, target: TargetRepo, tasks: Task[], ready: Task[], run: RunFolder, stale: StaleTask[]): Promise<TurboResult> {
+async function runPlanned(
+  options: TurboOptions,
+  out: (line: string) => void,
+  target: TargetRepo,
+  tasks: Task[],
+  ready: Task[],
+  run: RunFolder,
+  stale: StaleTask[],
+  worktrees: WorktreeLeaseManager,
+): Promise<TurboResult> {
   const agents = options.agents ?? defaultAgents();
   const idleTimeoutSeconds = options.idleTimeoutSeconds ?? 900;
-  const { plan, record: planRecord } = await orchestrate({ agent: agents.orchestrator, ready, all: tasks, repoRoot: target.root, baseBranch: target.baseBranch, run, idleTimeoutSeconds });
+  const { plan, record: planRecord } = await orchestrate({
+    agent: agents.orchestrator,
+    ready,
+    all: tasks,
+    repoRoot: target.root,
+    baseBranch: target.baseBranch,
+    run,
+    idleTimeoutSeconds,
+    worktrees,
+  });
 
   const byId = new Map(ready.map((t) => [t.id, t]));
   const done = new Map<string, TaskResult | HeldBack>();
@@ -120,7 +144,7 @@ async function runPlanned(options: TurboOptions, out: (line: string) => void, ta
     }
     const settled = await Promise.allSettled(
       starting.map(({ task, baseBranch }) => {
-        const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds };
+        const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds, worktrees };
         return reapAgentProcesses(() => runTask(task, ctx));
       }),
     );

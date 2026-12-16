@@ -15,8 +15,7 @@ import {
 } from "./guardrail.js";
 import { openSafetySession, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
-import { withRepoLock } from "./lock.js";
-import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
+import type { WorktreeLeaseManager } from "./worktree.js";
 import { createPhaseTimer, type PhaseTimer } from "./timing.js";
 import { tapUsage } from "./usage.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
@@ -31,6 +30,7 @@ export interface TaskRunContext {
   run: RunFolder;
   agents: Agents;
   idleTimeoutSeconds: number;
+  worktrees: WorktreeLeaseManager;
 }
 
 export interface TaskResult {
@@ -209,7 +209,10 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   let reason: string | undefined;
   let session: SafetySession | undefined;
   try {
-    const sandbox = await timer.measure({ phase: "worktree" }, () => createSandboxOnPreparedWorktree(ctx.repoRoot, branch, ctx.baseBranch));
+    const lease = await timer.measure({ phase: "worktree" }, () =>
+      ctx.worktrees.acquire({ branch, baseBranch: ctx.baseBranch }),
+    );
+    const { sandbox } = lease;
     try {
       const baseCommit = (await git(sandbox.worktreePath, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined;
       const baselines = await timer.measure({ phase: "guardrail_baseline" }, () =>
@@ -263,13 +266,10 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
         });
       }
     } finally {
-      await timer.measure({ phase: "cleanup" }, () =>
-        withRepoLock(ctx.repoRoot, async () => {
-          session?.close();
-          const { preservedWorktreePath } = await sandbox.close();
-          if (!preservedWorktreePath) await removeWorktree(ctx.repoRoot, sandbox.worktreePath);
-        }),
-      );
+      await timer.measure({ phase: "cleanup" }, async () => {
+        session?.close();
+        await lease.release();
+      });
     }
   } catch (e) {
     const message = (e as Error).message.split(/\r?\n/)[0]!;
