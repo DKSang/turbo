@@ -69,7 +69,20 @@ TURBO_ALLOW_EXAMPLE_GLOBS: tuple[str, ...] = (
 _CD_VERBS = frozenset({"cd", "pushd", "chdir", "set-location", "sl"})
 _MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
 _GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_FILE_EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
+_FILE_EDIT_TOOLS = frozenset(
+    {
+        "write",
+        "edit",
+        "multiedit",
+        "notebookedit",
+        "writefile",
+        "editfile",
+        "writetofile",
+        "replacefilecontent",
+        "multireplacefilecontent",
+        "sendmessage",
+    }
+)
 _VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
 _PS_ASSIGNMENT_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)

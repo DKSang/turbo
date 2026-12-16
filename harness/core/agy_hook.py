@@ -109,6 +109,28 @@ def _deny_payload(rule_id: str | None, reason: str) -> tuple[int, str, str]:
     return 0, json.dumps(out, ensure_ascii=False) + "\n", f"{message}\n"
 
 
+_UNATTENDED_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "call_mcp_tool",
+        "list_resources",
+        "read_resource",
+    }
+)
+
+
+def _denies_unattended_mcp_tool(stdin_text: str) -> Any | None:
+    from harness.core import turbo_hook as th
+
+    tool, _ = _extract_tool_and_target(stdin_text)
+    lowered = tool.strip().lower()
+    if lowered.startswith("mcp_") or lowered in _UNATTENDED_MCP_TOOLS:
+        return th._deny(
+            "TURBO.MCP.DISABLED",
+            f"MCP tool '{tool}' is disabled in unattended Turbo runs. Use local files, shell commands, or web search instead.",
+        )
+    return None
+
+
 def _denies_hooks_parent_shell_write(stdin_text: str, policy: Any) -> Any | None:
     from harness.core import hook_runtime as hr
     from harness.core import turbo_hook as th
@@ -143,6 +165,10 @@ def run_agy_hook(policy_path: str, denial_log: str | None, stdin_text: str) -> t
         try:
             policy = _with_hooks_file_protected(th.load_session_policy(Path(policy_path)))
             decision = th.evaluate_session_event(stdin_text, policy)
+            if decision.decision == "allow":
+                mcp_deny = _denies_unattended_mcp_tool(stdin_text)
+                if mcp_deny is not None:
+                    decision = mcp_deny
             if decision.decision == "allow":
                 parent_deny = _denies_hooks_parent_shell_write(stdin_text, policy)
                 if parent_deny is not None:

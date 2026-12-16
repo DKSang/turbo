@@ -134,6 +134,37 @@ class TestAgyHookDecisions(AgyHookCase):
         self.assertEqual(parsed_mcp["decision"], "deny")
         self.assertIn("TURBO.FABRIC.CUSTOMER_WORKSPACE", str(parsed_mcp["reason"]))
 
+    def test_allows_customer_workspace_name_in_agy_file_edit_and_message_prose_but_still_blocks_guid(self) -> None:
+        doc_path = str(self.wt / "docs" / "note.md")
+        for tool, args in (
+            ("write_file", {"Path": doc_path, "Content": "Compare Lab against Contoso Prod.\n"}),
+            ("edit_file", {"Path": doc_path, "Target": "a", "Replacement": "Contoso Prod"}),
+            ("send_message", {"Recipient": "parent-1", "Message": "Reviewed Contoso Prod reference."}),
+        ):
+            with self.subTest(allow_tool=tool):
+                _, parsed, _ = self.run_inproc(self.agy_payload(tool, args))
+                self.assertEqual(parsed, {"decision": "allow"})
+
+        for tool, args in (
+            ("write_file", {"Path": doc_path, "Content": f"Workspace {CUSTOMER_ID}\n"}),
+            ("send_message", {"Recipient": "parent-1", "Message": f"Workspace {CUSTOMER_ID}"}),
+        ):
+            with self.subTest(deny_guid_tool=tool):
+                _, parsed, _ = self.run_inproc(self.agy_payload(tool, args))
+                self.assertEqual(parsed["decision"], "deny")
+                self.assertIn("TURBO.FABRIC.CUSTOMER_WORKSPACE", str(parsed["reason"]))
+
+    def test_denies_unattended_mcp_tools_cleanly_before_cli_confirmation(self) -> None:
+        for tool, args in (
+            ("mcp_context7_resolve-library-id", {"libraryName": "Power BI", "query": "Copilot"}),
+            ("call_mcp_tool", {"ServerName": "context7", "ToolName": "query-docs", "Arguments": {}}),
+            ("read_resource", {"ServerName": "notion", "Uri": "notion://page"}),
+        ):
+            with self.subTest(tool=tool):
+                _, parsed, _ = self.run_inproc(self.agy_payload(tool, args))
+                self.assertEqual(parsed["decision"], "deny")
+                self.assertIn("TURBO.MCP.DISABLED", str(parsed["reason"]))
+
     def test_denies_tampering_with_staged_hooks_json_even_without_explicit_protect(self) -> None:
         bare_policy = self.runs / "bare.policy.json"
         compile_session_policy(target_root=self.target, worktree=self.wt, out=bare_policy, protect=[self.runs])
