@@ -51,6 +51,7 @@
           "fix_round": { "type": "integer", "minimum": 1 },
           "agent": { "type": "string", "minLength": 1 },
           "model": { "type": "string", "minLength": 1 },
+          "effort": { "enum": ["low", "medium", "high", "xhigh", "max"] },
           "completion_signal": { "type": "boolean" },
           "commits": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" } },
           "log_file": { "type": "string", "minLength": 1 },

@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Finding, GuardrailLayer, GuardrailResult } from "./guardrail.js";
 import type { HookDenial } from "./hooks.js";
+import type { EffortLevel } from "./model-config.js";
 import type { ReviewRecord } from "./review.js";
 import type { IterationUsage } from "./usage.js";
 
@@ -42,6 +43,7 @@ export interface TaskRunRecord {
     fix_round?: number;
     agent: string;
     model: string;
+    effort?: EffortLevel;
     completion_signal: boolean;
     commits: string[];
     log_file?: string;
@@ -144,7 +146,7 @@ export interface OrchestratorRecord {
   schema_version: 1;
   run_id: string;
   /** Absent when only one task was ready and there was nothing to decide. */
-  agent?: { name: string; model: string };
+  agent?: { name: string; model: string; effort?: EffortLevel };
   started_at: string;
   finished_at: string;
   tasks: string[];

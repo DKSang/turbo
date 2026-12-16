@@ -114,7 +114,7 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   }
   if (!o.agent) throw new PlanError("Several tasks are ready but no Orchestrator agent is configured");
 
-  record.agent = { name: o.agent.name, model: o.agent.model };
+  record.agent = { name: o.agent.name, model: o.agent.model, ...(o.agent.effort ? { effort: o.agent.effort } : {}) };
   const failed = (message: string, extra: Partial<OrchestratorRecord> = {}): never => {
     writeOrchestratorRecord(o.run, { ...finish(), ...extra, error: message });
     throw new PlanError(message);

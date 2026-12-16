@@ -74,7 +74,7 @@ interface Build {
 }
 
 async function iterate(b: Build, role: Role, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number; stdout: string; logFile: string }> {
-  const agent = b.ctx.agents[role];
+  const agent = fixRound && role === "implementer" ? (b.ctx.agents.fix ?? b.ctx.agents.implementer) : b.ctx.agents[role];
   const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.${role}${fixRound ? `.fix-${fixRound}` : ""}.log`);
   return b.timer.measure({ phase: "iteration", role, ...(fixRound ? { fix_round: fixRound } : {}) }, async () => {
     const tap = tapUsage(providerFor(agent, b.session));
@@ -91,6 +91,7 @@ async function iterate(b: Build, role: Role, prompt: string, fixRound?: number):
       ...(fixRound ? { fix_round: fixRound } : {}),
       agent: agent.name,
       model: agent.model,
+      ...(agent.effort ? { effort: agent.effort } : {}),
       completion_signal: result.completionSignal !== undefined,
       commits: result.commits.map((c) => c.sha),
       log_file: logFile,

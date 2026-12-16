@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "backends": {
+    "claude": {
+      "orchestrator": { "model": "claude-opus-5-5", "effort": "medium" },
+      "implementer": { "model": "claude-sonnet-5-5", "effort": "high" },
+      "fix": { "model": "claude-sonnet-5-5", "effort": "high" },
+      "reviewer": { "model": "claude-opus-5-5", "effort": "medium" }
+    },
+    "agy": {
+      "orchestrator": { "model": "gemini-4-neon-medium" },
+      "implementer": { "model": "gemini-4-hydrogen-high" },
+      "fix": { "model": "gemini-4-hydrogen-high" },
+      "reviewer": { "model": "gemini-4-neon-medium" }
+    }
+  }
+}

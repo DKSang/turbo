@@ -1,9 +1,10 @@
 import type { AgentProvider } from "@ai-hero/sandcastle";
 import type { Agents } from "./agents.js";
 import { stageAntigravitySession } from "./hooks.js";
+import { loadTurboModelConfig, type EffortLevel } from "./model-config.js";
 
 /** Reasoning effort levels supported by Antigravity CLI (`--effort`). */
-export type AntigravityEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type AntigravityEffort = EffortLevel;
 
 /** Options for creating a Sandcastle `AgentProvider` backed by Antigravity CLI (`agy`). */
 export interface AntigravityCliOptions {
@@ -23,14 +24,20 @@ export interface AntigravityCliOptions {
 
 /** Options for configuring the Antigravity CLI agent roles used by Turbo. */
 export interface AntigravityAgentsOptions {
+  /** Optional path to a Turbo model config JSON file (defaults to `turbo.config.json`). */
+  configPath?: string;
   /** Model slug for the Implementer role. */
   implementerModel?: string;
+  /** Model slug for the Fix role (defaults to configured `fix` or Implementer). */
+  fixModel?: string;
   /** Model slug for the Reviewer role. */
   reviewerModel?: string;
   /** Model slug for the Orchestrator role. */
   orchestratorModel?: string;
   /** Optional reasoning effort override for the Implementer role. */
   implementerEffort?: AntigravityEffort;
+  /** Optional reasoning effort override for the Fix role. */
+  fixEffort?: AntigravityEffort;
   /** Optional reasoning effort override for the Reviewer role. */
   reviewerEffort?: AntigravityEffort;
   /** Optional reasoning effort override for the Orchestrator role. */
@@ -41,14 +48,16 @@ export interface AntigravityAgentsOptions {
   env?: Record<string, string>;
 }
 
-/** Default Antigravity model slug for the Implementer role. */
-export const DEFAULT_AGY_IMPLEMENTER_MODEL = "gemini-4-hydrogen-high";
+const configuredAgyRoles = loadTurboModelConfig().backends.agy;
 
-/** Default Antigravity model slug for the Reviewer role. */
-export const DEFAULT_AGY_REVIEWER_MODEL = "gemini-4-carbon-medium";
+/** Default Antigravity model slug for the Implementer role (loaded from `turbo.config.json`). */
+export const DEFAULT_AGY_IMPLEMENTER_MODEL = configuredAgyRoles.implementer.model;
 
-/** Default Antigravity model slug for the Orchestrator role. */
-export const DEFAULT_AGY_ORCHESTRATOR_MODEL = "gemini-4-carbon-medium";
+/** Default Antigravity model slug for the Reviewer role (loaded from `turbo.config.json`). */
+export const DEFAULT_AGY_REVIEWER_MODEL = configuredAgyRoles.reviewer.model;
+
+/** Default Antigravity model slug for the Orchestrator role (loaded from `turbo.config.json`). */
+export const DEFAULT_AGY_ORCHESTRATOR_MODEL = configuredAgyRoles.orchestrator.model;
 
 const posixQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
@@ -165,13 +174,19 @@ export function antigravityCli(model: string, options: AntigravityCliOptions = {
 }
 
 /**
- * Antigravity CLI agents for Turbo (Implementer, Reviewer, Orchestrator). Each invocation stages `.agents/hooks.json`
+ * Antigravity CLI agents for Turbo (Implementer, Fix, Reviewer, Orchestrator). Each invocation stages `.agents/hooks.json`
  * (git-excluded) and a per-session `--settings` file with defense-in-depth `permissions.deny` rules.
  */
 export function antigravityAgents(options: AntigravityAgentsOptions = {}): Agents {
-  const implementerModel = options.implementerModel ?? DEFAULT_AGY_IMPLEMENTER_MODEL;
-  const reviewerModel = options.reviewerModel ?? DEFAULT_AGY_REVIEWER_MODEL;
-  const orchestratorModel = options.orchestratorModel ?? DEFAULT_AGY_ORCHESTRATOR_MODEL;
+  const roles = loadTurboModelConfig(options.configPath).backends.agy;
+  const implementerModel = options.implementerModel ?? roles.implementer.model;
+  const implementerEffort = options.implementerEffort ?? roles.implementer.effort;
+  const fixModel = options.fixModel ?? roles.fix?.model ?? implementerModel;
+  const fixEffort = options.fixEffort ?? roles.fix?.effort ?? implementerEffort;
+  const reviewerModel = options.reviewerModel ?? roles.reviewer.model;
+  const reviewerEffort = options.reviewerEffort ?? roles.reviewer.effort;
+  const orchestratorModel = options.orchestratorModel ?? roles.orchestrator.model;
+  const orchestratorEffort = options.orchestratorEffort ?? roles.orchestrator.effort;
 
   const makeRole = (model: string, effort?: AntigravityEffort) => ({
     provider: (session: Parameters<typeof stageAntigravitySession>[0]) => {
@@ -185,11 +200,13 @@ export function antigravityAgents(options: AntigravityAgentsOptions = {}): Agent
     },
     name: "antigravity",
     model,
+    ...(effort ? { effort } : {}),
   });
 
   return {
-    implementer: makeRole(implementerModel, options.implementerEffort),
-    reviewer: makeRole(reviewerModel, options.reviewerEffort),
-    orchestrator: makeRole(orchestratorModel, options.orchestratorEffort),
+    implementer: makeRole(implementerModel, implementerEffort),
+    fix: makeRole(fixModel, fixEffort),
+    reviewer: makeRole(reviewerModel, reviewerEffort),
+    orchestrator: makeRole(orchestratorModel, orchestratorEffort),
   };
 }

@@ -1,6 +1,7 @@
 import { claudeCode, type AgentProvider } from "@ai-hero/sandcastle";
 import { antigravityAgents, antigravityCli, type AntigravityAgentsOptions } from "./agy-adapter.js";
 import type { SafetySession } from "./hooks.js";
+import { loadTurboModelConfig, type EffortLevel, type RoleModelConfig } from "./model-config.js";
 
 /** Supported agent backends selectable from the Turbo CLI. */
 export type AgentBackend = "claude" | "agy";
@@ -15,6 +16,7 @@ export interface AgentConfig {
   provider: AgentProvider | ((session: SafetySession) => AgentProvider);
   name: string;
   model: string;
+  effort?: EffortLevel;
 }
 
 export const providerFor = (agent: AgentConfig, session: SafetySession): AgentProvider =>
@@ -22,6 +24,8 @@ export const providerFor = (agent: AgentConfig, session: SafetySession): AgentPr
 
 export interface Agents {
   implementer: AgentConfig;
+  /** Optional role used for guardrail fix rounds; defaults to `implementer` when omitted. */
+  fix?: AgentConfig;
   reviewer: AgentConfig;
   /** Needed when more than one task is ready. */
   orchestrator?: AgentConfig;
@@ -29,35 +33,37 @@ export interface Agents {
 
 export const COMPLETION_SIGNAL = "<promise>COMPLETE</promise>";
 
-/** Select Turbo's agent set for the chosen backend (`claude` or `agy`). */
-export function agentsFor(backend: AgentBackend, agyOptions?: AntigravityAgentsOptions): Agents {
-  return backend === "agy" ? antigravityAgents(agyOptions) : defaultAgents();
+function claudeRole(role: RoleModelConfig): AgentConfig {
+  const effort = role.effort;
+  return {
+    provider: (session) =>
+      claudeCode(role.model, {
+        ...(effort ? { effort: effort as "low" | "medium" | "high" | "max" } : {}),
+        permissionMode: "auto",
+        captureSessions: false,
+        config: session.settings,
+      }),
+    name: "claude-code",
+    model: role.model,
+    ...(effort ? { effort } : {}),
+  };
+}
+
+/** Select Turbo's agent set for the chosen backend (`claude` or `agy`), loading role models from config. */
+export function agentsFor(backend: AgentBackend, options?: AntigravityAgentsOptions): Agents {
+  return backend === "agy" ? antigravityAgents(options) : defaultAgents(options?.configPath);
 }
 
 /**
- * Default agents: Claude Code (Sonnet 5.5 builds, Opus 5.5 reviews and orchestrates), always in auto permission mode,
- * always with the session's safety hooks. No role captures or resumes a session, so every invocation (the Reviewer's
- * included) starts in a fresh context.
+ * Default Claude Code agents loaded from `turbo.config.json` (or `configPath`), always in auto permission mode,
+ * always with the session's safety hooks. No role captures or resumes a session, so every invocation starts fresh.
  */
-export function defaultAgents(): Agents {
-  const implementerModel = "claude-sonnet-5-5";
-  const reviewerModel = "claude-opus-5-5";
-  const orchestratorModel = "claude-opus-5-5";
+export function defaultAgents(configPath?: string): Agents {
+  const roles = loadTurboModelConfig(configPath).backends.claude;
   return {
-    implementer: {
-      provider: (session) => claudeCode(implementerModel, { effort: "high", permissionMode: "auto", captureSessions: false, config: session.settings }),
-      name: "claude-code",
-      model: implementerModel,
-    },
-    reviewer: {
-      provider: (session) => claudeCode(reviewerModel, { effort: "medium", permissionMode: "auto", captureSessions: false, config: session.settings }),
-      name: "claude-code",
-      model: reviewerModel,
-    },
-    orchestrator: {
-      provider: (session) => claudeCode(orchestratorModel, { effort: "medium", permissionMode: "auto", captureSessions: false, config: session.settings }),
-      name: "claude-code",
-      model: orchestratorModel,
-    },
+    implementer: claudeRole(roles.implementer),
+    fix: claudeRole(roles.fix ?? roles.implementer),
+    reviewer: claudeRole(roles.reviewer),
+    orchestrator: claudeRole(roles.orchestrator),
   };
 }
