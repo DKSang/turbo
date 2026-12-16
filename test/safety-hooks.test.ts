@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { defaultAgents, providerFor } from "../src/agents.js";
-import { installSafetyHooks } from "../src/hooks.js";
+import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
@@ -101,7 +101,7 @@ describe("agent sessions use auto permission mode and carry the hooks", () => {
   it("builds the Claude Code command with --permission-mode auto, the hook settings, and no skip-permissions", async () => {
     const repo = buildTargetRepo([task]);
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-run-")));
-    const session = await installSafetyHooks({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "greet/01-add-greeting" });
+    const session = await openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "greet/01-add-greeting" });
 
     const { command } = providerFor(defaultAgents().implementer, session).buildPrintCommand({ prompt: "p", dangerouslySkipPermissions: true });
 

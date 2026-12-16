@@ -8,7 +8,7 @@ import { DEFAULT_AGY_IMPLEMENTER_MODEL, DEFAULT_AGY_REVIEWER_MODEL } from "../sr
 import { runCli } from "../src/cli.js";
 import { handoffSummary, type TaskRunRecord } from "../src/evidence.js";
 import { turboRoot } from "../src/guardrail.js";
-import { cleanupAntigravityHooks, installSafetyHooks, stageAntigravitySession } from "../src/hooks.js";
+import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { tapUsage } from "../src/usage.js";
 import { buildTargetRepo, type TargetRepo } from "./kit/target-repo.js";
@@ -177,19 +177,20 @@ describe("antigravityCli command building and stream parsing", () => {
   });
 });
 
-describe("Antigravity hook staging and cleanup", () => {
-  it("stages .agents/hooks.json git-excluded, protects it, builds defense-in-depth settings, and cleans up", async () => {
+describe("Antigravity safety session lifecycle and pure provider construction", () => {
+  it("stages .agents/hooks.json git-excluded, protects it, builds defense-in-depth settings, and cleans up on close", async () => {
     const repo = targetWithConfig();
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-run-")));
-    const session = await installSafetyHooks({
+    const session = await openSafetySession({
       repoRoot: repo.root,
       worktreePath: repo.root,
       runDir,
       taskId: "greet/01-add-greeting",
+      antigravity: true,
     });
 
-    const staged = stageAntigravitySession(session);
-
+    const staged = session.antigravity!;
+    expect(staged).toBeDefined();
     expect(existsSync(staged.hooksPath)).toBe(true);
     expect(existsSync(staged.settingsPath)).toBe(true);
     expect(staged.settingsPath.startsWith(runDir)).toBe(true);
@@ -203,9 +204,11 @@ describe("Antigravity hook staging and cleanup", () => {
     expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
     expect(staged.settings.permissions.deny.some((r) => r.includes("hooks.json"))).toBe(true);
 
-    cleanupAntigravityHooks(repo.root);
+    session.close();
     expect(existsSync(staged.hooksPath)).toBe(false);
     expect(existsSync(path.join(repo.root, ".agents"))).toBe(false);
+    session.close();
+    expect(existsSync(staged.hooksPath)).toBe(false);
   });
 
   it("mounts the common gitdir via permissions.allow for linked worktrees while keeping allowNonWorkspaceAccess false", async () => {
@@ -216,13 +219,14 @@ describe("Antigravity hook staging and cleanup", () => {
     repo.git("worktree", "add", "-q", "-b", "linked-wt-branch", wtRoot);
     try {
       const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-wt-run-")));
-      const session = await installSafetyHooks({
+      const session = await openSafetySession({
         repoRoot: repo.root,
         worktreePath: wtRoot,
         runDir,
         taskId: "greet/01-add-greeting",
+        antigravity: true,
       });
-      const staged = stageAntigravitySession(session);
+      const staged = session.antigravity!;
       expect(staged.settings.allowNonWorkspaceAccess).toBe(false);
       expect(staged.settings.permissions.allow).toEqual(
         expect.arrayContaining([
@@ -236,51 +240,67 @@ describe("Antigravity hook staging and cleanup", () => {
       expect(staged.settings.permissions.allow).not.toContain(`write_file(${gitConfigsDir})`);
       expect(staged.settings.permissions.deny).toContain("read_file(.env)");
       expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
-      cleanupAntigravityHooks(wtRoot);
+      session.close();
+      expect(existsSync(staged.hooksPath)).toBe(false);
     } finally {
       repo.git("worktree", "remove", "--force", wtRoot);
     }
   });
 
-  it("preserves existing non-Turbo hooks in .agents/hooks.json on stage and cleanup", async () => {
+  it("preserves existing non-Turbo hooks in .agents/hooks.json on open and close", async () => {
     const repo = targetWithConfig();
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-run-")));
     const hooksDir = path.join(repo.root, ".agents");
     const hooksPath = path.join(hooksDir, "hooks.json");
-    const session = await installSafetyHooks({
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(hooksPath, JSON.stringify({ "custom-linter": { PostToolUse: [] } }, null, 2));
+
+    const session = await openSafetySession({
       repoRoot: repo.root,
       worktreePath: repo.root,
       runDir,
       taskId: "greet/01-add-greeting",
+      antigravity: true,
     });
-    const staged1 = stageAntigravitySession(session);
-    const existing = JSON.parse(readFileSync(staged1.hooksPath, "utf8"));
-    writeFileSync(hooksPath, JSON.stringify({ ...existing, "custom-linter": { PostToolUse: [] } }, null, 2));
-
-    stageAntigravitySession(session);
     expect(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8"))).sort()).toEqual(["custom-linter", "turbo-safety-gate"]);
 
-    cleanupAntigravityHooks(repo.root);
+    session.close();
     expect(JSON.parse(readFileSync(hooksPath, "utf8"))).toEqual({ "custom-linter": { PostToolUse: [] } });
   });
 
-  it("wires antigravityAgents roles with default slugs and per-session settings", async () => {
+  it("keeps provider construction pure with zero filesystem side effects and rejects unstaged sessions", async () => {
     const repo = targetWithConfig();
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-run-")));
-    const session = await installSafetyHooks({
-      repoRoot: repo.root,
-      worktreePath: repo.root,
-      runDir,
-      taskId: "greet/01-add-greeting",
-    });
     const agents = antigravityAgents({ bin: "agy" });
     expect(agents.implementer).toMatchObject({ name: "antigravity", model: DEFAULT_AGY_IMPLEMENTER_MODEL });
     expect(agents.reviewer).toMatchObject({ name: "antigravity", model: DEFAULT_AGY_REVIEWER_MODEL });
 
-    const { command } = providerFor(agents.implementer, session).buildPrintCommand({ prompt: "p", dangerouslySkipPermissions: true });
+    const unstaged = await openSafetySession({
+      repoRoot: repo.root,
+      worktreePath: repo.root,
+      runDir,
+      taskId: "greet/01-add-greeting",
+    });
+    expect(unstaged.antigravity).toBeUndefined();
+    expect(existsSync(path.join(repo.root, ".agents", "hooks.json"))).toBe(false);
+    expect(() => providerFor(agents.implementer, unstaged)).toThrow(/antigravity/i);
+    expect(existsSync(path.join(repo.root, ".agents", "hooks.json"))).toBe(false);
+
+    const staged = await openSafetySession({
+      repoRoot: repo.root,
+      worktreePath: repo.root,
+      runDir,
+      taskId: "greet/01-add-greeting",
+      antigravity: true,
+    });
+    staged.close();
+    expect(existsSync(path.join(repo.root, ".agents", "hooks.json"))).toBe(false);
+
+    const { command } = providerFor(agents.implementer, staged).buildPrintCommand({ prompt: "p", dangerouslySkipPermissions: true });
     expect(command).toContain("'--mode' 'auto'");
     expect(command).toContain("'--settings'");
     expect(command).toContain(".agy-settings.json");
+    expect(existsSync(path.join(repo.root, ".agents", "hooks.json"))).toBe(false);
   });
 });
 
@@ -289,6 +309,8 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
     delete process.env.AGY_STANDIN_RECORD;
     delete process.env.AGY_STANDIN_TOOL_CALLS;
     delete process.env.AGY_STANDIN_TOOL_LOG;
+    delete process.env.AGY_STANDIN_LEAVE_DIRTY;
+    delete process.env.AGY_STANDIN_PLAN;
   });
 
   it("runs a task through --agent agy, enforces real agy_hook.py, keeps .agents/hooks.json out of commits, and writes a valid evidence record", async () => {
@@ -410,6 +432,61 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
 
     expect(r.exitCode).toBe(0);
     expect(r.results[0]!.outcome).toBe("handed-off");
+  });
+
+  it("removes staged .agents/hooks.json from dirty preserved worktrees on Build loop failure", async () => {
+    const { binPath, dir } = createAgyStandinBin();
+    const repo = targetWithConfig();
+    const recordFile = path.join(dir, "dirty-calls.jsonl");
+    process.env.AGY_STANDIN_RECORD = recordFile;
+    process.env.AGY_STANDIN_LEAVE_DIRTY = "1";
+
+    const r = await runTurbo({
+      targetRepo: repo.root,
+      agents: antigravityAgents({ bin: binPath }),
+      out: () => {},
+      idleTimeoutSeconds: 60,
+    });
+
+    expect(r.exitCode).toBe(2);
+    expect(r.results[0]!.outcome).toBe("ready-for-human");
+    const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(calls[0].hooksJsonExists).toBe(true);
+    const preservedWorktree = calls[0].cwd as string;
+    expect(existsSync(path.join(preservedWorktree, "dirty.txt"))).toBe(true);
+    expect(existsSync(path.join(preservedWorktree, ".agents", "hooks.json"))).toBe(false);
+    expect(existsSync(path.join(preservedWorktree, ".agents"))).toBe(false);
+  });
+
+  it("stages and tears down .agents/hooks.json cleanly across Orchestrator and Build loop runs", async () => {
+    const { binPath, dir } = createAgyStandinBin();
+    const taskA = { feature: "greet", slug: "01-alpha", title: "Alpha", status: "ready-for-agent" };
+    const taskB = { feature: "greet", slug: "02-beta", title: "Beta", status: "ready-for-agent" };
+    const repo = buildTargetRepo([taskA, taskB]);
+    writeFileSync(path.join(repo.root, "harness.yaml"), CONFIG);
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "add guardrail configuration");
+
+    const recordFile = path.join(dir, "orch-calls.jsonl");
+    process.env.AGY_STANDIN_RECORD = recordFile;
+    process.env.AGY_STANDIN_PLAN = '<plan>{"batches":[{"tasks":["greet/01-alpha"]},{"tasks":["greet/02-beta"]}]}</plan>';
+
+    const r = await runTurbo({
+      targetRepo: repo.root,
+      agents: antigravityAgents({ bin: binPath }),
+      out: () => {},
+      idleTimeoutSeconds: 60,
+    });
+
+    expect(r.exitCode).toBe(0);
+    const calls = readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(calls.length).toBe(5);
+    expect(calls.every((c: { hooksJsonExists: boolean }) => c.hooksJsonExists)).toBe(true);
+    const wtRoot = path.join(repo.root, ".sandcastle", "worktrees");
+    expect(existsSync(wtRoot) ? readdirSync(wtRoot) : []).toEqual([]);
+    for (const branch of ["turbo/greet/01-alpha", "turbo/greet/02-beta"]) {
+      expect(repo.git("ls-tree", "-r", "--name-only", branch)).not.toContain(".agents/hooks.json");
+    }
   });
 
   it("formats agy-style usage in handoffSummary and still marks missing input or output as unavailable", () => {

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness.core import agy_hook
+from harness.core import agy_hook, turbo_hook
 from harness.core.turbo_hook import compile_session_policy
 
 ENGINE_ROOT = Path(__file__).resolve().parents[3]
@@ -254,6 +254,122 @@ class TestAgyHookFailClosedWithExitZero(AgyHookCase):
         )
         self.assertEqual(bad_args.returncode, 0)
         self.assertEqual(json.loads(bad_args.stdout)["decision"], "deny")
+
+
+class TestCrossAdapterParityAndSingleParse(AgyHookCase):
+    def claude_payload(self, tool_name: str, tool_input: dict[str, object]) -> str:
+        return json.dumps(
+            {
+                "session_id": "s-parity",
+                "cwd": str(self.wt),
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            }
+        )
+
+    def test_claude_and_antigravity_enforce_identical_decisions_and_rule_ids(self) -> None:
+        spec_path = self.runs / "self-check" / "task.json"
+        self_check_cmd = f'node "{ENGINE_ROOT / "dist" / "src" / "bin.js"}" self-check --spec "{spec_path}"'
+        cases: list[tuple[str, tuple[str, dict[str, object]], tuple[str, dict[str, object]], str, str | None]] = [
+            (
+                "allow_self_check",
+                ("Bash", {"command": self_check_cmd}),
+                ("run_command", {"CommandLine": self_check_cmd}),
+                "allow",
+                None,
+            ),
+            (
+                "deny_self_check_spec_tamper",
+                ("Write", {"file_path": str(spec_path), "content": "{}"}),
+                ("write_file", {"Path": str(spec_path), "Content": "{}"}),
+                "deny",
+                "TURBO.TAMPER.ENGINE",
+            ),
+            (
+                "deny_unattended_mcp",
+                ("mcp__context7__query", {"libraryName": "Power BI"}),
+                ("mcp_context7_query", {"libraryName": "Power BI"}),
+                "deny",
+                "TURBO.MCP.DISABLED",
+            ),
+            (
+                "deny_customer_workspace_over_mcp",
+                ("mcp__fabric__list", {"workspace": "Contoso Prod"}),
+                ("call_mcp_tool", {"ServerName": "fabric", "Arguments": {"workspace": "Contoso Prod"}}),
+                "deny",
+                "TURBO.FABRIC.CUSTOMER_WORKSPACE",
+            ),
+            (
+                "deny_parent_folder_tamper",
+                ("Bash", {"command": "rm -rf .agents"}),
+                ("run_command", {"CommandLine": "rm -rf .agents"}),
+                "deny",
+                "TURBO.TAMPER.ENGINE",
+            ),
+            (
+                "deny_parent_folder_tamper_via_var",
+                ("Bash", {"command": 'D=".agents"; rm -rf "$D"'}),
+                ("run_command", {"CommandLine": 'D=".agents"; rm -rf "$D"'}),
+                "deny",
+                "TURBO.TAMPER.ENGINE",
+            ),
+            (
+                "deny_secret_read",
+                ("Read", {"file_path": str(self.wt / ".env")}),
+                ("read_file", {"Path": str(self.wt / ".env")}),
+                "deny",
+                "AT.SECRETS.DENY_PATH",
+            ),
+            (
+                "deny_write_outside",
+                ("Write", {"file_path": str(self.outside / "x.txt"), "content": "x"}),
+                ("write_file", {"Path": str(self.outside / "x.txt"), "Content": "x"}),
+                "deny",
+                "TURBO.WORKTREE.WRITE_OUTSIDE",
+            ),
+        ]
+        for label, (c_tool, c_in), (a_tool, a_in), expected_decision, expected_rule in cases:
+            with self.subTest(label=label):
+                c_code, _, c_err = turbo_hook.run_hook(str(self.policy_path), str(self.log), self.claude_payload(c_tool, c_in))
+                a_code, a_out, _ = agy_hook.run_agy_hook(str(self.policy_path), str(self.log), self.agy_payload(a_tool, a_in))
+                self.assertEqual(a_code, 0)
+                a_parsed = json.loads(a_out)
+                if expected_decision == "allow":
+                    self.assertEqual(c_code, 0)
+                    self.assertEqual(a_parsed, {"decision": "allow"})
+                else:
+                    self.assertEqual(c_code, 2)
+                    self.assertEqual(a_parsed["decision"], "deny")
+                    assert expected_rule is not None
+                    self.assertIn(f"[{expected_rule}]", c_err)
+                    self.assertIn(f"[{expected_rule}]", a_parsed["reason"])
+
+    def test_each_pre_tool_use_invocation_parses_stdin_json_at_most_once(self) -> None:
+        real_loads = json.loads
+
+        def count_stdin_parses(fn: object, stdin_text: str) -> int:
+            stdin_calls = 0
+
+            def spy(text: str, *args: object, **kwargs: object) -> object:
+                nonlocal stdin_calls
+                if text.strip() == stdin_text.strip():
+                    stdin_calls += 1
+                return real_loads(text, *args, **kwargs)
+
+            with patch("json.loads", side_effect=spy):
+                fn()
+            return stdin_calls
+
+        agy_allow = self.agy_payload("read_file", {"Path": str(self.wt / "src" / "app.py")})
+        agy_deny = self.agy_payload("run_command", {"CommandLine": "rm -rf .agents"})
+        claude_allow = self.claude_payload("Read", {"file_path": str(self.wt / "src" / "app.py")})
+        claude_deny = self.claude_payload("Write", {"file_path": str(self.wt / ".env"), "content": "x"})
+
+        self.assertEqual(count_stdin_parses(lambda: agy_hook.run_agy_hook(str(self.policy_path), str(self.log), agy_allow), agy_allow), 1)
+        self.assertEqual(count_stdin_parses(lambda: agy_hook.run_agy_hook(str(self.policy_path), str(self.log), agy_deny), agy_deny), 1)
+        self.assertEqual(count_stdin_parses(lambda: turbo_hook.run_hook(str(self.policy_path), str(self.log), claude_allow), claude_allow), 1)
+        self.assertEqual(count_stdin_parses(lambda: turbo_hook.run_hook(str(self.policy_path), str(self.log), claude_deny), claude_deny), 1)
 
 
 if __name__ == "__main__":

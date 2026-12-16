@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { agentsFor, defaultAgents, providerFor } from "../src/agents.js";
 import { runCli } from "../src/cli.js";
 import { pythonExe, turboRoot } from "../src/guardrail.js";
-import { installSafetyHooks } from "../src/hooks.js";
+import { openSafetySession } from "../src/hooks.js";
 import { loadTurboModelConfig } from "../src/model-config.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent } from "./kit/fake-agent.js";
@@ -69,21 +69,30 @@ describe("per-role model and effort configuration (ticket 11)", () => {
         }),
       );
       const runDir = path.join(dir, "run");
-      const session = await installSafetyHooks({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "greet/01-add-greeting" });
+      const session = await openSafetySession({
+        repoRoot: repo.root,
+        worktreePath: repo.root,
+        runDir,
+        taskId: "greet/01-add-greeting",
+        antigravity: true,
+      });
+      try {
+        const agy = agentsFor("agy", { configPath: customPath, bin: "agy" });
+        expect(agy.implementer).toMatchObject({ model: "gemini-4-hydrogen-medium", effort: "medium" });
+        expect(agy.fix).toMatchObject({ model: "gemini-4-carbon-medium", effort: "low" });
+        expect(agy.reviewer).toMatchObject({ model: "gemini-4-neon-medium", effort: "medium" });
+        const fixCmd = providerFor(agy.fix!, session).buildPrintCommand({ prompt: "fix", dangerouslySkipPermissions: true }).command;
+        expect(fixCmd).toContain("'--model' 'gemini-4-carbon-medium'");
+        expect(fixCmd).toContain("'--effort' 'low'");
 
-      const agy = agentsFor("agy", { configPath: customPath, bin: "agy" });
-      expect(agy.implementer).toMatchObject({ model: "gemini-4-hydrogen-medium", effort: "medium" });
-      expect(agy.fix).toMatchObject({ model: "gemini-4-carbon-medium", effort: "low" });
-      expect(agy.reviewer).toMatchObject({ model: "gemini-4-neon-medium", effort: "medium" });
-      const fixCmd = providerFor(agy.fix!, session).buildPrintCommand({ prompt: "fix", dangerouslySkipPermissions: true }).command;
-      expect(fixCmd).toContain("'--model' 'gemini-4-carbon-medium'");
-      expect(fixCmd).toContain("'--effort' 'low'");
-
-      const claude = agentsFor("claude", { configPath: customPath });
-      expect(claude.fix).toMatchObject({ model: "claude-sonnet-5-5", effort: "low" });
-      const claudeFixCmd = providerFor(claude.fix!, session).buildPrintCommand({ prompt: "fix", dangerouslySkipPermissions: true }).command;
-      expect(claudeFixCmd).toContain("--model 'claude-sonnet-5-5'");
-      expect(claudeFixCmd).toContain("--effort low");
+        const claude = agentsFor("claude", { configPath: customPath });
+        expect(claude.fix).toMatchObject({ model: "claude-sonnet-5-5", effort: "low" });
+        const claudeFixCmd = providerFor(claude.fix!, session).buildPrintCommand({ prompt: "fix", dangerouslySkipPermissions: true }).command;
+        expect(claudeFixCmd).toContain("--model 'claude-sonnet-5-5'");
+        expect(claudeFixCmd).toContain("--effort low");
+      } finally {
+        session.close();
+      }
 
       const badPath = path.join(dir, "bad.json");
       writeFileSync(badPath, JSON.stringify({ schema_version: 2, backends: {} }));

@@ -578,6 +578,34 @@ class TestTamperFloor(SessionCase):
         self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(self.log))
         self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=str(self.runs / "task.json"))
 
+    def test_staged_hooks_file_and_parent_folders_of_protected_paths_are_denied(self) -> None:
+        hooks_path = str(self.wt / ".agents" / "hooks.json")
+        self.assertDenied("Write", "TURBO.TAMPER.ENGINE", file_path=hooks_path, content="{}")
+        self.assertDenied("Edit", "TURBO.TAMPER.ENGINE", file_path=hooks_path, old_string="a", new_string="b")
+        for cmd in (
+            "rm .agents/hooks.json",
+            "rm -rf .agents",
+            "Remove-Item -Recurse -Force .agents",
+            "mv .agents .agents.bak",
+            'D=".agents"; rm -rf "$D"',
+            "rm -rf .",
+            f'rm -rf "{self.runs.parent}"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertDenied("Bash", "TURBO.TAMPER.ENGINE", command=cmd)
+        self.assertAllowed("Bash", command="mkdir -p .")
+
+    def test_unattended_mcp_tools_are_denied_in_claude_sessions(self) -> None:
+        for tool, args in (
+            ("mcp__context7__resolve-library-id", {"libraryName": "Power BI"}),
+            ("mcp_context7_resolve-library-id", {"libraryName": "Power BI"}),
+            ("call_mcp_tool", {"ServerName": "context7", "ToolName": "query-docs", "Arguments": {}}),
+            ("list_resources", {"ServerName": "notion"}),
+            ("read_resource", {"ServerName": "notion", "Uri": "notion://page"}),
+        ):
+            with self.subTest(tool=tool):
+                self.assertDenied(tool, "TURBO.MCP.DISABLED", **args)
+
     def test_engine_files_inside_a_worktree_are_protected_when_the_target_is_turbo_itself(self) -> None:
         for rel in ("harness/core/runner.py", "harness/profiles/base.yaml", "harness/cli.py", "harness.yaml"):
             self.assertDenied("Write", "AT.IMMUTABLE.DENY_WRITE", file_path=rel)

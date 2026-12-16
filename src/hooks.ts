@@ -25,23 +25,6 @@ type SafetySettings = {
   };
 };
 
-/** What one agent session needs to run under Turbo's safety hooks. */
-export interface SafetySession {
-  settings: SafetySettings;
-  policyPath: string;
-  denialLog: string;
-  /** Target repo root used when compiling the session policy. */
-  repoRoot?: string;
-  /** Task worktree path the agent is allowed to write to. */
-  worktreePath?: string;
-  /** Run folder outside the worktree holding policy, logs and per-session settings. */
-  runDir?: string;
-  /** Task identifier for naming per-session files. */
-  taskId?: string;
-  /** Python executable used to run hooks. */
-  python?: string;
-}
-
 /** Per-session `agy --settings` keys enforcing defense-in-depth alongside `.agents/hooks.json`. */
 export interface AntigravitySettings {
   agentMode: "auto";
@@ -59,7 +42,25 @@ export interface StagedAntigravitySession {
   settings: AntigravitySettings;
 }
 
-export interface InstallOptions {
+/** Read-only hook configuration view passed into pure `AgentProvider` factories. */
+export interface SafetyHookConfig {
+  readonly settings: SafetySettings;
+  readonly policyPath: string;
+  readonly denialLog: string;
+  /** Staged Antigravity CLI hooks and `--settings`, present when opened with `antigravity: true`. */
+  readonly antigravity?: StagedAntigravitySession;
+}
+
+/** Active safety-hook session owning compiled policy, staged hooks, denial reading, and deterministic teardown. */
+export interface SafetySession extends SafetyHookConfig {
+  /** Denials the safety hooks recorded for this session, oldest first. */
+  readDenials(): HookDenial[];
+  /** Remove Turbo's staged `.agents/hooks.json` entry while preserving any pre-existing non-Turbo hooks. Idempotent. */
+  close(): void;
+}
+
+/** Options for opening one task or Orchestrator safety-hook session. */
+export interface SafetySessionOptions {
   /** The target repo checkout on the host: where the guardrail configuration (and Customer workspace identifiers) live. */
   repoRoot: string;
   /** The task's own worktree: the only place the agent may write. */
@@ -67,6 +68,8 @@ export interface InstallOptions {
   /** The run folder (outside the worktree): holds the compiled policy and the denial log. */
   runDir: string;
   taskId: string;
+  /** Stage Antigravity `.agents/hooks.json` and per-session `--settings` upfront so provider construction stays pure. */
+  antigravity?: boolean;
   /** Python executable; defaults to `$TURBO_PYTHON` or `python`. */
   python?: string;
 }
@@ -143,78 +146,7 @@ function loadCompiledPolicySync(policyPath: string): CompiledSessionPolicy {
   return parsed as CompiledSessionPolicy;
 }
 
-/**
- * Compile the task's session policy and describe the PreToolUse hook for Claude Code. Throws when the policy
- * cannot be compiled (for example a corrupt guardrail configuration): the caller must not start the agent then.
- *
- * The hook runs in exec form (`command` + `args`, no shell), so it behaves the same under Git Bash, PowerShell
- * or cmd. `onFailure: "block"` and the hook's own exit code 2 mean a hook that cannot run blocks the call.
- */
-export async function installSafetyHooks(o: InstallOptions): Promise<SafetySession> {
-  const python = pythonExe(o.python);
-  const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
-  const hooksDir = path.join(o.runDir, "hooks");
-  mkdirSync(hooksDir, { recursive: true });
-  const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);
-  const denialLog = path.join(hooksDir, `${fileSafe(o.taskId)}.denials.jsonl`);
-  const agyHooksPath = path.join(o.worktreePath, ".agents", "hooks.json");
-  try {
-    await execFileAsync(
-      python,
-      [
-        "-I",
-        script,
-        "compile",
-        "--target",
-        o.repoRoot,
-        "--worktree",
-        o.worktreePath,
-        "--out",
-        policyPath,
-        "--protect",
-        o.runDir,
-        "--protect",
-        agyHooksPath,
-      ],
-      { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
-    );
-  } catch (e) {
-    const err = e as { stderr?: string; message: string };
-    const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
-    throw new Error(`safety hooks could not be installed: ${detail}`);
-  }
-  writeFileSync(denialLog, "");
-  return {
-    policyPath,
-    denialLog,
-    repoRoot: o.repoRoot,
-    worktreePath: o.worktreePath,
-    runDir: o.runDir,
-    taskId: o.taskId,
-    python,
-    settings: {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: "*",
-            hooks: [
-              {
-                type: "command",
-                command: python,
-                args: ["-I", script, "hook", "--policy", policyPath, "--denial-log", denialLog],
-                timeout: 30,
-                onFailure: "block",
-              },
-            ],
-          },
-        ],
-      },
-    },
-  };
-}
-
-/** Build per-session `agy --settings` JSON from the compiled session policy for defense-in-depth. */
-export function buildAntigravitySettings(policyPath: string, worktreePath: string, repoRoot?: string, runDir?: string): AntigravitySettings {
+function buildAntigravitySettings(policyPath: string, worktreePath: string, repoRoot?: string, runDir?: string): AntigravitySettings {
   const policy = loadCompiledPolicySync(policyPath);
   const deny = new Set<string>();
   for (const glob of policy.deny_read_write_globs ?? []) {
@@ -255,63 +187,7 @@ export function buildAntigravitySettings(policyPath: string, worktreePath: strin
   };
 }
 
-/**
- * Stage Antigravity CLI safety hooks in `<worktree>/.agents/hooks.json` (git-excluded so it never leaks into
- * commits) and write a per-session `--settings` JSON file outside the worktree.
- */
-export function stageAntigravitySession(session: SafetySession): StagedAntigravitySession {
-  const policy = loadCompiledPolicySync(session.policyPath);
-  const worktreePath = session.worktreePath ?? policy.worktree;
-  const python = pythonExe(session.python);
-  const agyScript = path.join(turboRoot(), "harness", "core", "agy_hook.py");
-  const hooksDir = path.join(worktreePath, ".agents");
-  const hooksPath = path.join(hooksDir, "hooks.json");
-
-  ensureExcludedSync(worktreePath, session.repoRoot, [AGY_HOOKS_REL]);
-  mkdirSync(hooksDir, { recursive: true });
-
-  let existing: Record<string, unknown> = {};
-  if (existsSync(hooksPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(hooksPath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>;
-      }
-    } catch {}
-  }
-
-  const hookCommand = formatShellHookCommand(python, agyScript, session.policyPath, session.denialLog);
-  const nextHooks = {
-    ...existing,
-    [AGY_HOOK_NAME]: {
-      PreToolUse: [
-        {
-          matcher: "*",
-          hooks: [
-            {
-              type: "command",
-              command: hookCommand,
-              timeout: 30,
-            },
-          ],
-        },
-      ],
-    },
-  };
-  writeFileSync(hooksPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
-
-  const settings = buildAntigravitySettings(session.policyPath, worktreePath, session.repoRoot, session.runDir);
-  const settingsDir = path.dirname(session.policyPath);
-  mkdirSync(settingsDir, { recursive: true });
-  const baseName = session.taskId ? fileSafe(session.taskId) : path.basename(session.policyPath, ".policy.json");
-  const settingsPath = path.join(settingsDir, `${baseName}.agy-settings.json`);
-  writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
-
-  return { hooksPath, settingsPath, settings };
-}
-
-/** Remove Turbo's staged hook entry from `<worktree>/.agents/hooks.json` and prune empty files/folders. */
-export function cleanupAntigravityHooks(worktreePath: string): void {
+function cleanupAntigravityHooks(worktreePath: string): void {
   const hooksDir = path.join(worktreePath, ".agents");
   const hooksPath = path.join(hooksDir, "hooks.json");
   if (!existsSync(hooksPath)) return;
@@ -332,11 +208,145 @@ export function cleanupAntigravityHooks(worktreePath: string): void {
   }
 }
 
-/** Denials the hook recorded for this session, oldest first. */
-export function readDenials(session: SafetySession): HookDenial[] {
-  if (!existsSync(session.denialLog)) return [];
-  return readFileSync(session.denialLog, "utf8")
+function stageAntigravityFiles(
+  policyPath: string,
+  denialLog: string,
+  worktreePath: string,
+  repoRoot: string,
+  runDir: string,
+  taskId: string,
+  python: string,
+): StagedAntigravitySession {
+  const agyScript = path.join(turboRoot(), "harness", "core", "agy_hook.py");
+  const hooksDir = path.join(worktreePath, ".agents");
+  const hooksPath = path.join(hooksDir, "hooks.json");
+
+  ensureExcludedSync(worktreePath, repoRoot, [AGY_HOOKS_REL]);
+  mkdirSync(hooksDir, { recursive: true });
+
+  let existing: Record<string, unknown> = {};
+  if (existsSync(hooksPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(hooksPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+
+  const hookCommand = formatShellHookCommand(python, agyScript, policyPath, denialLog);
+  const nextHooks = {
+    ...existing,
+    [AGY_HOOK_NAME]: {
+      PreToolUse: [
+        {
+          matcher: "*",
+          hooks: [
+            {
+              type: "command",
+              command: hookCommand,
+              timeout: 30,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  writeFileSync(hooksPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
+
+  try {
+    const settings = buildAntigravitySettings(policyPath, worktreePath, repoRoot, runDir);
+    const settingsDir = path.dirname(policyPath);
+    mkdirSync(settingsDir, { recursive: true });
+    const settingsPath = path.join(settingsDir, `${fileSafe(taskId)}.agy-settings.json`);
+    writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+    return { hooksPath, settingsPath, settings };
+  } catch (e) {
+    cleanupAntigravityHooks(worktreePath);
+    throw e;
+  }
+}
+
+function readDenialLog(denialLog: string): HookDenial[] {
+  if (!existsSync(denialLog)) return [];
+  return readFileSync(denialLog, "utf8")
     .split(/\r?\n/)
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as HookDenial);
+}
+
+/**
+ * Compile the task's session policy, initialize the denial log, and stage Antigravity hooks when requested.
+ * Throws when the policy cannot be compiled: the caller must not start the agent then. Call `session.close()`
+ * unconditionally in a `finally` block so staged `.agents/hooks.json` entries never linger in worktrees.
+ */
+export async function openSafetySession(o: SafetySessionOptions): Promise<SafetySession> {
+  const python = pythonExe(o.python);
+  const script = path.join(turboRoot(), "harness", "core", "turbo_hook.py");
+  const hooksDir = path.join(o.runDir, "hooks");
+  mkdirSync(hooksDir, { recursive: true });
+  const policyPath = path.join(hooksDir, `${fileSafe(o.taskId)}.policy.json`);
+  const denialLog = path.join(hooksDir, `${fileSafe(o.taskId)}.denials.jsonl`);
+  const agyHooksPath = path.join(o.worktreePath, ".agents", "hooks.json");
+  try {
+    await execFileAsync(
+      python,
+      [
+        "-I",
+        script,
+        "compile",
+        "--target",
+        o.repoRoot,
+        "--worktree",
+        o.worktreePath,
+        "--out",
+        policyPath,
+        "--protect",
+        o.runDir,
+        "--protect",
+        agyHooksPath,
+      ],
+      { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } },
+    );
+  } catch (e) {
+    const err = e as { stderr?: string; message: string };
+    const detail = (err.stderr ?? err.message).trim().split(/\r?\n/).pop() ?? err.message;
+    throw new Error(`safety hooks could not be installed: ${detail}`);
+  }
+  writeFileSync(denialLog, "");
+
+  const antigravity = o.antigravity
+    ? stageAntigravityFiles(policyPath, denialLog, o.worktreePath, o.repoRoot, o.runDir, o.taskId, python)
+    : undefined;
+
+  let closed = false;
+  return {
+    policyPath,
+    denialLog,
+    ...(antigravity ? { antigravity } : {}),
+    settings: {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                type: "command",
+                command: python,
+                args: ["-I", script, "hook", "--policy", policyPath, "--denial-log", denialLog],
+                timeout: 30,
+                onFailure: "block",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    readDenials: () => readDenialLog(denialLog),
+    close: () => {
+      if (closed || !antigravity) return;
+      closed = true;
+      cleanupAntigravityHooks(o.worktreePath);
+    },
+  };
 }

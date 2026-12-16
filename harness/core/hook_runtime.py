@@ -739,6 +739,43 @@ def _classify_action_kind(
     return "unknown"
 
 
+def build_hook_event_from_mapping(
+    agent: AgentName,
+    phase: HookPhase,
+    parsed: Mapping[str, Any],
+    *,
+    cwd: str = "",
+    explicit_files: Sequence[str] = (),
+) -> tuple[HookEvent, Mapping[str, Any]]:
+    """Build a normalized HookEvent and extracted tool_input mapping from an already-parsed JSON object."""
+    tool_name = _extract_tool_name(parsed)
+    tool_input = _extract_input_mapping(parsed)
+    paths: list[str] = list(explicit_files)
+    for source in (tool_input, parsed):
+        for candidate in _collect_paths_from_mapping(source):
+            if candidate not in paths:
+                paths.append(candidate)
+
+    command = _extract_command(parsed, tool_input)
+    effective_cwd = _extract_cwd(parsed, tool_input, cwd)
+    session_id = _extract_session_id(parsed)
+    kind = _classify_action_kind(tool_name, phase, command, paths)
+
+    return (
+        HookEvent(
+            agent=agent,
+            phase=phase,
+            kind=kind,
+            tool_name=tool_name,
+            paths=tuple(paths),
+            command=command,
+            cwd=effective_cwd,
+            session_id=session_id,
+        ),
+        tool_input,
+    )
+
+
 def parse_native_event(
     agent: AgentName,
     phase: HookPhase,
@@ -816,32 +853,14 @@ def parse_native_event(
             None,
         )
 
-    tool_name = _extract_tool_name(parsed)
-    tool_input = _extract_input_mapping(parsed)
-    paths: list[str] = list(explicit_files)
-    for source in (tool_input, parsed):
-        for candidate in _collect_paths_from_mapping(source):
-            if candidate not in paths:
-                paths.append(candidate)
-
-    command = _extract_command(parsed, tool_input)
-    effective_cwd = _extract_cwd(parsed, tool_input, cwd)
-    session_id = _extract_session_id(parsed)
-    kind = _classify_action_kind(tool_name, phase, command, paths)
-
-    return (
-        HookEvent(
-            agent=agent,
-            phase=phase,
-            kind=kind,
-            tool_name=tool_name,
-            paths=tuple(paths),
-            command=command,
-            cwd=effective_cwd,
-            session_id=session_id,
-        ),
-        None,
+    event, _ = build_hook_event_from_mapping(
+        agent,
+        phase,
+        parsed,
+        cwd=cwd,
+        explicit_files=explicit_files,
     )
+    return event, None
 
 
 def _strip_quotes(raw: str) -> str:
