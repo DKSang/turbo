@@ -322,6 +322,13 @@ class TestRealRunHeredocs(SessionCase):
     def test_a_real_redirection_after_a_quoted_angle_bracket_is_still_a_write(self) -> None:
         self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"echo 'a>b' > {self.outside.as_posix()}/x.txt")
 
+    def test_powershell_null_redirection_is_allowed_unless_null_var_was_assigned(self) -> None:
+        self.bash("Get-ChildItem -Path .claude, .agents, docs -Depth 2 -Name 2>$null")
+        self.bash("Write-Output ok >$NULL")
+        self.assertDenied("Bash", "TURBO.WORKTREE.WRITE_OUTSIDE", command=f"null={self.outside.as_posix()}/x.txt; echo hi > $null")
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command="read null; echo hi > $null")
+        self.assertDenied("Bash", "TURBO.PATH.UNRESOLVABLE", command="echo hi > $null/x.txt")
+
     def test_python_heredoc_writes_outside_the_worktree_are_denied_in_every_write_form(self) -> None:
         out = (self.outside / "x.txt").as_posix()
         forms = {

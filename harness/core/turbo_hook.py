@@ -848,6 +848,17 @@ def _apply_shell_assignments(cur_env: VarEnv, raw_words: Sequence[str], branch_d
             cur_env[name] = updated
 
 
+def _touches_var(raw_words: Sequence[str], lowered_name: str) -> bool:
+    inv_all, inv_names = _invalidated_vars(raw_words)
+    if inv_all or any(n.lower() == lowered_name for n in inv_names):
+        return True
+    parsed = _parse_shell_assignments(raw_words)
+    if parsed is None:
+        return False
+    assigns, assign_inv_all = parsed
+    return assign_inv_all or any(n.lower() == lowered_name for n, _, _ in assigns)
+
+
 def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str, list[str | None], bool]]:
     """Yield `(raw_target, expanded_candidates, expanded_from_var)` for every write target in `cmd`."""
     shell_text, scripts = hr._split_heredocs(cmd)
@@ -865,6 +876,7 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
 
     segments = _split_shell_segments_with_ops(shell_text)
     frame_stack: list[list[Any]] = [[{}, {}, False, 0]]
+    null_var_touched = False
 
     for seg_idx, (prev_op, seg) in enumerate(segments):
         next_op = segments[seg_idx + 1][0] if seg_idx + 1 < len(segments) else ""
@@ -914,7 +926,10 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                 branch_depth += 1
                 if lead in ("for", "select"):
                     if len(raw_words) >= 2 and _VAR_NAME_RE.match(_strip_shell_quotes(raw_words[1])):
-                        cur_env.pop(_strip_shell_quotes(raw_words[1]), None)
+                        loop_var = _strip_shell_quotes(raw_words[1])
+                        cur_env.pop(loop_var, None)
+                        if loop_var.lower() == "null":
+                            null_var_touched = True
                     skip_exec = True
                     break
                 if lead == "case":
@@ -941,6 +956,7 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
         if raw_words and not skip_exec:
             effective_seg = " ".join(raw_words)
             raw_redirects = _extract_raw_redirect_targets(effective_seg, hr)
+            raw_redirects_set = set(raw_redirects)
             extra_targets = _extract_extra_segment_write_targets(raw_words, hr)
             hr_targets = hr._extract_segment_write_targets(effective_seg)
             single_quoted_inline = bool(hr._INLINE_SCRIPT_EXEC_RE.search(effective_seg) and _has_single_quoted_inline_script(raw_words))
@@ -959,9 +975,18 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                     seen_raw.add(matched)
                     all_raw_targets.append((matched, not single_quoted_inline))
             for raw_t, expand_vars in all_raw_targets:
+                if (
+                    raw_t in raw_redirects_set
+                    and not raw_t.startswith(("'", '"'))
+                    and raw_t.lower() == "$null"
+                    and not null_var_touched
+                ):
+                    continue
                 expanded, came_from_var = _expand_shell_word(raw_t, cur_env) if expand_vars else ([raw_t], False)
                 yield raw_t, expanded, came_from_var
             if prev_op != "|" and next_op not in ("|", "&"):
+                if _touches_var(raw_words, "null"):
+                    null_var_touched = True
                 _apply_shell_assignments(cur_env, raw_words, branch_depth + (1 if prev_op == "||" else 0))
 
         if net_inner_opens > 0:

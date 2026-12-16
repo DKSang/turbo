@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -166,6 +168,52 @@ class TestDeadCodeGuardrailLayer(unittest.TestCase):
             self.assertIsNotNone(clean_data)
             assert clean_data is not None
             self.assertEqual(clean_data["findings"], [])
+
+    def test_vulture_suppresses_syntax_error_and_warning_noise_so_json_stays_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "cell.py", "%pip install semantic-link-labs -q\n")
+            _write(root, "warn.py", 'PATTERN = "\\s+"\n'.replace("\\\\", "\\"))
+            _write(
+                root,
+                "app.py",
+                "def used_fn() -> int:\n"
+                "    return 1\n\n"
+                "def dead_fn() -> int:\n"
+                "    return 2\n\n"
+                "if __name__ == '__main__':\n"
+                "    used_fn()\n",
+            )
+
+            code, data, err = _run_turbo_cli(root)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err, "")
+            self.assertIsNotNone(data)
+            assert data is not None
+            vulture_findings = [f for f in data["findings"] if f["rule_id"].startswith("L2.PY.VULTURE.")]
+            self.assertTrue(any("dead_fn" in f["message"] for f in vulture_findings))
+
+    def test_vulture_handles_long_windows_paths_without_aborting_json(self) -> None:
+        tmp = tempfile.mkdtemp()
+        try:
+            root = Path(tmp)
+            deep_dir = root / ("segment_" + "a" * 70) / ("segment_" + "b" * 70) / ("segment_" + "c" * 70)
+            deep_file = deep_dir / "deep_mod.py"
+            fs_dir = f"\\\\?\\{os.path.abspath(str(deep_dir))}" if os.name == "nt" else str(deep_dir)
+            fs_file = f"\\\\?\\{os.path.abspath(str(deep_file))}" if os.name == "nt" else str(deep_file)
+            os.makedirs(fs_dir, exist_ok=True)
+            with open(fs_file, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("def deep_unused_fn() -> int:\n    return 1\n")
+
+            code, data, err = _run_turbo_cli(root)
+            self.assertEqual(err, "")
+            self.assertIn(code, (0, 1))
+            self.assertIsNotNone(data)
+            assert data is not None
+            self.assertIn("l2.dead_code.vulture", data["checks_run"])
+        finally:
+            rm_target = f"\\\\?\\{os.path.abspath(tmp)}" if os.name == "nt" else tmp
+            shutil.rmtree(rm_target, ignore_errors=True)
 
     def test_non_ts_repo_and_bare_python_assignments_do_not_trigger_spurious_findings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

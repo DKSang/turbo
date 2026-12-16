@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import importlib
+import io
 import os
 from pathlib import Path
+import pkgutil
 import re
 import shutil
+import tokenize
 import tomllib
 from typing import Any, Mapping, Sequence
+import warnings
 
 from harness.core.layer2_static.adapters.base import (
     DEFAULT_MAX_FINDINGS_PER_RULE,
@@ -367,6 +372,50 @@ class DeadCodeKnipCheck:
         return cap_findings(parsed, max_per_rule=adapter.max_per_rule)
 
 
+def _win_long_path(path_str: str) -> str:
+    if os.name != "nt" or path_str.startswith("\\\\?\\") or len(path_str) < 248:
+        return path_str
+    resolved = os.path.abspath(path_str)
+    if resolved.startswith("\\\\"):
+        return f"\\\\?\\UNC\\{resolved[2:]}"
+    return f"\\\\?\\{resolved}"
+
+
+def _read_python_source(path_str: str) -> str:
+    target = _win_long_path(path_str)
+    try:
+        with tokenize.open(target) as handle:
+            return handle.read()
+    except (SyntaxError, UnicodeError, LookupError):
+        with open(target, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+
+
+def _scan_with_vulture(scanner: Any, py_files: Sequence[str], excludes: Sequence[str]) -> None:
+    with (
+        warnings.catch_warnings(),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+    ):
+        warnings.simplefilter("ignore", SyntaxWarning)
+        for py_file in py_files:
+            try:
+                source = _read_python_source(py_file)
+            except OSError:
+                continue
+            scanner.scan(source, filename=py_file)
+        for import_name in sorted({item.name for item in scanner.defined_imports}):
+            whitelist_rel = f"whitelists/{import_name}_whitelist.py"
+            if _is_vulture_excluded(whitelist_rel, excludes):
+                continue
+            try:
+                whitelist_bytes = pkgutil.get_data("vulture", whitelist_rel)
+            except OSError:
+                continue
+            if whitelist_bytes is not None:
+                scanner.scan(whitelist_bytes.decode("utf-8"), filename=whitelist_rel)
+
+
 @dataclass
 class DeadCodeVultureCheck:
     """Run Vulture Python dead-code detection when enabled in layer2_static.dead_code."""
@@ -429,7 +478,7 @@ class DeadCodeVultureCheck:
             ignore_names=ignore_names or None,
             ignore_decorators=ignore_decorators or None,
         )
-        scanner.scavenge(py_files, exclude=excludes or None)
+        _scan_with_vulture(scanner, py_files, excludes)
         unused_items = scanner.get_unused_code(min_confidence=min_confidence)
 
         findings: list[Finding] = []

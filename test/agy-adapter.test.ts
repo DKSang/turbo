@@ -207,6 +207,28 @@ describe("Antigravity hook staging and cleanup", () => {
     expect(existsSync(path.join(repo.root, ".agents"))).toBe(false);
   });
 
+  it("sets allowNonWorkspaceAccess true for linked git worktrees so git can reach common gitdir while hooks guard writes", async () => {
+    const repo = targetWithConfig();
+    const wtRoot = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-wt-"))), "linked");
+    repo.git("worktree", "add", "-q", "-b", "linked-wt-branch", wtRoot);
+    try {
+      const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-wt-run-")));
+      const session = await installSafetyHooks({
+        repoRoot: repo.root,
+        worktreePath: wtRoot,
+        runDir,
+        taskId: "greet/01-add-greeting",
+      });
+      const staged = stageAntigravitySession(session);
+      expect(staged.settings.allowNonWorkspaceAccess).toBe(true);
+      expect(staged.settings.permissions.deny).toContain("read_file(.env)");
+      expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
+      cleanupAntigravityHooks(wtRoot);
+    } finally {
+      repo.git("worktree", "remove", "--force", wtRoot);
+    }
+  });
+
   it("preserves existing non-Turbo hooks in .agents/hooks.json on stage and cleanup", async () => {
     const repo = targetWithConfig();
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-run-")));
@@ -306,7 +328,7 @@ describe("end-to-end Turbo run with Antigravity CLI stand-in", () => {
       ]),
     );
     expect(calls[0].settingsContent.agentMode).toBe("auto");
-    expect(calls[0].settingsContent.allowNonWorkspaceAccess).toBe(false);
+    expect(calls[0].settingsContent.allowNonWorkspaceAccess).toBe(true);
     expect(calls[0].message.message.content).toContain('Second line with "quotes" and 100% of %PATH%.');
     expect(calls[1].argv).toEqual(expect.arrayContaining(["--model", DEFAULT_AGY_REVIEWER_MODEL]));
 

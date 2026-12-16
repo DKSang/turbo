@@ -45,7 +45,7 @@ export interface SafetySession {
 /** Per-session `agy --settings` keys enforcing defense-in-depth alongside `.agents/hooks.json`. */
 export interface AntigravitySettings {
   agentMode: "auto";
-  allowNonWorkspaceAccess: false;
+  allowNonWorkspaceAccess: boolean;
   permissions: {
     deny: string[];
   };
@@ -93,6 +93,13 @@ function formatShellHookCommand(python: string, script: string, policyPath: stri
   }
   const sq = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
   return [python, "-I", script, "--policy", policyPath, "--denial-log", denialLog].map(sq).join(" ");
+}
+
+function isLinkedGitWorktreeSync(worktreePath: string): boolean {
+  const dotGit = path.join(worktreePath, ".git");
+  if (!existsSync(dotGit)) return false;
+  if (!statSync(dotGit).isFile()) return false;
+  return /^gitdir:\s*.+$/m.test(readFileSync(dotGit, "utf8"));
 }
 
 function resolveCommonGitDirSync(worktreePath: string, repoRoot?: string): string | undefined {
@@ -224,7 +231,7 @@ export function buildAntigravitySettings(policyPath: string, worktreePath: strin
   }
   return {
     agentMode: "auto",
-    allowNonWorkspaceAccess: false,
+    allowNonWorkspaceAccess: isLinkedGitWorktreeSync(worktreePath),
     permissions: { deny: [...deny] },
   };
 }
