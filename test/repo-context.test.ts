@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { fixPrompt, implementerPrompt, reviewerPrompt } from "../src/prompts.js";
+import { fixPrompt, implementerPrompt, orchestratorPrompt, reviewerPrompt } from "../src/prompts.js";
 import { buildRepoContextSnapshot } from "../src/repo-context.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
@@ -159,13 +159,39 @@ describe("repo context prompt wiring", () => {
     text: "Do the demo.",
   };
 
-  it("embeds the snapshot block in implementer, fix, and reviewer prompts when provided and omits it when absent", () => {
+  it("embeds the snapshot block in implementer, fix, reviewer, and orchestrator prompts when provided and omits it when absent", () => {
     const snap = "Branch: turbo/feat/01-demo\nBase: main @ abcdef123456";
 
     expect(implementerPrompt(sampleTask)).not.toContain("----- REPO CONTEXT -----");
     expect(implementerPrompt(sampleTask, undefined, snap)).toContain("----- REPO CONTEXT -----\nBranch: turbo/feat/01-demo");
     expect(fixPrompt(sampleTask, [], 1, 3, undefined, snap)).toContain("----- REPO CONTEXT -----\nBranch: turbo/feat/01-demo");
     expect(reviewerPrompt(sampleTask, "main", undefined, snap)).toContain("----- REPO CONTEXT -----\nBranch: turbo/feat/01-demo");
+    expect(orchestratorPrompt([sampleTask], [sampleTask])).not.toContain("----- REPO CONTEXT -----");
+    expect(orchestratorPrompt([sampleTask], [sampleTask], snap)).toContain("----- REPO CONTEXT -----\nBranch: turbo/feat/01-demo");
+  });
+
+  it("keeps ADR-0001 static-prefix invariants and shared rules intact across all four prompts", () => {
+    const shellPattern = /\$|%\w+%|\||&&|\bgrep\b|\bjq\b|!`/;
+    const impl = implementerPrompt(sampleTask, 'python "C:\\turbo\\harness\\cli.py" check');
+    const fix = fixPrompt(sampleTask, [], 1, 3, 'python "C:\\turbo\\harness\\cli.py" check');
+    const rev = reviewerPrompt(sampleTask, "main", 'python "C:\\turbo\\harness\\cli.py" check');
+    const orch = orchestratorPrompt([sampleTask], [sampleTask]);
+
+    for (const [text, marker] of [
+      [impl, "----- TASK -----"],
+      [fix, "----- GUARDRAIL FINDINGS -----"],
+      [rev, "----- TASK -----"],
+      [orch, "===== TASK"],
+    ] as const) {
+      const prefix = text.split(marker)[0]!;
+      expect(prefix.replace(/<[^>]*>/g, "")).not.toMatch(shellPattern);
+      expect(prefix).toContain("Do not call MCP tools");
+    }
+
+    for (const text of [impl, fix, rev]) {
+      expect(text).toContain("Do not add code comments");
+      expect(text).toContain("Do not look for or edit the task file");
+    }
   });
 
   it("injects repo context into Implementer, Fix, and Reviewer invocations during a real task run", async () => {

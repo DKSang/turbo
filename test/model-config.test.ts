@@ -155,4 +155,53 @@ describe("per-role model and effort configuration (ticket 11)", () => {
     const validationOut = execFileSync(pythonExe(), [validator, recordFile], { encoding: "utf8" });
     expect(validationOut).toContain(": OK");
   });
+
+  it("falls back to agents.implementer for fix rounds when agents.fix is omitted and passes schema validation", async () => {
+    const repo = buildTargetRepo([ready]);
+    const result = await runTurbo({
+      targetRepo: repo.root,
+      agents: {
+        implementer: {
+          provider: fakeAgent(({ index }) =>
+            index === 0
+              ? { writes: { "bad.py": "x = 1  # noqa\n" }, commitMessage: "initial commit" }
+              : { writes: { "bad.py": "x = 1\n" }, commitMessage: "fallback fix commit" },
+          ),
+          name: "fake-impl",
+          model: "gemini-4-hydrogen-high",
+          effort: "high",
+        },
+        reviewer: {
+          provider: fakeAgent({ text: '<review-findings>\n{"findings": []}\n</review-findings>' }),
+          name: "fake-rev",
+          model: "gemini-4-neon-medium",
+          effort: "medium",
+        },
+      },
+      out: () => {},
+      idleTimeoutSeconds: 60,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const runsDir = path.join(repo.root, ".turbo", "runs");
+    const runDir = path.join(runsDir, readdirSync(runsDir)[0]!);
+    const recordFile = path.join(runDir, readdirSync(runDir).find((f) => f.endsWith(".json"))!);
+    const record = JSON.parse(readFileSync(recordFile, "utf8"));
+    expect(record.outcome).toBe("handed-off");
+    expect(record.fix_rounds).toBe(1);
+    expect(record.iterations.map((i: { role: string; fix_round?: number; agent: string; model: string }) => ({
+      role: i.role,
+      fix_round: i.fix_round,
+      agent: i.agent,
+      model: i.model,
+    }))).toEqual([
+      { role: "implementer", fix_round: undefined, agent: "fake-impl", model: "gemini-4-hydrogen-high" },
+      { role: "implementer", fix_round: 1, agent: "fake-impl", model: "gemini-4-hydrogen-high" },
+      { role: "reviewer", fix_round: undefined, agent: "fake-rev", model: "gemini-4-neon-medium" },
+    ]);
+
+    const validator = path.join(turboRoot(), "harness", "validate_run_record.py");
+    const validationOut = execFileSync(pythonExe(), [validator, recordFile], { encoding: "utf8" });
+    expect(validationOut).toContain(": OK");
+  });
 });

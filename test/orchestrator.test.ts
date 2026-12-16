@@ -1,7 +1,10 @@
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { defaultAgents } from "../src/agents.js";
 import { buildTargetRepo } from "./kit/target-repo.js";
-import { A, B, plan, turbo } from "./kit/turbo-run.js";
+import { A, B, plan, runFolder, turbo } from "./kit/turbo-run.js";
 
 describe("the Orchestrator's plan", () => {
   it.each([
@@ -58,6 +61,95 @@ describe("the Orchestrator's plan", () => {
     expect(r.exitCode).toBe(1);
     expect(r.output).toMatch(/orchestrator/i);
     expect(repo.readTask("demo", "01-alpha")).toContain("**Status:** ready-for-agent");
+  });
+});
+
+const ORCHESTRATOR_USAGE = {
+  inputTokens: 800,
+  outputTokens: 150,
+  cacheReadTokens: 12000,
+  cacheWriteTokens: 1500,
+  turns: 2,
+  totalCostUsd: 0.042,
+};
+
+const readPlanRecord = (repo: ReturnType<typeof buildTargetRepo>) =>
+  JSON.parse(readFileSync(path.join(runFolder(repo), "orchestrator", "plan.json"), "utf8"));
+
+describe("Orchestrator usage, duration, and prompt context", () => {
+  it("records Orchestrator token usage and duration in plan.json", async () => {
+    const repo = buildTargetRepo([A, B]);
+
+    const r = await turbo(repo, {
+      orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]), usage: ORCHESTRATOR_USAGE },
+    });
+
+    expect(r.exitCode).toBe(0);
+    const record = readPlanRecord(repo);
+    expect(record.usage).toEqual({
+      input_tokens: 800,
+      output_tokens: 150,
+      cache_read_tokens: 12000,
+      cache_write_tokens: 1500,
+      turns: 2,
+      total_cost_usd: 0.042,
+    });
+    expect(record.duration_ms).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(record.duration_ms - (Date.parse(record.finished_at) - Date.parse(record.started_at)))).toBeLessThanOrEqual(1000);
+  });
+
+  it("still records usage and duration in plan.json when the plan is unusable", async () => {
+    const repo = buildTargetRepo([A, B]);
+
+    const r = await turbo(repo, {
+      orchestrator: { say: "<plan>{}</plan>", usage: ORCHESTRATOR_USAGE },
+    });
+
+    expect(r.exitCode).toBe(1);
+    const record = readPlanRecord(repo);
+    expect(record.error).toMatch(/batches/);
+    expect(record.usage).toMatchObject({ input_tokens: 800, output_tokens: 150, turns: 2, total_cost_usd: 0.042 });
+    expect(record.duration_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("records null usage with unavailable_reason in plan.json when the Orchestrator reports no usage", async () => {
+    const repo = buildTargetRepo([A, B]);
+
+    const r = await turbo(repo, {
+      orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]) },
+    });
+
+    expect(r.exitCode).toBe(0);
+    const record = readPlanRecord(repo);
+    expect(record.usage).toEqual({
+      input_tokens: null,
+      output_tokens: null,
+      cache_read_tokens: null,
+      cache_write_tokens: null,
+      turns: null,
+      total_cost_usd: null,
+      unavailable_reason: expect.stringContaining("no result event with usage"),
+    });
+    expect(record.duration_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("injects repo context into the Orchestrator prompt with no shell expressions in its static prefix", async () => {
+    const repo = buildTargetRepo([A, B]);
+    const recordTo = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-orch-ctx-"))), "calls.jsonl");
+
+    const r = await turbo(repo, {
+      orchestrator: { say: plan(["demo/01-alpha", "demo/02-beta"]), recordTo },
+    });
+
+    expect(r.exitCode).toBe(0);
+    const [call] = readFileSync(recordTo, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { prompt: string });
+    expect(call!.prompt).toContain("----- REPO CONTEXT -----");
+    expect(call!.prompt).toContain("Base: main");
+    const prefix = call!.prompt.split("===== TASK")[0]!;
+    expect(prefix.replace(/<[^>]*>/g, "")).not.toMatch(/\$|%\w+%|\||&&|\bgrep\b|\bjq\b|!`/);
   });
 });
 
