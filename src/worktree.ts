@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -52,6 +52,16 @@ function prepareSandboxGitConfig(repoRoot: string, target: string): string {
   const hostConfig = process.env.GIT_CONFIG_GLOBAL || path.join(homedir(), ".gitconfig");
   if (hostConfig && existsSync(hostConfig)) copyFileSync(hostConfig, file);
   else writeFileSync(file, "");
+  const content = readFileSync(file, "utf8");
+  const hasName = /^\s*name\s*=/m.test(content);
+  const hasEmail = /^\s*email\s*=/m.test(content);
+  if (!hasName || !hasEmail) {
+    const lead = content === "" || content.endsWith("\n") ? "" : "\n";
+    const lines = ["[user]"];
+    if (!hasName) lines.push("\tname = Turbo");
+    if (!hasEmail) lines.push("\temail = turbo@localhost");
+    appendFileSync(file, `${lead}${lines.join("\n")}\n`, "utf8");
+  }
   return file;
 }
 

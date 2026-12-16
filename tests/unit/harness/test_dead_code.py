@@ -294,6 +294,34 @@ class TestDeadCodeGuardrailLayer(unittest.TestCase):
             self.assertEqual(results["turbo"].exit_code, 1)
             self.assertEqual(results["repo"].exit_code, 1)
 
+    def test_vulture_skips_docs_only_diff_and_runs_when_python_changes_or_deletes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _write(repo, "mod.py", "def unused_fn() -> int:\n    return 1\n")
+            _write(repo, "docs/note.md", "# Note\n")
+            cfg = load_config(repo, config_path=TURBO_LAYER, config_root=ENGINE_ROOT)
+            docs_only_ctx = CheckContext(
+                repo_root=repo,
+                config=cfg,
+                mode="fast",
+                scope="code",
+                diff_files=("docs/note.md",),
+                diff_modified_existing=(),
+                diff_deleted=(),
+            )
+            self.assertEqual(DeadCodeVultureCheck().run(docs_only_ctx), [])
+
+            py_deleted_ctx = CheckContext(
+                repo_root=repo,
+                config=cfg,
+                mode="fast",
+                scope="code",
+                diff_files=(),
+                diff_modified_existing=(),
+                diff_deleted=("caller.py",),
+            )
+            self.assertTrue(any(f.rule_id == "L2.PY.VULTURE.UNUSED_FUNCTION" for f in DeadCodeVultureCheck().run(py_deleted_ctx)))
+
 
 if __name__ == "__main__":
     unittest.main()

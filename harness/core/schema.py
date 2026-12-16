@@ -631,6 +631,9 @@ class CheckContext:
     changed_files: tuple[str, ...] = ()
     target_files: tuple[str, ...] = ()
     scope_files: tuple[str, ...] | None = None
+    diff_files: tuple[str, ...] | None = None
+    diff_modified_existing: tuple[str, ...] | None = None
+    diff_deleted: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -660,6 +663,24 @@ class CheckContext:
                 self,
                 "scope_files",
                 tuple(normalize_posix_path(p, resolved_root) for p in self.scope_files),
+            )
+        if self.diff_files is not None:
+            object.__setattr__(
+                self,
+                "diff_files",
+                tuple(normalize_posix_path(p, resolved_root) for p in self.diff_files),
+            )
+        if self.diff_modified_existing is not None:
+            object.__setattr__(
+                self,
+                "diff_modified_existing",
+                tuple(normalize_posix_path(p, resolved_root) for p in self.diff_modified_existing),
+            )
+        if self.diff_deleted is not None:
+            object.__setattr__(
+                self,
+                "diff_deleted",
+                tuple(normalize_posix_path(p, resolved_root) for p in self.diff_deleted),
             )
 
     def rel_path(self, path: str | Path) -> str:

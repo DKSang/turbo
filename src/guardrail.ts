@@ -65,6 +65,13 @@ export function turboRoot(): string {
   return dir;
 }
 
+/** Base-relative diff summary distinguishing added files, modified pre-existing files, and deleted files. */
+export interface ChangeSummary {
+  files: string[];
+  modifiedExisting: string[];
+  deleted: string[];
+}
+
 export interface GuardrailOptions {
   /** Python executable; defaults to `$TURBO_PYTHON` or `python`. */
   python?: string;
@@ -78,6 +85,11 @@ export interface GuardrailOptions {
    * Omit to run every check over the whole worktree.
    */
   files?: readonly string[];
+  /**
+   * Base-relative diff summary used to scope file-scoped checks and skip provably unaffected repo-wide checks
+   * without losing differential parity with a full scan.
+   */
+  changeSummary?: ChangeSummary;
 }
 
 /** The Python executable that runs the engine and the hooks: the given one, else `$TURBO_PYTHON`, else `python`. */
@@ -88,11 +100,27 @@ export function repoGuardrailConfig(repoRoot: string): string | undefined {
   return ["harness.yaml", "harness.yml", "harness.json"].map((n) => path.join(repoRoot, n)).find((p) => existsSync(p));
 }
 
+function scopeInputArgs(options: GuardrailOptions): { scopeArgs: string[]; stdin?: string } {
+  if (options.changeSummary !== undefined) {
+    return {
+      scopeArgs: ["--diff-from", "-"],
+      stdin: JSON.stringify({
+        files: options.changeSummary.files,
+        modified_existing: options.changeSummary.modifiedExisting,
+        deleted: options.changeSummary.deleted,
+      }),
+    };
+  }
+  if (options.files !== undefined) {
+    return { scopeArgs: ["--files-from", "-"], stdin: options.files.join("\n") };
+  }
+  return { scopeArgs: [] };
+}
+
 async function runEngine(layer: GuardrailLayer, worktreePath: string, extraArgs: string[], options: GuardrailOptions): Promise<GuardrailResult> {
   const root = turboRoot();
   const python = pythonExe(options.python);
-  const scopeArgs = options.files !== undefined ? ["--files-from", "-"] : [];
-  const stdin = options.files !== undefined ? options.files.join("\n") : undefined;
+  const { scopeArgs, stdin } = scopeInputArgs(options);
   const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...scopeArgs, ...extraArgs];
   let stdout = "";
   let stderr = "";
@@ -160,8 +188,7 @@ export async function runGuardrailsOnceTimed(worktreePath: string, options: Guar
   const python = pythonExe(options.python);
   const repoConfig = options.repoRoot ? repoGuardrailConfig(options.repoRoot) : undefined;
   const expectedLayers: GuardrailLayer[] = repoConfig ? ["turbo", "repo"] : ["turbo"];
-  const scopeArgs = options.files !== undefined ? ["--files-from", "-"] : [];
-  const stdin = options.files !== undefined ? options.files.join("\n") : undefined;
+  const { scopeArgs, stdin } = scopeInputArgs(options);
   const args = [
     path.join(root, "harness", "cli.py"),
     "--repo-root",
@@ -408,16 +435,52 @@ export async function changedFilesBetween(repoRoot: string, baseCommit: string, 
   return diff.stdout.split("\0").filter((p) => p.length > 0);
 }
 
-/**
- * Repo-relative POSIX paths added or modified relative to `baseCommit` including committed, staged, unstaged,
- * and untracked non-ignored files in the working tree. Matches {@link changedFilesBetween} on a clean tree.
- */
-export async function changedFilesInWorkingTree(worktreePath: string, baseCommit?: string): Promise<string[] | undefined> {
+/** Base-relative diff summary between `baseCommit` and `headCommit` separating added, modified existing, and deleted paths. */
+export async function changeSummaryBetween(repoRoot: string, baseCommit: string, headCommit: string): Promise<ChangeSummary | undefined> {
+  const diff = await git(repoRoot, "-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", "-z", baseCommit, headCommit);
+  if (diff.exitCode !== 0) return undefined;
   const files = new Set<string>();
+  const modifiedExisting = new Set<string>();
+  const deleted = new Set<string>();
+  const tokens = diff.stdout.split("\0");
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const status = tokens[i]!;
+    const filePath = tokens[i + 1]!.replaceAll("\\", "/");
+    if (!status || !filePath) continue;
+    if (status === "D") {
+      deleted.add(filePath);
+    } else if (status === "A") {
+      files.add(filePath);
+    } else {
+      files.add(filePath);
+      modifiedExisting.add(filePath);
+    }
+  }
+  return {
+    files: [...files].sort(),
+    modifiedExisting: [...modifiedExisting].sort(),
+    deleted: [...deleted].sort(),
+  };
+}
+
+/**
+ * Base-relative diff summary including committed, staged, unstaged, and untracked non-ignored working-tree changes.
+ * Matches {@link changeSummaryBetween} on a clean tree.
+ */
+export async function changeSummaryInWorkingTree(worktreePath: string, baseCommit?: string): Promise<ChangeSummary | undefined> {
+  const files = new Set<string>();
+  const modifiedExisting = new Set<string>();
+  const deleted = new Set<string>();
+  const addedSinceBase = new Set<string>();
   if (baseCommit) {
-    const committed = await changedFilesBetween(worktreePath, baseCommit, "HEAD");
+    const committed = await changeSummaryBetween(worktreePath, baseCommit, "HEAD");
     if (committed === undefined) return undefined;
-    for (const file of committed) files.add(file);
+    for (const file of committed.files) files.add(file);
+    for (const file of committed.modifiedExisting) modifiedExisting.add(file);
+    for (const file of committed.deleted) deleted.add(file);
+    for (const file of committed.files) {
+      if (!modifiedExisting.has(file)) addedSinceBase.add(file);
+    }
   }
   const status = await git(worktreePath, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall");
   if (status.exitCode !== 0) return undefined;
@@ -428,22 +491,54 @@ export async function changedFilesInWorkingTree(worktreePath: string, baseCommit
     const x = entry[0]!;
     const y = entry[1]!;
     const filePath = entry.slice(3).replaceAll("\\", "/");
-    if (x === "R" || x === "C") i++;
+    if (x === "R" || x === "C") {
+      const origPath = entries[++i]?.replaceAll("\\", "/");
+      if (origPath) {
+        files.delete(origPath);
+        modifiedExisting.delete(origPath);
+        if (!addedSinceBase.delete(origPath)) deleted.add(origPath);
+      }
+      if (filePath) {
+        files.add(filePath);
+        if (deleted.delete(filePath)) modifiedExisting.add(filePath);
+        else addedSinceBase.add(filePath);
+      }
+      continue;
+    }
     if (!filePath) continue;
     if (y === "D" || (x === "D" && y === " ")) {
       files.delete(filePath);
+      modifiedExisting.delete(filePath);
+      if (!addedSinceBase.delete(filePath) || !baseCommit) deleted.add(filePath);
+      continue;
+    }
+    if (x === "?" && y === "?") {
+      files.add(filePath);
+      if (deleted.delete(filePath)) modifiedExisting.add(filePath);
+      else addedSinceBase.add(filePath);
+      continue;
+    }
+    if (x === "A") {
+      files.add(filePath);
+      if (deleted.delete(filePath)) modifiedExisting.add(filePath);
+      else addedSinceBase.add(filePath);
       continue;
     }
     files.add(filePath);
+    if (!addedSinceBase.has(filePath)) modifiedExisting.add(filePath);
   }
-  return [...files].sort();
+  return {
+    files: [...files].sort(),
+    modifiedExisting: [...modifiedExisting].sort(),
+    deleted: [...deleted].sort(),
+  };
 }
 
-/** Like {@link fullGate}, but scopes file-scoped checks on head to files changed since `base.commit` while repo-wide checks still scan the whole tree. */
+/** Like {@link fullGate}, but scopes file-scoped checks and unaffected repo-wide checks to changes since `base.commit`. */
 export const changedFilesGate: Gate = async ({ repoRoot, base, head }) => {
   const baselines = await runBaseline(base.worktree, { repoRoot });
-  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
-  return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot, files }), baselines);
+  const changeSummary = await changeSummaryBetween(repoRoot, base.commit, head.commit);
+  return gateAgainstBaseline(await runGuardrails(head.worktree, { repoRoot, changeSummary }), baselines);
 };
 
 /** Like {@link fullGate}, but runs both layers in one engine invocation so shared base rules execute once. */

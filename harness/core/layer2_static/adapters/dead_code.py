@@ -67,6 +67,33 @@ _VULTURE_LINE_RE = re.compile(
 )
 _DEFAULT_VULTURE_MIN_CONFIDENCE = 60
 _DEFAULT_VULTURE_MIN_VARIABLE_CONFIDENCE = 100
+_KNIP_CODE_SUFFIXES: frozenset[str] = frozenset(
+    {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+)
+
+
+def _is_vulture_relevant_path(rel_posix: str) -> bool:
+    low = rel_posix.lower()
+    base = low.rsplit("/", 1)[-1]
+    return low.endswith((".py", ".pyi")) or base == "pyproject.toml"
+
+
+def _is_knip_relevant_path(rel_posix: str) -> bool:
+    low = rel_posix.lower()
+    base = low.rsplit("/", 1)[-1]
+    if any(low.endswith(ext) for ext in _KNIP_CODE_SUFFIXES):
+        return True
+    if base == "package.json":
+        return True
+    if base.startswith("tsconfig") and base.endswith(".json"):
+        return True
+    return base.startswith("knip.")
+
+
+def _diff_touches_relevant(ctx: CheckContext, predicate: Any) -> bool:
+    if ctx.diff_files is None or ctx.diff_deleted is None:
+        return True
+    return any(predicate(p) for p in (*ctx.diff_files, *ctx.diff_deleted))
 
 
 def _dead_code_tool_section(ctx: CheckContext, tool_key: str) -> dict[str, Any] | None:
@@ -307,6 +334,8 @@ class DeadCodeKnipCheck:
         sec = _dead_code_tool_section(ctx, "knip")
         if sec is None:
             return []
+        if not _diff_touches_relevant(ctx, _is_knip_relevant_path):
+            return []
         if not sec.get("cmd") and not _has_typescript_project(ctx.repo_root):
             return []
 
@@ -422,6 +451,8 @@ class DeadCodeVultureCheck:
     def run(self, ctx: CheckContext) -> list[Finding]:
         sec = _dead_code_tool_section(ctx, "vulture")
         if sec is None:
+            return []
+        if not _diff_touches_relevant(ctx, _is_vulture_relevant_path):
             return []
 
         pyproject_cfg = _load_pyproject_vulture(ctx.repo_root)

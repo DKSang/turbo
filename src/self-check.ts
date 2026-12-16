@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileSafe } from "./evidence.js";
 import {
-  changedFilesInWorkingTree,
+  changeSummaryInWorkingTree,
   gateAgainstBaseline,
   guardrailsPassed,
   runGuardrailsOnce,
@@ -27,12 +27,37 @@ export interface SelfCheckOutcome {
   results: GatedRun[];
 }
 
+function compactBaseline(b: GuardrailBaseline): GuardrailBaseline {
+  return {
+    ran_at: b.ran_at,
+    result: {
+      layer: b.result.layer,
+      status: b.result.status,
+      exit_code: b.result.exit_code,
+      ...(b.result.error ? { error: b.result.error } : {}),
+      findings: b.result.findings
+        .filter((f) => f.severity === "error" && !f.waived_by)
+        .map((f) => ({
+          rule_id: f.rule_id,
+          severity: f.severity,
+          ...(f.path !== undefined ? { path: f.path } : {}),
+          message: f.message,
+          fix_hint: "",
+        })),
+    },
+  };
+}
+
 /** Write the task's read-only self-check spec into the protected run folder and return its path. */
 export function writeSelfCheckSpec(runDir: string, taskId: string, spec: SelfCheckSpec): string {
   const dir = path.join(runDir, "self-check");
   mkdirSync(dir, { recursive: true });
   const specPath = path.join(dir, `${fileSafe(taskId)}.self-check.json`);
-  writeFileSync(specPath, JSON.stringify(spec, null, 2) + "\n", "utf8");
+  const compact: SelfCheckSpec = {
+    ...spec,
+    baselines: spec.baselines.map(compactBaseline),
+  };
+  writeFileSync(specPath, JSON.stringify(compact) + "\n", "utf8");
   return specPath;
 }
 
@@ -100,10 +125,10 @@ export async function runSelfCheck(specPath: string, options: { out?: (line: str
     out(`self-check error: ${(e as Error).message}`);
     return { exitCode: 2, results: [] };
   }
-  const files = await changedFilesInWorkingTree(spec.worktreePath, spec.baseCommit);
+  const changeSummary = await changeSummaryInWorkingTree(spec.worktreePath, spec.baseCommit);
   const raw = await runGuardrailsOnce(spec.worktreePath, {
     repoRoot: spec.repoRoot,
-    files,
+    changeSummary,
     ...(spec.python ? { python: spec.python } : {}),
   });
   const results = gateAgainstBaseline(raw, spec.baselines);

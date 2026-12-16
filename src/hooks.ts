@@ -241,6 +241,8 @@ export function buildAntigravitySettings(policyPath: string, worktreePath: strin
       if (repoConfig) allow.add(`read_file(${repoConfig})`);
       const repoHarnessDir = path.join(repoRoot, "harness");
       if (existsSync(repoHarnessDir)) allow.add(`read_file(${repoHarnessDir})`);
+      const gitConfigsDir = path.join(repoRoot, ".sandcastle", "gitconfigs");
+      if (existsSync(gitConfigsDir)) allow.add(`read_file(${gitConfigsDir})`);
     }
   }
   return {

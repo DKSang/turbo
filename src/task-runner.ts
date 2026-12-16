@@ -5,7 +5,7 @@ import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import {
   baselineRecord,
-  changedFilesBetween,
+  changeSummaryBetween,
   gateAgainstBaseline,
   guardrailsPassed,
   runCachedBaseline,
@@ -74,10 +74,16 @@ interface Build {
   timer: PhaseTimer;
 }
 
-async function iterate(b: Build, role: Role, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number; stdout: string; logFile: string }> {
+async function iterate(
+  b: Build,
+  role: Role,
+  promptSource: string | (() => Promise<string>),
+  fixRound?: number,
+): Promise<{ problem?: string; commits: number; stdout: string; logFile: string }> {
   const agent = fixRound && role === "implementer" ? (b.ctx.agents.fix ?? b.ctx.agents.implementer) : b.ctx.agents[role];
   const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.${role}${fixRound ? `.fix-${fixRound}` : ""}.log`);
   return b.timer.measure({ phase: "iteration", role, ...(fixRound ? { fix_round: fixRound } : {}) }, async () => {
+    const prompt = typeof promptSource === "function" ? await promptSource() : promptSource;
     const tap = tapUsage(providerFor(agent, b.session));
     const result = await b.sandbox.run({
       agent: tap.provider,
@@ -108,14 +114,16 @@ async function iterate(b: Build, role: Role, prompt: string, fixRound?: number):
 }
 
 async function review(b: Build): Promise<{ problem?: string; commits: number }> {
-  const repoContext = await buildRepoContextSnapshot({
-    worktreePath: b.sandbox.worktreePath,
-    branch: b.record.branch,
-    baseBranch: b.ctx.baseBranch,
-    baseCommit: b.baseCommit,
-    includeDiff: true,
+  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", async () => {
+    const repoContext = await buildRepoContextSnapshot({
+      worktreePath: b.sandbox.worktreePath,
+      branch: b.record.branch,
+      baseBranch: b.ctx.baseBranch,
+      baseCommit: b.baseCommit,
+      includeDiff: true,
+    });
+    return reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand, repoContext);
   });
-  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand, repoContext));
   b.record.review = parseReview(stdout);
   b.record.open_items.push(
     ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
@@ -124,16 +132,16 @@ async function review(b: Build): Promise<{ problem?: string; commits: number }> 
   return outcome;
 }
 
-async function implement(b: Build, prompt: string, fixRound?: number): Promise<{ problem?: string; commits: number }> {
-  const { problem, commits } = await iterate(b, "implementer", prompt, fixRound);
+async function implement(b: Build, promptSource: string | (() => Promise<string>), fixRound?: number): Promise<{ problem?: string; commits: number }> {
+  const { problem, commits } = await iterate(b, "implementer", promptSource, fixRound);
   return { problem, commits };
 }
 
 async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   const gate = async (stage: GateStage) => {
     const results = await b.timer.measure({ phase: "gate", after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) }, async () => {
-      const files = b.baseCommit ? await changedFilesBetween(b.sandbox.worktreePath, b.baseCommit, "HEAD") : undefined;
-      return gateAgainstBaseline(await runGuardrailsOnce(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot, files }), b.baselines);
+      const changeSummary = b.baseCommit ? await changeSummaryBetween(b.sandbox.worktreePath, b.baseCommit, "HEAD") : undefined;
+      return gateAgainstBaseline(await runGuardrailsOnce(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot, changeSummary }), b.baselines);
     });
     for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
     return results;
@@ -144,14 +152,20 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
     if (engineErrored) return describeGuardrails(results);
     if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
     const round = ++b.record.fix_rounds;
-    const fixContext = await buildRepoContextSnapshot({
-      worktreePath: b.sandbox.worktreePath,
-      branch: b.record.branch,
-      baseBranch: b.ctx.baseBranch,
-      baseCommit: b.baseCommit,
-      includeDiff: true,
-    });
-    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext), round);
+    const { problem } = await implement(
+      b,
+      async () => {
+        const fixContext = await buildRepoContextSnapshot({
+          worktreePath: b.sandbox.worktreePath,
+          branch: b.record.branch,
+          baseBranch: b.ctx.baseBranch,
+          baseCommit: b.baseCommit,
+          includeDiff: true,
+        });
+        return fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext);
+      },
+      round,
+    );
     if (problem) return problem;
     results = await gate("fix");
   }
@@ -202,23 +216,28 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
         runCachedBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot, baseCommit }),
       );
       record.guardrail_baseline = baselines.map(baselineRecord);
-      session = await timer.measure({ phase: "safety_hooks" }, () => installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id }));
-      const selfCheckSpecPath = writeSelfCheckSpec(ctx.run.dir, task.id, {
-        schema_version: 1,
-        repoRoot: ctx.repoRoot,
-        worktreePath: sandbox.worktreePath,
-        ...(baseCommit ? { baseCommit } : {}),
-        baselines,
+      const { installedSession, selfCheckCommand } = await timer.measure({ phase: "safety_hooks" }, async () => {
+        const installed = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
+        const specPath = writeSelfCheckSpec(ctx.run.dir, task.id, {
+          schema_version: 1,
+          repoRoot: ctx.repoRoot,
+          worktreePath: sandbox.worktreePath,
+          ...(baseCommit ? { baseCommit } : {}),
+          baselines,
+        });
+        return { installedSession: installed, selfCheckCommand: formatSelfCheckCommand(specPath) };
       });
-      const selfCheckCommand = formatSelfCheckCommand(selfCheckSpecPath);
+      session = installedSession;
       const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, selfCheckCommand, timer };
-      const implementerContext = await buildRepoContextSnapshot({
-        worktreePath: sandbox.worktreePath,
-        branch,
-        baseBranch: ctx.baseBranch,
-        baseCommit,
+      const { problem, commits } = await implement(build, async () => {
+        const implementerContext = await buildRepoContextSnapshot({
+          worktreePath: sandbox.worktreePath,
+          branch,
+          baseBranch: ctx.baseBranch,
+          baseCommit,
+        });
+        return implementerPrompt(task, selfCheckCommand, implementerContext);
       });
-      const { problem, commits } = await implement(build, implementerPrompt(task, selfCheckCommand, implementerContext));
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");

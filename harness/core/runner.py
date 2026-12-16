@@ -313,6 +313,8 @@ def run_checks(
     plugins: Sequence[CheckPlugin] | None = None,
     changed_files: Sequence[str] | None = None,
     scope_files: Sequence[str] | None = None,
+    diff_modified_existing: Sequence[str] | None = None,
+    diff_deleted: Sequence[str] | None = None,
     today: date | None = None,
 ) -> CheckResult:
     """Discover, filter, execute checks, apply waivers, and aggregate CheckResult."""
@@ -332,6 +334,23 @@ def run_checks(
         resolved_scope_files = tuple(
             sorted({norm for p in scope_files if (norm := normalize_posix_path(p, root))})
         )
+    resolved_diff_deleted: tuple[str, ...] | None = (
+        tuple(sorted({norm for p in diff_deleted if (norm := normalize_posix_path(p, root))}))
+        if diff_deleted is not None
+        else None
+    )
+    resolved_diff_modified_existing: tuple[str, ...] | None = (
+        tuple(
+            sorted(
+                {norm for p in diff_modified_existing if (norm := normalize_posix_path(p, root))}
+            )
+        )
+        if diff_modified_existing is not None
+        else None
+    )
+    resolved_diff_files: tuple[str, ...] | None = (
+        resolved_scope_files if (resolved_scope_files is not None and resolved_diff_deleted is not None) else None
+    )
 
     resolved_tier: RiskTier
     if tier == "auto":
@@ -352,6 +371,9 @@ def run_checks(
         changed_files=resolved_changed,
         target_files=target_files,
         scope_files=None,
+        diff_files=resolved_diff_files,
+        diff_modified_existing=resolved_diff_modified_existing if resolved_diff_files is not None else None,
+        diff_deleted=resolved_diff_deleted if resolved_diff_files is not None else None,
     )
     scoped_ctx = (
         CheckContext(
@@ -365,6 +387,9 @@ def run_checks(
             changed_files=resolved_changed,
             target_files=target_files,
             scope_files=resolved_scope_files,
+            diff_files=resolved_diff_files,
+            diff_modified_existing=resolved_diff_modified_existing if resolved_diff_files is not None else None,
+            diff_deleted=resolved_diff_deleted if resolved_diff_files is not None else None,
         )
         if resolved_scope_files is not None
         else None
@@ -678,6 +703,8 @@ def run_layers(
     plugins: Sequence[CheckPlugin] | None = None,
     changed_files: Sequence[str] | None = None,
     scope_files: Sequence[str] | None = None,
+    diff_modified_existing: Sequence[str] | None = None,
+    diff_deleted: Sequence[str] | None = None,
     today: date | None = None,
 ) -> dict[str, CheckResult]:
     """Run multiple guardrail layers in one pass, deduplicating checks with identical effective config."""
@@ -696,6 +723,23 @@ def run_layers(
         resolved_scope_files = tuple(
             sorted({norm for p in scope_files if (norm := normalize_posix_path(p, root))})
         )
+    resolved_diff_deleted: tuple[str, ...] | None = (
+        tuple(sorted({norm for p in diff_deleted if (norm := normalize_posix_path(p, root))}))
+        if diff_deleted is not None
+        else None
+    )
+    resolved_diff_modified_existing: tuple[str, ...] | None = (
+        tuple(
+            sorted(
+                {norm for p in diff_modified_existing if (norm := normalize_posix_path(p, root))}
+            )
+        )
+        if diff_modified_existing is not None
+        else None
+    )
+    resolved_diff_files: tuple[str, ...] | None = (
+        resolved_scope_files if (resolved_scope_files is not None and resolved_diff_deleted is not None) else None
+    )
 
     target_files = resolved_changed if changed_only else ()
     has_project_rules = (root / DEFAULT_PROJECT_RULES_REL).is_dir()
@@ -720,6 +764,9 @@ def run_layers(
             changed_files=resolved_changed,
             target_files=target_files,
             scope_files=None,
+            diff_files=resolved_diff_files,
+            diff_modified_existing=resolved_diff_modified_existing if resolved_diff_files is not None else None,
+            diff_deleted=resolved_diff_deleted if resolved_diff_files is not None else None,
         )
         scoped_ctx = (
             CheckContext(
@@ -733,6 +780,9 @@ def run_layers(
                 changed_files=resolved_changed,
                 target_files=target_files,
                 scope_files=resolved_scope_files,
+                diff_files=resolved_diff_files,
+                diff_modified_existing=resolved_diff_modified_existing if resolved_diff_files is not None else None,
+                diff_deleted=resolved_diff_deleted if resolved_diff_files is not None else None,
             )
             if resolved_scope_files is not None
             else None

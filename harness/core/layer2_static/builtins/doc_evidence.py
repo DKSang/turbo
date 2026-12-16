@@ -22,6 +22,7 @@ from harness.core.schema import (
     Severity,
     match_glob,
     normalize_posix_path,
+    path_is_file_safe,
     read_text_safe,
 )
 
@@ -2150,13 +2151,34 @@ class DocEvidenceCheck:
 
     def run(self, ctx: CheckContext) -> list[Finding]:
         cfg = parse_doc_evidence_config(ctx.config.layer2_static)
+        register_path_set = set(cfg.register_paths)
+        scoped_doc_files: list[Path] | None = None
+        if ctx.diff_files is not None and ctx.diff_deleted is not None:
+            all_touched = (*ctx.diff_files, *ctx.diff_deleted)
+            register_touched = any(
+                p in register_path_set or match_glob(p, cfg.evidence_entries_glob)
+                for p in all_touched
+            )
+            if not register_touched:
+                scoped_doc_files = [
+                    ctx.repo_root / rel
+                    for rel in sorted(set(ctx.diff_files))
+                    if any(match_glob(rel, g) for g in cfg.paths)
+                    and path_is_file_safe(ctx.repo_root / rel)
+                ]
+                if not scoped_doc_files:
+                    return []
+
         git_modified = _git_modified_paths(ctx.repo_root)
         registry, findings, parsed_registers = _load_registry_and_check_registers(
             ctx, cfg, git_modified=git_modified
         )
-        register_path_set = set(cfg.register_paths)
 
-        doc_files = _iter_glob_files(ctx, cfg.paths, respect_changed_only=True)
+        doc_files = (
+            scoped_doc_files
+            if scoped_doc_files is not None
+            else _iter_glob_files(ctx, cfg.paths, respect_changed_only=True)
+        )
         for doc_file in doc_files:
             rel_path = normalize_posix_path(doc_file, ctx.repo_root)
             is_register = rel_path in register_path_set

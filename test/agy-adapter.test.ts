@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -210,6 +210,8 @@ describe("Antigravity hook staging and cleanup", () => {
 
   it("mounts the common gitdir via permissions.allow for linked worktrees while keeping allowNonWorkspaceAccess false", async () => {
     const repo = targetWithConfig();
+    const gitConfigsDir = path.join(repo.root, ".sandcastle", "gitconfigs");
+    mkdirSync(gitConfigsDir, { recursive: true });
     const wtRoot = path.join(realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-agy-wt-"))), "linked");
     repo.git("worktree", "add", "-q", "-b", "linked-wt-branch", wtRoot);
     try {
@@ -228,8 +230,10 @@ describe("Antigravity hook staging and cleanup", () => {
           `read_file(${turboRoot()})`,
           `read_file(${runDir})`,
           `read_file(${path.join(repo.root, "harness.yaml")})`,
+          `read_file(${gitConfigsDir})`,
         ]),
       );
+      expect(staged.settings.permissions.allow).not.toContain(`write_file(${gitConfigsDir})`);
       expect(staged.settings.permissions.deny).toContain("read_file(.env)");
       expect(staged.settings.permissions.deny.some((r) => r.includes(CUSTOMER))).toBe(true);
       cleanupAntigravityHooks(wtRoot);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
-import { pythonExe, runBaseline, turboRoot } from "../src/guardrail.js";
+import { changeSummaryInWorkingTree, pythonExe, runBaseline, turboRoot } from "../src/guardrail.js";
 import { installSafetyHooks } from "../src/hooks.js";
 import { formatSelfCheckCommand, runSelfCheck, writeSelfCheckSpec } from "../src/self-check.js";
 import { runTurbo } from "../src/turbo.js";
@@ -160,5 +160,51 @@ describe("read-only self-check command (ticket 09)", () => {
     expect(record.fix_rounds).toBe(0);
     expect(record.iterations.map((i: { role: string }) => i.role)).toEqual(["implementer", "reviewer"]);
     expect(record.guardrail_runs.every((g: { new_errors: number }) => g.new_errors === 0)).toBe(true);
+    const validateOut = execFileSync(pythonExe(), [path.join(turboRoot(), "harness", "validate_run_record.py"), path.join(runDir, recordFile)], {
+      encoding: "utf8",
+    });
+    expect(validateOut).toContain("OK");
+  });
+
+  it("writes compact self-check specs keeping only unwaived baseline error keys and classifies added vs modified vs deleted files", async () => {
+    const repo = buildTargetRepo([ready]);
+    const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-compact-spec-")));
+    try {
+      const baseCommit = repo.git("rev-parse", "HEAD").trim();
+      const specPath = writeSelfCheckSpec(runDir, "greet/01-add-greeting", {
+        schema_version: 1,
+        repoRoot: repo.root,
+        worktreePath: repo.root,
+        baseCommit,
+        baselines: [
+          {
+            ran_at: "2026-12-16T00:00:00.000Z",
+            result: {
+              layer: "turbo",
+              status: "fail",
+              exit_code: 1,
+              findings: [
+                { rule_id: "R1", severity: "error", path: "a.py", line: 10, message: "bad", fix_hint: "long hint", invariant: "inv", waived_by: null },
+                { rule_id: "R2", severity: "error", path: "b.py", message: "waived", fix_hint: "hint", waived_by: "EXC-1" },
+                { rule_id: "R3", severity: "warn", path: "c.py", message: "warn only", fix_hint: "hint" },
+              ],
+            },
+          },
+        ],
+      });
+      const raw = readFileSync(specPath, "utf8");
+      expect(raw.trim().split("\n")).toHaveLength(1);
+      const parsed = JSON.parse(raw) as { baselines: { result: { findings: { rule_id: string; fix_hint: string }[] } }[] };
+      expect(parsed.baselines[0]!.result.findings).toEqual([{ rule_id: "R1", severity: "error", path: "a.py", message: "bad", fix_hint: "" }]);
+
+      writeFileSync(path.join(repo.root, "new-doc.md"), "# New\n", "utf8");
+      repo.git("add", "new-doc.md");
+      repo.git("commit", "-q", "-m", "add new doc");
+      writeFileSync(path.join(repo.root, "new-doc.md"), "# New edited\n", "utf8");
+      const addedOnly = await changeSummaryInWorkingTree(repo.root, baseCommit);
+      expect(addedOnly).toEqual({ files: ["new-doc.md"], modifiedExisting: [], deleted: [] });
+    } finally {
+      rmSync(runDir, { recursive: true, force: true });
+    }
   });
 });

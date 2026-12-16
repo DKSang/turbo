@@ -328,9 +328,29 @@ def _collect_markdown_files(ctx: CheckContext, cfg: MarkdownLinksConfig) -> list
             if cfg.exclude_globs and any(match_glob(rel, pat) for pat in cfg.exclude_globs):
                 continue
             full = ctx.repo_root / rel
-            if full.is_file():
+            if path_is_file_safe(full):
                 files.append(full)
         return files
+
+    if (
+        ctx.diff_files is not None
+        and ctx.diff_deleted is not None
+        and ctx.diff_modified_existing is not None
+        and len(ctx.diff_deleted) == 0
+        and len(ctx.diff_modified_existing) == 0
+    ):
+        added_files: list[Path] = []
+        for rel in sorted(set(ctx.diff_files)):
+            if not rel.lower().endswith(".md"):
+                continue
+            if not _is_under_roots(rel, cfg.roots):
+                continue
+            if cfg.exclude_globs and any(match_glob(rel, pat) for pat in cfg.exclude_globs):
+                continue
+            full = ctx.repo_root / rel
+            if path_is_file_safe(full):
+                added_files.append(full)
+        return added_files
 
     seen: set[str] = set()
     collected: list[Path] = []

@@ -256,6 +256,12 @@ def _configure_check_parser(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help="Write compiled policy JSON to PATH (no file written unless specified).",
     )
+    parser.add_argument(
+        "--diff-from",
+        default=None,
+        metavar="PATH",
+        help="JSON file (or '-' for stdin) with {files, modified_existing, deleted} relative to base.",
+    )
 
 
 def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
@@ -288,16 +294,7 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
         else:
             tier_arg = 3
 
-    scope_files: list[str] | None = None
-    if args.files_from is not None:
-        if args.files_from == "-":
-            raw_files = sys.stdin.read()
-        else:
-            files_path = Path(args.files_from)
-            if not files_path.is_file():
-                raise HarnessRunnerError(f"Files list not found: {args.files_from}")
-            raw_files = files_path.read_text(encoding="utf-8")
-        scope_files = [line.rstrip("\r\n") for line in raw_files.splitlines() if line.strip()]
+    scope_files, diff_modified_existing, diff_deleted = _read_diff_or_scope_args(args)
 
     result = run_checks(
         effective_root,
@@ -308,6 +305,8 @@ def _run_check_command(args: argparse.Namespace, repo_root: Path) -> int:
         changed_only=bool(args.changed_only),
         strict=bool(args.strict),
         scope_files=scope_files,
+        diff_modified_existing=diff_modified_existing,
+        diff_deleted=diff_deleted,
     )
 
     max_per_rule = None if args.max_per_rule <= 0 else args.max_per_rule
@@ -340,6 +339,37 @@ def _read_scope_files_arg(files_from: str | None) -> list[str] | None:
     return [line.rstrip("\r\n") for line in raw_files.splitlines() if line.strip()]
 
 
+def _read_diff_or_scope_args(
+    args: argparse.Namespace,
+) -> tuple[list[str] | None, list[str] | None, list[str] | None]:
+    diff_from = getattr(args, "diff_from", None)
+    if diff_from is None:
+        return _read_scope_files_arg(args.files_from), None, None
+    if diff_from == "-":
+        raw_json = sys.stdin.read()
+    else:
+        diff_path = Path(diff_from)
+        if not diff_path.is_file():
+            raise HarnessRunnerError(f"Diff summary file not found: {diff_from}")
+        raw_json = diff_path.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise HarnessRunnerError(f"Invalid JSON for --diff-from: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise HarnessRunnerError("--diff-from payload must be a JSON object")
+    files_raw = parsed.get("files")
+    mod_raw = parsed.get("modified_existing")
+    del_raw = parsed.get("deleted")
+    if not isinstance(files_raw, list) or not isinstance(mod_raw, list) or not isinstance(del_raw, list):
+        raise HarnessRunnerError("--diff-from payload must define list fields: files, modified_existing, deleted")
+    return (
+        [str(x) for x in files_raw if isinstance(x, str) and x.strip()],
+        [str(x) for x in mod_raw if isinstance(x, str) and x.strip()],
+        [str(x) for x in del_raw if isinstance(x, str) and x.strip()],
+    )
+
+
 def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
     started = time.perf_counter()
     effective_root = _resolve_repo_root(args.check_repo_root) if args.check_repo_root else repo_root
@@ -354,7 +384,7 @@ def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
         repo_config_path=repo_config,
     )
     tier_arg = _parse_tier_arg(args.tier)
-    scope_files = _read_scope_files_arg(args.files_from)
+    scope_files, diff_modified_existing, diff_deleted = _read_diff_or_scope_args(args)
 
     results = run_layers(
         effective_root,
@@ -365,6 +395,8 @@ def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
         changed_only=bool(args.changed_only),
         strict=bool(args.strict),
         scope_files=scope_files,
+        diff_modified_existing=diff_modified_existing,
+        diff_deleted=diff_deleted,
     )
 
     total_ms = round((time.perf_counter() - started) * 1000.0, 2)
