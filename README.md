@@ -7,6 +7,7 @@ See `GLOSSARY.md` and `docs/adr/` for the domain language and decisions.
 ## Layout
 
 - `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest; `test/kit/` builds throwaway target repos and scripted fake agents.
+- `skills/turbo-swarm/SKILL.md`: declarative `/turbo-swarm` orchestration skill for hybrid Antigravity Swarm mode.
 - `guardrail/turbo-layer.yaml`: the Turbo guardrail's config (layer one), applied to every target repo.
 - `harness/`: the guardrail engine (Python 3.12, standard library only): core, profiles, CLI, hook runtime.
 - `evidence/schema/`: the benchmark evidence entry JSON Schema, and `task-run-record.schema.json` for Turbo's per-task record (ADR 0002).
@@ -136,6 +137,19 @@ load hooks. Claude Code's fail-closed hooks are untouched. For `--agent agy`, Tu
    `agentMode: "auto"`, `allowNonWorkspaceAccess: false`, and `permissions.deny` rules covering secrets, protected paths,
    `.agents/hooks.json`, denied bash patterns, and `turbo.customer_workspaces` (enforced natively by `agy` even if a hook fails to start).
 3. **`--mode auto` terminal sandbox**: runs shell commands inside Antigravity's OS terminal sandbox (AppContainer on Windows 11 24H2+) and auto-denies unapproved risky actions in headless mode without stalling.
+
+## Hybrid Swarm mode (`/turbo-swarm`)
+
+Alongside headless CLI runs (`--agent claude` and `--agent agy`), Turbo ships a deterministic Swarm CLI bridge (`src/swarm-bridge.ts`) paired with the `/turbo-swarm` skill (`skills/turbo-swarm/SKILL.md`) for interactive Antigravity IDE batches:
+
+```
+npm run turbo -- swarm prepare <target-repo-path>
+npm run turbo -- swarm handoff --manifest <path> --task <task-id> --worktree <path> [--review-file <path>]
+```
+
+- **`swarm prepare`** compiles per-task safety hook policies, computes or loads the cached two-layer Guardrail baseline, stages compact read-only `self-check` specs, marks ready tasks `in-progress`, and emits a JSON manifest (`schemaVersion: 1`) under `.turbo/runs/<run id>/swarm/manifest.json`.
+- **`/turbo-swarm`** runs a `gemini-4-neon-medium` Coordinator, parallel `gemini-4-hydrogen-high` Implementers (isolated `workspace: "share"` or dedicated git worktrees) that run `self-check` until `0` new errors and park warm in `waiting`, and an independent diff-only `gemini-4-neon-medium` Reviewer driving up to `3` warm Reviewer-to-Implementer fix rounds before writing `<review-findings>`.
+- **`swarm handoff`** is the sole authority allowed to mark a task `handed-off` (exit `0`) or `ready-for-human` (exit `2`, branch kept). It enforces the full two-layer differential Guardrail gate against the staged baseline, validates and writes the ADR-0002 `Task run record` (`harness/validate_run_record.py`), and adds the empty Handoff branch summary commit on pass.
 
 ## Two-layer guardrail
 
