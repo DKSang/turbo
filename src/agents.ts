@@ -1,6 +1,6 @@
 import { claudeCode, type AgentProvider } from "@ai-hero/sandcastle";
 import { antigravityAgents, antigravityCli, type AntigravityAgentsOptions } from "./agy-adapter.js";
-import type { SafetySession } from "./hooks.js";
+import type { SafetyHookConfig } from "./hooks.js";
 import { loadTurboModelConfig, type EffortLevel, type RoleModelConfig } from "./model-config.js";
 
 /** Supported agent backends selectable from the Turbo CLI. */
@@ -13,14 +13,18 @@ export { antigravityAgents, antigravityCli };
  * hooks (every real agent) is given as a function of the session; Turbo calls it once per agent invocation.
  */
 export interface AgentConfig {
-  provider: AgentProvider | ((session: SafetySession) => AgentProvider);
+  provider: AgentProvider | ((session: SafetyHookConfig) => AgentProvider);
   name: string;
   model: string;
   effort?: EffortLevel;
 }
 
-export const providerFor = (agent: AgentConfig, session: SafetySession): AgentProvider =>
+export const providerFor = (agent: AgentConfig, session: SafetyHookConfig): AgentProvider =>
   typeof agent.provider === "function" ? agent.provider(session) : agent.provider;
+
+/** Whether any of the given role configurations runs on the Antigravity CLI backend. */
+export const usesAntigravity = (...configs: (AgentConfig | undefined)[]): boolean =>
+  configs.some((c) => c?.name === "antigravity");
 
 export interface Agents {
   implementer: AgentConfig;

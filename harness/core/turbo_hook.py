@@ -122,6 +122,31 @@ _OUTPUT_VALUE_FLAGS = frozenset(
 _PS_SCOPED_PREFIXES = frozenset({"env", "global", "script", "local", "private"})
 _UNKNOWN_VALUES: frozenset[str | None] = frozenset({None})
 _MAX_VAR_VALUES = 16
+_AGY_HOOKS_REL = ".agents/hooks.json"
+_UNATTENDED_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "call_mcp_tool",
+        "list_resources",
+        "read_resource",
+    }
+)
+_TARGET_KEYS: tuple[str, ...] = (
+    "CommandLine",
+    "command",
+    "command_line",
+    "commandLine",
+    "Path",
+    "file_path",
+    "filePath",
+    "path",
+    "AbsolutePath",
+    "TargetFile",
+    "target_file",
+    "DirectoryPath",
+    "SearchPath",
+    "url",
+    "query",
+)
 
 
 class PolicyUnavailable(Exception):
@@ -740,14 +765,14 @@ def _extract_raw_redirect_targets(segment: str, hr: Any) -> list[str]:
     return targets
 
 
-def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> list[str]:
+def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> tuple[list[str], bool]:
     """Extract write targets missed by `hook_runtime` (mkdir, output flags, link/install/download destinations)."""
     words = _strip_redirect_words(raw_words)
     head = 0
     while head < len(words) and not words[head].startswith(("'", '"')) and _ASSIGNMENT_RE.match(words[head]):
         head += 1
     if head >= len(words):
-        return []
+        return [], False
     verb = hr._normalize_verb(_strip_shell_quotes(words[head]))
     args = list(words[head + 1 :])
 
@@ -769,7 +794,7 @@ def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> l
                 if arg.startswith("-"):
                     continue
             targets.append(arg)
-        return targets
+        return targets, True
 
     if verb in ("ln", "install"):
         is_dir = verb == "install" and any(arg in ("-d", "--directory") or (arg.startswith("-") and not arg.startswith("--") and "d" in arg[1:]) for arg in args)
@@ -790,7 +815,7 @@ def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> l
             targets.extend(positionals)
         elif len(positionals) >= 2:
             targets.append(positionals[-1])
-        return targets
+        return targets, False
 
     targets = []
     if verb in _TOOL_OUTPUT_FLAGS:
@@ -805,7 +830,7 @@ def _extract_extra_segment_write_targets(raw_words: Sequence[str], hr: Any) -> l
             targets.extend(_collect_flag_values(args, frozenset(tar_flags), case_insensitive=False))
     if verb not in _NON_WRITE_FLAG_VERBS:
         targets.extend(_collect_flag_values(args, _OUTPUT_VALUE_FLAGS, case_insensitive=True))
-    return targets
+    return targets, False
 
 
 def _match_raw_word(stripped_target: str, raw_words: Sequence[str]) -> str:
@@ -872,20 +897,20 @@ def _touches_var(raw_words: Sequence[str], lowered_name: str) -> bool:
     return assign_inv_all or any(n.lower() == lowered_name for n, _, _ in assigns)
 
 
-def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str, list[str | None], bool]]:
-    """Yield `(raw_target, expanded_candidates, expanded_from_var)` for every write target in `cmd`."""
+def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str, list[str | None], bool, bool]]:
+    """Yield `(raw_target, expanded_candidates, expanded_from_var, is_mkdir)` for every write target in `cmd`."""
     shell_text, scripts = hr._split_heredocs(cmd)
     if hr._PIPED_SCRIPT_RE.search(shell_text) and hr._INLINE_WRITE_INDICATOR_RE.search(shell_text):
         for raw in hr._iter_quoted_literals(shell_text):
-            yield raw, [raw], False
+            yield raw, [raw], False, False
     for kind, body in scripts:
         parsed = hr._python_write_targets(body) if kind == "python" else None
         if parsed is not None:
             for raw in parsed:
-                yield raw, [raw], False
+                yield raw, [raw], False, False
         elif hr._INLINE_WRITE_INDICATOR_RE.search(body):
             for raw in hr._iter_quoted_literals(body):
-                yield raw, [raw], False
+                yield raw, [raw], False, False
 
     segments = _split_shell_segments_with_ops(shell_text)
     frame_stack: list[list[Any]] = [[{}, {}, False, 0]]
@@ -970,15 +995,19 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
             effective_seg = " ".join(raw_words)
             raw_redirects = _extract_raw_redirect_targets(effective_seg, hr)
             raw_redirects_set = set(raw_redirects)
-            extra_targets = _extract_extra_segment_write_targets(raw_words, hr)
+            extra_targets, extra_is_mkdir = _extract_extra_segment_write_targets(raw_words, hr)
             hr_targets = hr._extract_segment_write_targets(effective_seg)
             single_quoted_inline = bool(hr._INLINE_SCRIPT_EXEC_RE.search(effective_seg) and _has_single_quoted_inline_script(raw_words))
             seen_raw: set[str] = set()
-            all_raw_targets: list[tuple[str, bool]] = []
-            for raw_t in (*raw_redirects, *extra_targets):
+            all_raw_targets: list[tuple[str, bool, bool]] = []
+            for raw_t in raw_redirects:
                 if raw_t not in seen_raw:
                     seen_raw.add(raw_t)
-                    all_raw_targets.append((raw_t, True))
+                    all_raw_targets.append((raw_t, True, False))
+            for raw_t in extra_targets:
+                if raw_t not in seen_raw:
+                    seen_raw.add(raw_t)
+                    all_raw_targets.append((raw_t, True, extra_is_mkdir))
             redirect_unquoted = {_strip_shell_quotes(r) for r in raw_redirects}
             for t in hr_targets:
                 if t in redirect_unquoted:
@@ -986,8 +1015,8 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                 matched = _match_raw_word(t, raw_words)
                 if matched not in seen_raw:
                     seen_raw.add(matched)
-                    all_raw_targets.append((matched, not single_quoted_inline))
-            for raw_t, expand_vars in all_raw_targets:
+                    all_raw_targets.append((matched, not single_quoted_inline, False))
+            for raw_t, expand_vars, is_mkdir in all_raw_targets:
                 if (
                     raw_t in raw_redirects_set
                     and not raw_t.startswith(("'", '"'))
@@ -996,7 +1025,7 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                 ):
                     continue
                 expanded, came_from_var = _expand_shell_word(raw_t, cur_env) if expand_vars else ([raw_t], False)
-                yield raw_t, expanded, came_from_var
+                yield raw_t, expanded, came_from_var, is_mkdir
             if prev_op != "|" and next_op not in ("|", "&"):
                 if _touches_var(raw_words, "null"):
                     null_var_touched = True
@@ -1011,18 +1040,67 @@ def _iter_resolved_shell_write_targets(cmd: str, hr: Any) -> Iterator[tuple[str,
                 frame_stack.pop()
 
 
-def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
+@dataclass(frozen=True)
+class ParsedSessionEvent:
+    """Single-parsed PreToolUse payload shared across evaluation and denial logging."""
+
+    event: Any
+    tool_input: Mapping[str, Any]
+    target: str
+
+
+def _extract_target(payload: Mapping[str, Any], tool_input: Mapping[str, Any]) -> str:
+    for source in (tool_input, payload):
+        if not isinstance(source, Mapping):
+            continue
+        for key in _TARGET_KEYS:
+            val = source.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def parse_session_event(
+    stdin_text: str,
+    *,
+    agent: str = "claude",
+    cwd: str = "",
+) -> tuple[ParsedSessionEvent | None, Decision | None]:
+    """Parse raw PreToolUse stdin JSON once into a normalized event, input mapping, and log target."""
+    from harness.core import hook_runtime as hr
+
+    stripped = stdin_text.strip()
+    if not stripped:
+        return None, _deny("TURBO.HOOK.INVALID_PAYLOAD", "Empty hook payload (fail-closed).")
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return None, _deny("AT.HOOK.INVALID_PAYLOAD", f"Malformed hook JSON payload on stdin (fail-closed): {exc}")
+    if not isinstance(payload, Mapping):
+        return None, _deny("AT.HOOK.INVALID_PAYLOAD", "Hook payload must be a JSON object (fail-closed).")
+    event, tool_input = hr.build_hook_event_from_mapping(agent, "pre-tool-use", payload, cwd=cwd)
+    return ParsedSessionEvent(event=event, tool_input=tool_input, target=_extract_target(payload, tool_input)), None
+
+
+def evaluate_session_event(
+    event_or_stdin: str | ParsedSessionEvent,
+    policy: SessionPolicy,
+    *,
+    agent: str = "claude",
+) -> Decision:
     """Decide one PreToolUse payload: returns a `PolicyDecision` that is `allow` or `deny` (never `ask`)."""
     from harness.core import hook_runtime as hr
 
-    if not stdin_text.strip():
-        return _deny("TURBO.HOOK.INVALID_PAYLOAD", "Empty hook payload (fail-closed).")
-    event, boundary = hr.parse_native_event("claude", "pre-tool-use", stdin_text, cwd=policy.worktree)
-    if boundary is not None:
-        return boundary
-    assert event is not None
-    payload = json.loads(stdin_text)
-    tool_input = hr._extract_input_mapping(payload)
+    if isinstance(event_or_stdin, ParsedSessionEvent):
+        parsed = event_or_stdin
+    else:
+        parsed, boundary = parse_session_event(event_or_stdin, agent=agent, cwd=policy.worktree)
+        if boundary is not None:
+            return boundary
+        assert parsed is not None
+
+    event = parsed.event
+    tool_input = parsed.tool_input
 
     haystack = " ".join([event.tool_name, *_strings(tool_input)]).lower()
     for ident in _workspace_identifiers_that_count_for(event.tool_name, policy.customer_workspaces):
@@ -1037,8 +1115,13 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
         cwd = _canon(event.cwd, wt) if event.cwd else wt
     except ValueError:
         return _deny("TURBO.PATH.UNRESOLVABLE", "The working directory cannot be resolved (fail-closed).")
+
+    hooks_canon = _canon(_AGY_HOOKS_REL, wt)
+    effective_protected = tuple(sorted(set((*policy.protected, hooks_canon))))
+    effective_policy_immutable = tuple(sorted(set((*policy.immutable_paths, _AGY_HOOKS_REL))))
+
     sec = hr.CompiledPolicy(
-        immutable_paths=policy.immutable_paths,
+        immutable_paths=effective_policy_immutable,
         protected_baseline_paths=policy.protected_baseline_paths,
         confirm_bash_patterns=policy.confirm_bash_patterns,
         deny_bash_patterns=policy.deny_bash_patterns,
@@ -1048,7 +1131,13 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
 
     effective_immutable = hr._merge_immutable_floor(sec.immutable_paths, policy_rel_path=sec.policy_rel_path)
 
-    def check_target(raw: str, *, writes: bool, expanded_from_var: bool = False) -> Decision | None:
+    def check_target(
+        raw: str,
+        *,
+        writes: bool,
+        expanded_from_var: bool = False,
+        is_mkdir: bool = False,
+    ) -> Decision | None:
         try:
             canon = _canon(raw, cwd)
         except ValueError:
@@ -1060,11 +1149,11 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
                 if hit is not None:
                     return _deny("AT.SECRETS.DENY_PATH", f"Access to restricted secret path '{raw}' is blocked (matched '{hit}').")
         if writes:
-            for prot in policy.protected:
-                if _is_under(canon, prot):
+            for prot in effective_protected:
+                if _is_under(canon, prot) or (_is_under(prot, canon) and not (is_mkdir and canon == wt)):
                     return _deny(
                         "TURBO.TAMPER.ENGINE",
-                        f"'{raw}' belongs to Turbo's guardrail engine, policy, hooks or evidence and cannot be modified by an agent.",
+                        f"'{raw}' belongs to or contains Turbo's guardrail engine, policy, hooks or evidence and cannot be modified by an agent.",
                     )
             if not inside:
                 return _deny("TURBO.WORKTREE.WRITE_OUTSIDE", f"Writing '{raw}' is blocked: it is outside this task's worktree.")
@@ -1115,11 +1204,11 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
                 decision = check_target(raw, writes=False)
                 if decision is not None:
                     return decision
-            for raw_target, candidates, expanded_from_var in _iter_resolved_shell_write_targets(cmd, hr):
+            for raw_target, candidates, expanded_from_var, is_mkdir in _iter_resolved_shell_write_targets(cmd, hr):
                 concrete = [cand for cand in candidates if cand is not None]
                 has_unknown = any(cand is None for cand in candidates)
                 for cand in concrete:
-                    decision = check_target(cand, writes=True, expanded_from_var=expanded_from_var)
+                    decision = check_target(cand, writes=True, expanded_from_var=expanded_from_var, is_mkdir=is_mkdir)
                     if decision is not None:
                         return decision
                 if has_unknown:
@@ -1131,26 +1220,27 @@ def evaluate_session_event(stdin_text: str, policy: SessionPolicy) -> Decision:
     decision = hr.evaluate_policy(event, sec, Path(wt))
     if decision.decision == "ask":
         return _deny("TURBO.SHELL.CONFIRM_DENIED", decision.reason + " Nobody is attached to confirm it in an unattended run.")
+    if decision.decision == "allow":
+        lowered_tool = event.tool_name.strip().lower()
+        if lowered_tool.startswith("mcp_") or lowered_tool in _UNATTENDED_MCP_TOOLS:
+            return _deny(
+                "TURBO.MCP.DISABLED",
+                f"MCP tool '{event.tool_name}' is disabled in unattended Turbo runs. Use local files, shell commands, or web search instead.",
+            )
     return decision
 
 
-def _record_denial(log: str | None, decision: Any, stdin_text: str) -> None:
+def _record_denial(log: str | None, decision: Any, parsed: ParsedSessionEvent | None) -> None:
     """Append one JSON line to the task's denial log. Best effort: recording never turns a deny into an allow."""
     if not log:
         return
     try:
-        tool = target = ""
-        try:
-            payload = json.loads(stdin_text)
-            tool = str(payload.get("tool_name", ""))
-            tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-            target = str(tool_input.get("command") or tool_input.get("file_path") or tool_input.get("path") or tool_input.get("url") or "")
-        except Exception:
-            pass
+        tool = parsed.event.tool_name if parsed is not None else ""
+        target = parsed.target if parsed is not None else ""
         entry = {
             "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z",
             "tool": tool,
-            "rule_id": decision.rule_id,
+            "rule_id": decision.rule_id or "TURBO.HOOK.DENY",
             "reason": decision.reason,
             "target": target[:300],
         }
@@ -1160,17 +1250,43 @@ def _record_denial(log: str | None, decision: Any, stdin_text: str) -> None:
         pass
 
 
-def run_hook(policy_path: str, denial_log: str | None, stdin_text: str) -> tuple[int, str, str]:
-    """Returns (exit code, stdout, stderr): 0 with no output to allow, 2 to block. Never raises."""
+def run_session_hook(
+    agent: str,
+    policy_path: str,
+    denial_log: str | None,
+    stdin_text: str,
+) -> Decision:
+    """Load the session policy, parse stdin once, evaluate all shared rules, and log denials fail-closed."""
+    parsed: ParsedSessionEvent | None = None
+    stdin_parsed = False
     try:
-        decision = evaluate_session_event(stdin_text, load_session_policy(Path(policy_path)))
+        policy = load_session_policy(Path(policy_path))
+        stdin_parsed = True
+        parsed, boundary = parse_session_event(stdin_text, agent=agent, cwd=policy.worktree)
+        if boundary is not None:
+            decision = boundary
+        else:
+            assert parsed is not None
+            decision = evaluate_session_event(parsed, policy, agent=agent)
     except PolicyUnavailable as exc:
         decision = _deny("TURBO.POLICY.UNAVAILABLE", f"Turbo's safety policy cannot be loaded ({exc}); blocking (fail-closed).")
-    except BaseException as exc:  # noqa: BLE001 - any failure while deciding must block
+    except BaseException as exc:  # noqa: BLE001
         decision = _deny("TURBO.HOOK.ERROR", f"Turbo's safety hook failed ({type(exc).__name__}: {exc}); blocking (fail-closed).")
+    if decision.decision != "allow":
+        if not stdin_parsed:
+            try:
+                parsed, _ = parse_session_event(stdin_text, agent=agent, cwd="")
+            except Exception:
+                parsed = None
+        _record_denial(denial_log, decision, parsed)
+    return decision
+
+
+def run_hook(policy_path: str, denial_log: str | None, stdin_text: str) -> tuple[int, str, str]:
+    """Returns (exit code, stdout, stderr): 0 with no output to allow, 2 to block. Never raises."""
+    decision = run_session_hook("claude", policy_path, denial_log, stdin_text)
     if decision.decision == "allow":
         return 0, "", ""
-    _record_denial(denial_log, decision, stdin_text)
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",

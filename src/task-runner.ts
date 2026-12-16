@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
-import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
+import { COMPLETION_SIGNAL, providerFor, usesAntigravity, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import {
   baselineRecord,
@@ -13,7 +13,7 @@ import {
   type GatedRun,
   type GuardrailBaseline,
 } from "./guardrail.js";
-import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
+import { openSafetySession, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
 import { withRepoLock } from "./lock.js";
 import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
@@ -217,7 +217,13 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       );
       record.guardrail_baseline = baselines.map(baselineRecord);
       const { installedSession, selfCheckCommand } = await timer.measure({ phase: "safety_hooks" }, async () => {
-        const installed = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
+        const installed = await openSafetySession({
+          repoRoot: ctx.repoRoot,
+          worktreePath: sandbox.worktreePath,
+          runDir: ctx.run.dir,
+          taskId: task.id,
+          antigravity: usesAntigravity(ctx.agents.implementer, ctx.agents.fix, ctx.agents.reviewer),
+        });
         const specPath = writeSelfCheckSpec(ctx.run.dir, task.id, {
           schema_version: 1,
           repoRoot: ctx.repoRoot,
@@ -259,6 +265,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
     } finally {
       await timer.measure({ phase: "cleanup" }, () =>
         withRepoLock(ctx.repoRoot, async () => {
+          session?.close();
           const { preservedWorktreePath } = await sandbox.close();
           if (!preservedWorktreePath) await removeWorktree(ctx.repoRoot, sandbox.worktreePath);
         }),
@@ -269,7 +276,7 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
     reason = message.startsWith("safety hooks") ? message : `agent run failed: ${message}`;
   }
 
-  if (session) record.hook_denials = readDenials(session);
+  if (session) record.hook_denials = session.readDenials();
 
   const outcome: Outcome = reason === undefined ? "handed-off" : "ready-for-human";
   record.outcome = outcome;

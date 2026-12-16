@@ -1,6 +1,6 @@
 import type { AgentProvider } from "@ai-hero/sandcastle";
 import type { Agents } from "./agents.js";
-import { stageAntigravitySession } from "./hooks.js";
+import type { SafetyHookConfig } from "./hooks.js";
 import { loadTurboModelConfig, type EffortLevel } from "./model-config.js";
 
 /** Reasoning effort levels supported by Antigravity CLI (`--effort`). */
@@ -174,8 +174,8 @@ export function antigravityCli(model: string, options: AntigravityCliOptions = {
 }
 
 /**
- * Antigravity CLI agents for Turbo (Implementer, Fix, Reviewer, Orchestrator). Each invocation stages `.agents/hooks.json`
- * (git-excluded) and a per-session `--settings` file with defense-in-depth `permissions.deny` rules.
+ * Antigravity CLI agents for Turbo (Implementer, Fix, Reviewer, Orchestrator). Provider construction is pure and
+ * reads the pre-staged `--settings` path from the active `SafetySession`.
  */
 export function antigravityAgents(options: AntigravityAgentsOptions = {}): Agents {
   const roles = loadTurboModelConfig(options.configPath).backends.agy;
@@ -189,13 +189,15 @@ export function antigravityAgents(options: AntigravityAgentsOptions = {}): Agent
   const orchestratorEffort = options.orchestratorEffort ?? roles.orchestrator.effort;
 
   const makeRole = (model: string, effort?: AntigravityEffort) => ({
-    provider: (session: Parameters<typeof stageAntigravitySession>[0]) => {
-      const staged = stageAntigravitySession(session);
+    provider: (session: SafetyHookConfig) => {
+      if (!session.antigravity) {
+        throw new Error("Antigravity safety session is not staged; open the safety session with antigravity enabled");
+      }
       return antigravityCli(model, {
         ...(effort ? { effort } : {}),
         ...(options.bin ? { bin: options.bin } : {}),
         ...(options.env ? { env: options.env } : {}),
-        settingsPath: staged.settingsPath,
+        settingsPath: session.antigravity.settingsPath,
       });
     },
     name: "antigravity",

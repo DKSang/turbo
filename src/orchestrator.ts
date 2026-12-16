@@ -1,8 +1,8 @@
 import path from "node:path";
-import { providerFor, type AgentConfig } from "./agents.js";
+import { providerFor, usesAntigravity, type AgentConfig } from "./agents.js";
 import { writeOrchestratorRecord, type OrchestratorRecord, type RunFolder } from "./evidence.js";
 import { git } from "./git.js";
-import { installSafetyHooks } from "./hooks.js";
+import { openSafetySession, type SafetySession } from "./hooks.js";
 import { withRepoLock } from "./lock.js";
 import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
 import { reapAgentProcesses } from "./process-tree.js";
@@ -127,8 +127,15 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   try {
     reply = await reapAgentProcesses(async () => {
       const sandbox = await createSandboxOnPreparedWorktree(o.repoRoot, branch, o.baseBranch);
+      let session: SafetySession | undefined;
       try {
-        const session = await installSafetyHooks({ repoRoot: o.repoRoot, worktreePath: sandbox.worktreePath, runDir: o.run.dir, taskId: "orchestrator" });
+        session = await openSafetySession({
+          repoRoot: o.repoRoot,
+          worktreePath: sandbox.worktreePath,
+          runDir: o.run.dir,
+          taskId: "orchestrator",
+          antigravity: usesAntigravity(o.agent),
+        });
         const result = await sandbox.run({
           agent: providerFor(o.agent!, session),
           prompt: orchestratorPrompt(o.ready, o.all),
@@ -138,6 +145,7 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
         });
         return result.stdout;
       } finally {
+        session?.close();
         const { preservedWorktreePath } = await withRepoLock(o.repoRoot, () => sandbox.close());
         await withRepoLock(o.repoRoot, async () => {
           await removeWorktree(o.repoRoot, preservedWorktreePath ?? sandbox.worktreePath);

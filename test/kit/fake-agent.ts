@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentProvider } from "@ai-hero/sandcastle";
 import type { Agents } from "../../src/agents.js";
-import type { SafetySession } from "../../src/hooks.js";
+import type { SafetyHookConfig } from "../../src/hooks.js";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agent-script.mjs");
 
@@ -69,7 +69,7 @@ export interface FakeInvocation {
  * A scripted agent behind Sandcastle's public AgentProvider interface (one simple command, prompt on stdin).
  * Give a function to script each invocation separately (for example: fail the first round, fix the second).
  */
-export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}, settings?: SafetySession["settings"]): AgentProvider {
+export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}, settings?: SafetyHookConfig["settings"]): AgentProvider {
   let index = 0;
   const specDir = typeof spec === "function" ? mkdtempSync(path.join(tmpdir(), "turbo-fake-spec-")) : undefined;
   return {
@@ -94,12 +94,12 @@ export function fakeAgent(spec: FakeAgentSpec | ((call: FakeInvocation) => FakeA
 }
 
 /** Like `fakeAgent`, but receives the session's safety settings the way Claude Code would, so its tool calls hit the real hook. */
-export const fakeAgentUnderHooks = (spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}) => (session: SafetySession): AgentProvider => fakeAgent(spec, session.settings);
+export const fakeAgentUnderHooks = (spec: FakeAgentSpec | ((call: FakeInvocation) => FakeAgentSpec) = {}) => (session: SafetyHookConfig): AgentProvider => fakeAgent(spec, session.settings);
 
 /** The agents of a run: the given Implementer provider plus a Reviewer (by default one that finds nothing and commits nothing). */
 export const fakeAgents = (
-  implementer: AgentProvider | ((session: SafetySession) => AgentProvider),
-  reviewer: AgentProvider | ((session: SafetySession) => AgentProvider) = fakeAgent({}),
+  implementer: AgentProvider | ((session: SafetyHookConfig) => AgentProvider),
+  reviewer: AgentProvider | ((session: SafetyHookConfig) => AgentProvider) = fakeAgent({}),
 ): Agents => ({
   implementer: { provider: implementer, name: "fake", model: "fake-model" },
   reviewer: { provider: reviewer, name: "fake-reviewer", model: "fake-reviewer-model" },

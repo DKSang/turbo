@@ -12,9 +12,11 @@ export {
 } from "./agy-adapter.js";
 export { agentsFor, defaultAgents, type AgentBackend } from "./agents.js";
 export {
-  buildAntigravitySettings,
-  cleanupAntigravityHooks,
-  stageAntigravitySession,
+  openSafetySession,
   type AntigravitySettings,
+  type HookDenial,
+  type SafetyHookConfig,
+  type SafetySession,
+  type SafetySessionOptions,
   type StagedAntigravitySession,
 } from "./hooks.js";

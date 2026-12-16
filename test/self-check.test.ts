@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
 import { changeSummaryInWorkingTree, pythonExe, runBaseline, turboRoot } from "../src/guardrail.js";
-import { installSafetyHooks } from "../src/hooks.js";
+import { openSafetySession } from "../src/hooks.js";
 import { formatSelfCheckCommand, runSelfCheck, writeSelfCheckSpec } from "../src/self-check.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
@@ -38,7 +38,7 @@ describe("read-only self-check command (ticket 09)", () => {
     try {
       const baseCommit = repo.git("rev-parse", "HEAD").trim();
       const baselines = await runBaseline(repo.root, { repoRoot: repo.root });
-      const session = await installSafetyHooks({
+      const session = await openSafetySession({
         repoRoot: repo.root,
         worktreePath: repo.root,
         runDir,

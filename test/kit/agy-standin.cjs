@@ -29,6 +29,7 @@ if (process.env.AGY_STANDIN_RECORD) {
 
 const promptText = typeof message?.message?.content === "string" ? message.message.content : "";
 const isReviewer = promptText.includes("You are the Reviewer");
+const isOrchestrator = promptText.includes("You are the Orchestrator");
 
 function runStagedPreToolHooks(call) {
   if (!hooksJson || typeof hooksJson !== "object") return { decision: "allow" };
@@ -69,7 +70,7 @@ function runStagedPreToolHooks(call) {
 }
 
 let committedFromToolCalls = false;
-if (!isReviewer && process.env.AGY_STANDIN_TOOL_CALLS) {
+if (!isReviewer && !isOrchestrator && process.env.AGY_STANDIN_TOOL_CALLS) {
   const calls = JSON.parse(process.env.AGY_STANDIN_TOOL_CALLS);
   let writes = 0;
   for (const call of calls) {
@@ -92,7 +93,9 @@ if (!isReviewer && process.env.AGY_STANDIN_TOOL_CALLS) {
   }
 }
 
-if (!isReviewer && !committedFromToolCalls && !existsSync("greeting.txt")) {
+if (!isReviewer && !isOrchestrator && process.env.AGY_STANDIN_LEAVE_DIRTY) {
+  writeFileSync("dirty.txt", "uncommitted work\n", "utf8");
+} else if (!isReviewer && !isOrchestrator && !committedFromToolCalls && !existsSync("greeting.txt")) {
   writeFileSync("greeting.txt", "hello\n", "utf8");
   const git = (...a) => execFileSync("git", ["-c", "user.name=agy-standin", "-c", "user.email=agy@example.invalid", ...a], { stdio: "ignore" });
   git("add", "-A");
@@ -101,7 +104,7 @@ if (!isReviewer && !committedFromToolCalls && !existsSync("greeting.txt")) {
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const reviewBlock = isReviewer ? '\n<review-findings>{"findings":[]}</review-findings>\n' : "";
-const fullResponse = `done${reviewBlock}<promise>COMPLETE</promise>\n`;
+const fullResponse = isOrchestrator && process.env.AGY_STANDIN_PLAN ? process.env.AGY_STANDIN_PLAN : `done${reviewBlock}<promise>COMPLETE</promise>\n`;
 
 out({
   event: "init",
