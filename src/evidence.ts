@@ -149,6 +149,10 @@ export interface OrchestratorRecord {
   agent?: { name: string; model: string; effort?: EffortLevel };
   started_at: string;
   finished_at: string;
+  /** Wall-clock duration of the Orchestrator invocation in milliseconds. Absent when no Orchestrator agent ran. */
+  duration_ms?: number;
+  /** Token usage, turns and cost reported by the Orchestrator iteration. Absent when no Orchestrator agent ran. */
+  usage?: IterationUsage;
   tasks: string[];
   /** The validated plan: batches run one after another, the tasks of one batch in parallel. */
   plan?: { batches: { tasks: string[]; reason?: string }[] };

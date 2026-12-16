@@ -1,11 +1,11 @@
 import path from "node:path";
-import { providerFor, usesAntigravity, type AgentConfig } from "./agents.js";
+import type { Agents } from "./agents.js";
 import { writeOrchestratorRecord, type OrchestratorRecord, type RunFolder } from "./evidence.js";
-import { openSafetySession, type SafetySession } from "./hooks.js";
-import type { WorktreeLeaseManager } from "./worktree.js";
-import { reapAgentProcesses } from "./process-tree.js";
+import { resolveRoleAgent, runIteration } from "./iteration.js";
+import { orchestratorPrompt } from "./prompts.js";
 import { PreflightError } from "./target-repo.js";
 import { resolveBlockers, type Task } from "./task-source.js";
+import type { WorktreeLeaseManager } from "./worktree.js";
 
 export interface Plan {
   /** Run one after another; the tasks of one batch run in parallel. */
@@ -13,36 +13,6 @@ export interface Plan {
 }
 
 class PlanError extends PreflightError {}
-
-function orchestratorPrompt(ready: Task[], all: Task[]): string {
-  const blocks = ready.map((t) => {
-    const blockers = resolveBlockers(t, all).map((b) => `${b.id} (status: ${b.status ?? "none"})`);
-    return [
-      `===== TASK ${t.id} =====`,
-      `Title: ${t.title}`,
-      `Blocked by: ${t.blockedBy.length === 0 ? "nothing" : t.blockedBy.join(", ")}${blockers.length ? ` -> ${blockers.join(", ")}` : ""}`,
-      "",
-      t.text,
-      `===== END TASK ${t.id} =====`,
-    ].join("\n");
-  });
-  return [
-    "You are the Orchestrator. Several tasks are ready to be built in this repository, each by a separate coding agent in its own git worktree and branch. Decide which of them may run at the same time and which must wait.",
-    "",
-    "Rules:",
-    "- You are read-only. Look at this repository as much as you need (code, docs, deployment configuration), but do not change anything, commit, push, or open a pull request.",
-    "- Order the tasks in batches. The tasks of one batch run in parallel, and a batch starts only after the previous one has finished.",
-    "- Respect every `Blocked by:` line: a task goes in a later batch than the ready task it is blocked by.",
-    "- Judge shared resources yourself. Two tasks that deploy to or change the same Fabric Lab workspace would overwrite each other: put them in different batches, unless you judge that they cannot conflict. Tasks that edit the same files are likely to conflict too.",
-    "- Every task listed below must appear in exactly one batch. Use the task ids exactly as written.",
-    "- When tasks are independent, put them all in one batch: parallel runs finish sooner.",
-    "",
-    "Finish with your plan as JSON inside <plan> tags, exactly in this shape, and nothing else inside the tags:",
-    '<plan>{"batches":[{"tasks":["<task id>","<task id>"],"reason":"why these can run together"},{"tasks":["<task id>"],"reason":"why this has to wait"}]}</plan>',
-    "",
-    ...blocks,
-  ].join("\n");
-}
 
 function parsePlan(reply: string, ready: Task[], all: Task[]): Plan {
   const blocks = [...reply.matchAll(/<plan>([\s\S]*?)<\/plan>/g)];
@@ -84,7 +54,7 @@ function parsePlan(reply: string, ready: Task[], all: Task[]): Plan {
 }
 
 export interface OrchestrateOptions {
-  agent: AgentConfig | undefined;
+  agents: Agents;
   ready: Task[];
   all: Task[];
   repoRoot: string;
@@ -96,11 +66,12 @@ export interface OrchestrateOptions {
 
 /**
  * Ask the Orchestrator which ready tasks may run in parallel. The Orchestrator runs read-only in a throwaway worktree
- * (its branch is deleted afterwards) under the same safety hooks as every agent. One ready task needs no decision.
- * Writes the record (the plan, or why there is none) and returns it with the validated plan; throws PlanError when
- * there is no usable plan.
+ * (its branch is deleted afterwards) under the same safety hooks and Iteration runner as every agent. One ready task
+ * needs no decision. Writes the record (the plan, usage, duration, or why there is none) and returns it with the
+ * validated plan; throws PlanError when there is no usable plan.
  */
 export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; record: OrchestratorRecord }> {
+  const startedAt = performance.now();
   const started_at = new Date().toISOString();
   const record: OrchestratorRecord = { schema_version: 1, run_id: o.run.id, started_at, finished_at: "", tasks: o.ready.map((t) => t.id), held_back: [] };
   const finish = (): OrchestratorRecord => ({ ...record, finished_at: new Date().toISOString() });
@@ -111,9 +82,10 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
     writeOrchestratorRecord(o.run, done);
     return { plan, record: done };
   }
-  if (!o.agent) throw new PlanError("Several tasks are ready but no Orchestrator agent is configured");
+  const agent = resolveRoleAgent(o.agents, "orchestrator");
+  if (!agent) throw new PlanError("Several tasks are ready but no Orchestrator agent is configured");
 
-  record.agent = { name: o.agent.name, model: o.agent.model, ...(o.agent.effort ? { effort: o.agent.effort } : {}) };
+  record.agent = { name: agent.name, model: agent.model, ...(agent.effort ? { effort: agent.effort } : {}) };
   const failed = (message: string, extra: Partial<OrchestratorRecord> = {}): never => {
     writeOrchestratorRecord(o.run, { ...finish(), ...extra, error: message });
     throw new PlanError(message);
@@ -122,42 +94,41 @@ export async function orchestrate(o: OrchestrateOptions): Promise<{ plan: Plan; 
   const branch = `turbo-orchestrator/${o.run.id}`;
   const logFile = path.join(o.run.dir, "orchestrator", "orchestrator.log");
   record.log_file = logFile;
-  let reply: string;
+  let iteration: Awaited<ReturnType<typeof runIteration>>;
   try {
-    reply = await reapAgentProcesses(async () => {
-      const lease = await o.worktrees.acquire({ branch, baseBranch: o.baseBranch, deleteBranchOnRelease: true });
-      let session: SafetySession | undefined;
-      try {
-        session = await openSafetySession({
-          repoRoot: o.repoRoot,
-          worktreePath: lease.worktreePath,
-          runDir: o.run.dir,
-          taskId: "orchestrator",
-          antigravity: usesAntigravity(o.agent),
-        });
-        const result = await lease.sandbox.run({
-          agent: providerFor(o.agent!, session),
-          prompt: orchestratorPrompt(o.ready, o.all),
-          maxIterations: 1,
-          idleTimeoutSeconds: o.idleTimeoutSeconds,
-          logging: { type: "file", path: logFile },
-        });
-        return result.stdout;
-      } finally {
-        session?.close();
-        await lease.release();
-      }
+    iteration = await runIteration({
+      role: "orchestrator",
+      agents: o.agents,
+      environment: {
+        kind: "managed",
+        worktrees: o.worktrees,
+        repoRoot: o.repoRoot,
+        runDir: o.run.dir,
+        taskId: "orchestrator",
+        branch,
+        baseBranch: o.baseBranch,
+        deleteBranchOnRelease: true,
+      },
+      repoContext: { branch, baseBranch: o.baseBranch },
+      prompt: (repoContext) => orchestratorPrompt(o.ready, o.all, repoContext),
+      logFile,
+      idleTimeoutSeconds: o.idleTimeoutSeconds,
     });
   } catch (e) {
-    return failed(`Orchestrator failed: ${(e as Error).message.split(/\r?\n/)[0]}`);
+    return failed(`Orchestrator failed: ${(e as Error).message.split(/\r?\n/)[0]}`, {
+      duration_ms: Math.round(performance.now() - startedAt),
+    });
   }
 
+  record.usage = iteration.usage;
+  record.duration_ms = iteration.durationMs;
+
   try {
-    const plan = parsePlan(reply, o.ready, o.all);
-    const done = { ...finish(), reply, plan };
+    const plan = parsePlan(iteration.stdout, o.ready, o.all);
+    const done = { ...finish(), reply: iteration.stdout, plan };
     writeOrchestratorRecord(o.run, done);
     return { plan, record: done };
   } catch (e) {
-    return failed((e as Error).message, { reply });
+    return failed((e as Error).message, { reply: iteration.stdout });
   }
 }

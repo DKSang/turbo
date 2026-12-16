@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Sandbox } from "@ai-hero/sandcastle";
-import { COMPLETION_SIGNAL, providerFor, usesAntigravity, type Agents } from "./agents.js";
+import { COMPLETION_SIGNAL, usesAntigravity, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import {
   baselineRecord,
@@ -12,11 +12,10 @@ import {
 } from "./guardrail.js";
 import { openSafetySession, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
+import { runIteration } from "./iteration.js";
 import type { WorktreeLeaseManager } from "./worktree.js";
 import { createPhaseTimer, type PhaseTimer } from "./timing.js";
-import { tapUsage } from "./usage.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
-import { buildRepoContextSnapshot } from "./repo-context.js";
 import { openReviewItems, parseReview } from "./review.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
@@ -74,53 +73,55 @@ interface Build {
 async function iterate(
   b: Build,
   role: Role,
-  promptSource: string | (() => Promise<string>),
-  fixRound?: number,
+  prompt: (repoContext: string | undefined) => string,
+  options: { fixRound?: number; includeDiff?: boolean } = {},
 ): Promise<{ problem?: string; commits: number; stdout: string; logFile: string }> {
-  const agent = fixRound && role === "implementer" ? (b.ctx.agents.fix ?? b.ctx.agents.implementer) : b.ctx.agents[role];
+  const { fixRound, includeDiff } = options;
   const logFile = path.join(b.ctx.run.dir, `${fileSafe(b.task.id)}.${role}${fixRound ? `.fix-${fixRound}` : ""}.log`);
-  return b.timer.measure({ phase: "iteration", role, ...(fixRound ? { fix_round: fixRound } : {}) }, async () => {
-    const prompt = typeof promptSource === "function" ? await promptSource() : promptSource;
-    const tap = tapUsage(providerFor(agent, b.session));
-    const result = await b.sandbox.run({
-      agent: tap.provider,
-      prompt,
-      maxIterations: 1,
-      completionSignal: COMPLETION_SIGNAL,
-      idleTimeoutSeconds: b.ctx.idleTimeoutSeconds,
-      logging: { type: "file", path: logFile },
-    });
-    b.record.iterations.push({
-      role,
-      ...(fixRound ? { fix_round: fixRound } : {}),
-      agent: agent.name,
-      model: agent.model,
-      ...(agent.effort ? { effort: agent.effort } : {}),
-      completion_signal: result.completionSignal !== undefined,
-      commits: result.commits.map((c) => c.sha),
-      log_file: logFile,
-      usage: tap.usage(),
-    });
-    const dirty = (await b.sandbox.exec("git status --porcelain")).stdout.trim();
-    const who = `the ${role === "implementer" ? "Implementer" : "Reviewer"}${fixRound ? ` in fix round ${fixRound}` : ""}`;
-    const base = { commits: result.commits.length, stdout: result.stdout, logFile };
-    if (result.completionSignal === undefined) return { ...base, problem: `${who} ended without the completion signal` };
-    if (dirty) return { ...base, problem: `${who} left uncommitted changes` };
-    return base;
+  const out = await runIteration({
+    role,
+    ...(fixRound ? { fixRound } : {}),
+    agents: b.ctx.agents,
+    environment: { kind: "shared", sandbox: b.sandbox, session: b.session },
+    repoContext: {
+      branch: b.record.branch,
+      baseBranch: b.ctx.baseBranch,
+      ...(b.baseCommit ? { baseCommit: b.baseCommit } : {}),
+      ...(includeDiff ? { includeDiff: true } : {}),
+    },
+    prompt,
+    logFile,
+    idleTimeoutSeconds: b.ctx.idleTimeoutSeconds,
+    completionSignal: COMPLETION_SIGNAL,
+    checkDirty: true,
+    timer: b.timer,
   });
+  b.record.iterations.push({
+    role,
+    ...(fixRound ? { fix_round: fixRound } : {}),
+    agent: out.agent.name,
+    model: out.agent.model,
+    ...(out.agent.effort ? { effort: out.agent.effort } : {}),
+    completion_signal: out.completionSignal,
+    commits: out.commits,
+    log_file: out.logFile,
+    usage: out.usage,
+  });
+  return {
+    ...(out.problem ? { problem: out.problem } : {}),
+    commits: out.commits.length,
+    stdout: out.stdout,
+    logFile: out.logFile,
+  };
 }
 
 async function review(b: Build): Promise<{ problem?: string; commits: number }> {
-  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", async () => {
-    const repoContext = await buildRepoContextSnapshot({
-      worktreePath: b.sandbox.worktreePath,
-      branch: b.record.branch,
-      baseBranch: b.ctx.baseBranch,
-      baseCommit: b.baseCommit,
-      includeDiff: true,
-    });
-    return reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand, repoContext);
-  });
+  const { stdout, logFile, ...outcome } = await iterate(
+    b,
+    "reviewer",
+    (repoContext) => reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand, repoContext),
+    { includeDiff: true },
+  );
   b.record.review = parseReview(stdout);
   b.record.open_items.push(
     ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
@@ -129,8 +130,12 @@ async function review(b: Build): Promise<{ problem?: string; commits: number }> 
   return outcome;
 }
 
-async function implement(b: Build, promptSource: string | (() => Promise<string>), fixRound?: number): Promise<{ problem?: string; commits: number }> {
-  const { problem, commits } = await iterate(b, "implementer", promptSource, fixRound);
+async function implement(
+  b: Build,
+  prompt: (repoContext: string | undefined) => string,
+  options?: { fixRound?: number; includeDiff?: boolean },
+): Promise<{ problem?: string; commits: number }> {
+  const { problem, commits } = await iterate(b, "implementer", prompt, options);
   return { problem, commits };
 }
 
@@ -150,17 +155,8 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
     const round = ++b.record.fix_rounds;
     const { problem } = await implement(
       b,
-      async () => {
-        const fixContext = await buildRepoContextSnapshot({
-          worktreePath: b.sandbox.worktreePath,
-          branch: b.record.branch,
-          baseBranch: b.ctx.baseBranch,
-          baseCommit: b.baseCommit,
-          includeDiff: true,
-        });
-        return fixPrompt(b.task, outcome.results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext);
-      },
-      round,
+      (fixContext) => fixPrompt(b.task, outcome.results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext),
+      { fixRound: round, includeDiff: true },
     );
     if (problem) return problem;
     outcome = await gate("fix");
@@ -233,15 +229,9 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       });
       session = installedSession;
       const build: Build = { task, ctx, sandbox, session, record, gate, baselines, baseCommit, selfCheckCommand, timer };
-      const { problem, commits } = await implement(build, async () => {
-        const implementerContext = await buildRepoContextSnapshot({
-          worktreePath: sandbox.worktreePath,
-          branch,
-          baseBranch: ctx.baseBranch,
-          baseCommit,
-        });
-        return implementerPrompt(task, selfCheckCommand, implementerContext);
-      });
+      const { problem, commits } = await implement(build, (implementerContext) =>
+        implementerPrompt(task, selfCheckCommand, implementerContext),
+      );
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");

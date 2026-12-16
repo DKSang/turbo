@@ -3,7 +3,6 @@ import { defaultAgents, type Agents } from "./agents.js";
 import { createRunFolder, writeOrchestratorRecord, writeTurboRunRecord, type RunFolder } from "./evidence.js";
 import { git } from "./git.js";
 import { orchestrate } from "./orchestrator.js";
-import { reapAgentProcesses } from "./process-tree.js";
 import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "./target-repo.js";
 import { describeStale, findStale, removeRunLock, writeRunLock, type StaleTask } from "./stale.js";
 import { runTask, taskBranch, type TaskResult } from "./task-runner.js";
@@ -118,7 +117,7 @@ async function runPlanned(
   const agents = options.agents ?? defaultAgents();
   const idleTimeoutSeconds = options.idleTimeoutSeconds ?? 900;
   const { plan, record: planRecord } = await orchestrate({
-    agent: agents.orchestrator,
+    agents,
     ready,
     all: tasks,
     repoRoot: target.root,
@@ -145,7 +144,7 @@ async function runPlanned(
     const settled = await Promise.allSettled(
       starting.map(({ task, baseBranch }) => {
         const ctx = { repoRoot: target.root, baseBranch, run, agents, idleTimeoutSeconds, worktrees };
-        return reapAgentProcesses(() => runTask(task, ctx));
+        return runTask(task, ctx);
       }),
     );
     settled.forEach((s, i) => {
