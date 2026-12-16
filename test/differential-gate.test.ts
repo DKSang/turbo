@@ -2,25 +2,24 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { defaultBaselineCacheDir } from "../src/baseline-cache.js";
-import {
-  baseRulesOnceGate,
-  cachedBaselineGate,
-  changedFilesBetween,
-  changedFilesGate,
-  fullGate,
-  gateAgainstBaseline,
-  runGuardrails,
-  runGuardrailsOnce,
-  type Gate,
-  type GatedRun,
-} from "../src/guardrail.js";
-import { runSelfCheck, writeSelfCheckSpec } from "../src/self-check.js";
+import { createGuardrailGate, defaultBaselineCacheDir, runSelfCheck, type Gate, type GatedRun } from "../src/guardrail.js";
 import { buildGateFixture, expectSameNewFindings, newFindingKeys, type GateFixture } from "./kit/gate-fixture.js";
 
 const NOQA_MESSAGE = "Blanket `# noqa` without a specific rule code is forbidden.";
 const BROKEN_LINK_MESSAGE = "Broken relative Markdown link target 'target.md' (resolved path does not exist).";
 const NOQA_RULE = "L2.ESC.BLANKET_SUPPRESSION";
+
+const fullGate: Gate = async ({ repoRoot, base, head }) => {
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { cache: false, separateLayers: true });
+  return (await gate.evaluate(head.worktree, { baselines, diffAware: false, separateLayers: true })).results;
+};
+
+const cachedBaselineGate: Gate = async ({ repoRoot, base, head }) => {
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { baseCommit: base.commit, cache: true });
+  return (await gate.evaluate(head.worktree, { baselines, diffAware: false })).results;
+};
 
 const coldCachedBaselineGate: Gate = async (input) => {
   rmSync(defaultBaselineCacheDir(input.repoRoot), { recursive: true, force: true });
@@ -42,21 +41,30 @@ const readdirSyncSafe = (dir: string): string[] => {
   }
 };
 
-const baseRulesOnceChangedFilesGate: Gate = async ({ repoRoot, base, head }) => {
-  const ran_at = new Date().toISOString();
-  const baselines = (await runGuardrailsOnce(base.worktree, { repoRoot })).map((result) => ({ result, ran_at }));
-  const files = await changedFilesBetween(repoRoot, base.commit, head.commit);
-  return gateAgainstBaseline(await runGuardrailsOnce(head.worktree, { repoRoot, files }), baselines);
+const changedFilesGate: Gate = async ({ repoRoot, base, head }) => {
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { cache: false, separateLayers: true });
+  return (await gate.evaluate(head.worktree, { baselines, baseCommit: base.commit, diffAware: true, separateLayers: true })).results;
+};
+
+const baseRulesOnceGate: Gate = async ({ repoRoot, base, head }) => {
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { cache: false });
+  return (await gate.evaluate(head.worktree, { baselines, diffAware: false })).results;
+};
+
+const turboBuildLoopGate: Gate = async ({ repoRoot, base, head }) => {
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { baseCommit: base.commit, cache: true });
+  return (await gate.evaluate(head.worktree, { baselines, baseCommit: base.commit, diffAware: true })).results;
 };
 
 const selfCheckGate: Gate = async ({ repoRoot, base, head }) => {
-  const ran_at = new Date().toISOString();
-  const baselines = (await runGuardrailsOnce(base.worktree, { repoRoot })).map((result) => ({ result, ran_at }));
+  const gate = createGuardrailGate({ repoRoot });
+  const { baselines } = await gate.prepareBaseline(base.worktree, { cache: false });
   const runDir = mkdtempSync(path.join(tmpdir(), "turbo-self-check-diff-"));
   try {
-    const specPath = writeSelfCheckSpec(runDir, "diff/01-check", {
-      schema_version: 1,
-      repoRoot,
+    const { specPath } = gate.stageSelfCheck(runDir, "diff/01-check", {
       worktreePath: head.worktree,
       baseCommit: base.commit,
       baselines,
@@ -73,7 +81,7 @@ const gatesUnderTest: [string, Gate][] = [
   ["the cached-baseline gate (warm cache)", warmCachedBaselineGate],
   ["the changed-files gate", changedFilesGate],
   ["the base-rules-once gate", baseRulesOnceGate],
-  ["the base-rules-once + changed-files gate", baseRulesOnceChangedFilesGate],
+  ["the Turbo build-loop gate (cached baseline + single-pass + diff-aware)", turboBuildLoopGate],
   ["the read-only self-check command", selfCheckGate],
 ];
 
@@ -89,7 +97,7 @@ const inventOneFinding = (runs: GatedRun[]): GatedRun[] => {
 };
 
 const findingPaths = async (worktree: string, repoRoot: string): Promise<string[]> =>
-  (await runGuardrails(worktree, { repoRoot })).flatMap((r) => r.findings.map((f) => f.path ?? "")).sort();
+  (await createGuardrailGate({ repoRoot }).evaluate(worktree, { diffAware: false })).results.flatMap((r) => r.findings.map((f) => f.path ?? "")).sort();
 
 describe("differential test: a candidate gate finds the same new findings as the full gate", () => {
   let fixture: GateFixture;

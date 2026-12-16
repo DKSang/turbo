@@ -4,9 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
-import { changeSummaryInWorkingTree, pythonExe, runBaseline, turboRoot } from "../src/guardrail.js";
+import { createGuardrailGate, pythonExe, runSelfCheck, turboRoot } from "../src/guardrail.js";
 import { installSafetyHooks } from "../src/hooks.js";
-import { formatSelfCheckCommand, runSelfCheck, writeSelfCheckSpec } from "../src/self-check.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgent, fakeAgents } from "./kit/fake-agent.js";
 import { buildTargetRepo, type TaskFixture } from "./kit/target-repo.js";
@@ -37,22 +36,20 @@ describe("read-only self-check command (ticket 09)", () => {
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-self-check-run-")));
     try {
       const baseCommit = repo.git("rev-parse", "HEAD").trim();
-      const baselines = await runBaseline(repo.root, { repoRoot: repo.root });
+      const gate = createGuardrailGate({ repoRoot: repo.root });
+      const { baselines } = await gate.prepareBaseline(repo.root, { cache: false });
       const session = await installSafetyHooks({
         repoRoot: repo.root,
         worktreePath: repo.root,
         runDir,
         taskId: "greet/01-add-greeting",
       });
-      const specPath = writeSelfCheckSpec(runDir, "greet/01-add-greeting", {
-        schema_version: 1,
-        repoRoot: repo.root,
+      const { specPath, command: cmd } = gate.stageSelfCheck(runDir, "greet/01-add-greeting", {
         worktreePath: repo.root,
         baseCommit,
         baselines,
       });
       const specBefore = readFileSync(specPath, "utf8");
-      const cmd = formatSelfCheckCommand(specPath);
 
       const claudeAllow = invokePythonHook("harness/core/turbo_hook.py", session.policyPath, {
         hook_event_name: "PreToolUse",
@@ -166,14 +163,13 @@ describe("read-only self-check command (ticket 09)", () => {
     expect(validateOut).toContain("OK");
   });
 
-  it("writes compact self-check specs keeping only unwaived baseline error keys and classifies added vs modified vs deleted files", async () => {
+  it("writes compact self-check specs keeping only unwaived baseline error keys and evaluates added-then-edited working-tree files", async () => {
     const repo = buildTargetRepo([ready]);
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-compact-spec-")));
     try {
       const baseCommit = repo.git("rev-parse", "HEAD").trim();
-      const specPath = writeSelfCheckSpec(runDir, "greet/01-add-greeting", {
-        schema_version: 1,
-        repoRoot: repo.root,
+      const gate = createGuardrailGate({ repoRoot: repo.root });
+      const { specPath } = gate.stageSelfCheck(runDir, "greet/01-add-greeting", {
         worktreePath: repo.root,
         baseCommit,
         baselines: [
@@ -201,8 +197,8 @@ describe("read-only self-check command (ticket 09)", () => {
       repo.git("add", "new-doc.md");
       repo.git("commit", "-q", "-m", "add new doc");
       writeFileSync(path.join(repo.root, "new-doc.md"), "# New edited\n", "utf8");
-      const addedOnly = await changeSummaryInWorkingTree(repo.root, baseCommit);
-      expect(addedOnly).toEqual({ files: ["new-doc.md"], modifiedExisting: [], deleted: [] });
+      const cleanOutcome = await runSelfCheck(specPath, { out: () => {} });
+      expect(cleanOutcome.exitCode).toBe(0);
     } finally {
       rmSync(runDir, { recursive: true, force: true });
     }

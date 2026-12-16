@@ -19,6 +19,7 @@ from harness.core.config import (
     DEFAULT_CONFIG_FILENAMES,
     ConfigError,
     compile_policy_json,
+    compute_layers_policy_hash,
     load_config,
 )
 from harness.core.runner import HarnessRunnerError, run_checks, run_layers
@@ -406,6 +407,7 @@ def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
         "status": "pass" if exit_code == 0 else "fail",
         "exit_code": exit_code,
         "duration_ms": total_ms,
+        "policy_hash": compute_layers_policy_hash(layer_configs),
         "layers": [
             {"layer": name, **res.to_dict()}
             for name, res in results.items()
@@ -413,6 +415,54 @@ def _run_check_layers_command(args: argparse.Namespace, repo_root: Path) -> int:
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return exit_code
+
+
+def _configure_policy_hash_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Explicit path to Turbo guardrail configuration.",
+    )
+    parser.add_argument(
+        "--config-root",
+        default=None,
+        metavar="DIR",
+        help="Directory the Turbo configuration's own files resolve against.",
+    )
+    parser.add_argument(
+        "--repo-config",
+        default=None,
+        metavar="PATH",
+        help="Optional target repo guardrail configuration path.",
+    )
+    parser.add_argument(
+        "--today",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Override the UTC calendar date included when active exceptions exist.",
+    )
+
+
+def _run_policy_hash_command(args: argparse.Namespace, repo_root: Path) -> int:
+    turbo_config = Path(args.config) if args.config else None
+    turbo_config_root = Path(args.config_root) if args.config_root else None
+    repo_config = Path(args.repo_config) if args.repo_config else None
+
+    layer_configs = load_two_layer_configs(
+        repo_root,
+        turbo_config_path=turbo_config,
+        turbo_config_root=turbo_config_root,
+        repo_config_path=repo_config,
+    )
+    policy_hash = compute_layers_policy_hash(layer_configs, today=args.today)
+    payload = {
+        "schema_version": 1,
+        "policy_hash": policy_hash,
+        "layers": [name for name, _ in layer_configs],
+        "has_exceptions": any(bool(cfg.exceptions) for _, cfg in layer_configs),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _make_uninstalled_handler(cmd_name: str, candidates: tuple[str, ...]):
@@ -465,6 +515,13 @@ def build_parser(
     )
     _configure_check_parser(check_layers_parser)
     check_layers_parser.set_defaults(_handler=_run_check_layers_command)
+
+    policy_hash_parser = subparsers.add_parser(
+        "policy-hash",
+        help="Compute the canonical SHA-256 of the resolved effective guardrail policy.",
+    )
+    _configure_policy_hash_parser(policy_hash_parser)
+    policy_hash_parser.set_defaults(_handler=_run_policy_hash_command)
 
     for cmd_name, (default_help, candidates) in specs.items():
         if cmd_name == invoked_command:

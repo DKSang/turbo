@@ -1,5 +1,5 @@
 import { agentsFor, type AgentBackend } from "./agents.js";
-import { runSelfCheck } from "./self-check.js";
+import { runSelfCheck } from "./guardrail.js";
 import { runTurbo, type TurboOptions } from "./turbo.js";
 
 const USAGE =

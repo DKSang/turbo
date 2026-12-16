@@ -170,5 +170,149 @@ class TestRepoCannotSwitchOffATurboLayer(TwoLayerFixture):
         self.assertEqual(code, 0, err)
 
 
+def _policy_hash(*extra: str) -> tuple[int, dict | None, str]:
+    proc = subprocess.run(
+        [sys.executable, str(CLI), "policy-hash", *extra],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        data = None
+    return proc.returncode, data, proc.stderr
+
+
+class TestPolicyHashCommand(TwoLayerFixture):
+    def _hash(
+        self,
+        *,
+        turbo_config: Path = TURBO_LAYER,
+        turbo_root: Path = ENGINE_ROOT,
+        repo_config: Path | None = None,
+        today: str | None = None,
+    ) -> dict:
+        args = ["--config", str(turbo_config), "--config-root", str(turbo_root)]
+        if repo_config is not None:
+            args += ["--repo-config", str(repo_config)]
+        if today is not None:
+            args += ["--today", today]
+        code, data, err = _policy_hash(*args)
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(data)
+        assert data is not None
+        self.assertRegex(data["policy_hash"], r"^[0-9a-f]{64}$")
+        return data
+
+    def test_deterministic_and_invalidates_on_turbo_repo_profile_exceptions_and_date(self) -> None:
+        turbo_only_a = self._hash(today="2026-12-15")
+        turbo_only_b = self._hash(today="2026-12-16")
+        self.assertEqual(turbo_only_a["policy_hash"], turbo_only_b["policy_hash"])
+        self.assertEqual(turbo_only_a["layers"], ["turbo"])
+        self.assertFalse(turbo_only_a["has_exceptions"])
+
+        _write(self.config, "profiles/custom.yaml", "schema_version: 1\nlayer1_arch:\n  banned_patterns: []\n")
+        cfg = self.repo_config("extends:\n  - builtin:base\n  - profiles/custom.yaml\n" + BAN_FOO)
+        with_repo = self._hash(repo_config=cfg, today="2026-12-15")
+        self.assertEqual(with_repo["layers"], ["turbo", "repo"])
+        self.assertNotEqual(with_repo["policy_hash"], turbo_only_a["policy_hash"])
+
+        _write(
+            self.config,
+            "profiles/custom.yaml",
+            "schema_version: 1\nlayer1_arch:\n  banned_patterns:\n    - id: REPO.BAN.EXT\n      paths: ['**/*.py']\n      regex: 'EXT'\n      fix_hint: 'no'\n",
+        )
+        after_profile_edit = self._hash(repo_config=cfg, today="2026-12-15")
+        self.assertNotEqual(after_profile_edit["policy_hash"], with_repo["policy_hash"])
+
+        cfg_custom_exc = self.repo_config("layer4_prose:\n  exceptions_file: custom/exc.yaml\n")
+        _write(self.config, "custom/exc.yaml", WAIVER.format(rule_id="L2.ESC.BLANKET_SUPPRESSION"))
+        with_exc_day1 = self._hash(repo_config=cfg_custom_exc, today="2026-12-15")
+        self.assertTrue(with_exc_day1["has_exceptions"])
+
+        _write(self.config, "custom/exc.yaml", WAIVER.format(rule_id="REPO.BAN.FOO"))
+        with_exc_changed = self._hash(repo_config=cfg_custom_exc, today="2026-12-15")
+        self.assertNotEqual(with_exc_changed["policy_hash"], with_exc_day1["policy_hash"])
+
+        with_exc_day2 = self._hash(repo_config=cfg_custom_exc, today="2026-12-16")
+        self.assertNotEqual(with_exc_day2["policy_hash"], with_exc_changed["policy_hash"])
+
+        custom_turbo_dir = Path(self._tmp.name) / "custom-turbo"
+        _write(
+            custom_turbo_dir,
+            "guardrail/turbo-layer.yaml",
+            "schema_version: 1\nproject:\n  name: turbo-a\nextends:\n  - builtin:base\n",
+        )
+        turbo_a = self._hash(
+            turbo_config=custom_turbo_dir / "guardrail" / "turbo-layer.yaml",
+            turbo_root=custom_turbo_dir,
+        )
+        _write(
+            custom_turbo_dir,
+            "guardrail/turbo-layer.yaml",
+            "schema_version: 1\nproject:\n  name: turbo-b\nextends:\n  - builtin:base\n",
+        )
+        turbo_b = self._hash(
+            turbo_config=custom_turbo_dir / "guardrail" / "turbo-layer.yaml",
+            turbo_root=custom_turbo_dir,
+        )
+        self.assertNotEqual(turbo_a["policy_hash"], turbo_b["policy_hash"])
+
+    def test_rejects_invalid_repo_config_and_invalid_today(self) -> None:
+        bad_cfg = self.repo_config(exceptions=WAIVER.format(rule_id='"*"'))
+        code, data, err = _policy_hash(
+            "--config",
+            str(TURBO_LAYER),
+            "--config-root",
+            str(ENGINE_ROOT),
+            "--repo-config",
+            str(bad_cfg),
+        )
+        self.assertEqual(code, 2)
+        self.assertIsNone(data)
+        self.assertIn("wholesale", err)
+
+        bad_date_code, bad_date_data, bad_date_err = _policy_hash(
+            "--config",
+            str(TURBO_LAYER),
+            "--config-root",
+            str(ENGINE_ROOT),
+            "--today",
+            "not-a-date",
+        )
+        self.assertEqual(bad_date_code, 2)
+        self.assertIsNone(bad_date_data)
+        self.assertIn("today", bad_date_err.lower())
+
+    def test_check_layers_emits_same_policy_hash(self) -> None:
+        cfg = self.repo_config(BAN_FOO)
+        expected = self._hash(repo_config=cfg)["policy_hash"]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(CLI),
+                "--repo-root",
+                str(self.worktree),
+                "check-layers",
+                "--fast",
+                "--format",
+                "json",
+                "--config",
+                str(TURBO_LAYER),
+                "--config-root",
+                str(ENGINE_ROOT),
+                "--repo-config",
+                str(cfg),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["policy_hash"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

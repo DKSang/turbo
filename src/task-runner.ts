@@ -5,13 +5,10 @@ import { COMPLETION_SIGNAL, providerFor, type Agents } from "./agents.js";
 import { fileSafe, handoffSummary, writeTaskRecord, type GateStage, type Outcome, type Role, type RunFolder, type TaskRunRecord } from "./evidence.js";
 import {
   baselineRecord,
-  changeSummaryBetween,
-  gateAgainstBaseline,
-  guardrailsPassed,
-  runCachedBaseline,
-  runGuardrailsOnce,
+  createGuardrailGate,
   type GatedRun,
   type GuardrailBaseline,
+  type GuardrailGate,
 } from "./guardrail.js";
 import { installSafetyHooks, readDenials, type SafetySession } from "./hooks.js";
 import { git } from "./git.js";
@@ -22,7 +19,6 @@ import { tapUsage } from "./usage.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
 import { buildRepoContextSnapshot } from "./repo-context.js";
 import { openReviewItems, parseReview } from "./review.js";
-import { formatSelfCheckCommand, writeSelfCheckSpec } from "./self-check.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
 
 export interface TaskRunContext {
@@ -68,6 +64,7 @@ interface Build {
   sandbox: Sandbox;
   session: SafetySession;
   record: TaskRunRecord;
+  gate: GuardrailGate;
   baselines: GuardrailBaseline[];
   baseCommit?: string;
   selfCheckCommand: string;
@@ -139,18 +136,17 @@ async function implement(b: Build, promptSource: string | (() => Promise<string>
 
 async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
   const gate = async (stage: GateStage) => {
-    const results = await b.timer.measure({ phase: "gate", after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) }, async () => {
-      const changeSummary = b.baseCommit ? await changeSummaryBetween(b.sandbox.worktreePath, b.baseCommit, "HEAD") : undefined;
-      return gateAgainstBaseline(await runGuardrailsOnce(b.sandbox.worktreePath, { repoRoot: b.ctx.repoRoot, changeSummary }), b.baselines);
-    });
-    for (const g of results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
-    return results;
+    const outcome = await b.timer.measure({ phase: "gate", after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) }, () =>
+      b.gate.evaluate(b.sandbox.worktreePath, { baseCommit: b.baseCommit, baselines: b.baselines }),
+    );
+    for (const g of outcome.results) b.record.guardrail_runs.push({ ...g, after: stage, ...(stage === "fix" ? { fix_round: b.record.fix_rounds } : {}) });
+    return outcome;
   };
-  let results = await gate(after);
-  while (!guardrailsPassed(results, b.baselines)) {
-    const engineErrored = results.some((g) => g.status === "error");
-    if (engineErrored) return describeGuardrails(results);
-    if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
+  let outcome = await gate(after);
+  while (!outcome.passed) {
+    const engineErrored = outcome.results.some((g) => g.status === "error");
+    if (engineErrored) return describeGuardrails(outcome.results);
+    if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(outcome.results)}`;
     const round = ++b.record.fix_rounds;
     const { problem } = await implement(
       b,
@@ -162,12 +158,12 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
           baseCommit: b.baseCommit,
           includeDiff: true,
         });
-        return fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext);
+        return fixPrompt(b.task, outcome.results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext);
       },
       round,
     );
     if (problem) return problem;
-    results = await gate("fix");
+    outcome = await gate("fix");
   }
   return undefined;
 }
@@ -211,24 +207,23 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
   try {
     const sandbox = await timer.measure({ phase: "worktree" }, () => createSandboxOnPreparedWorktree(ctx.repoRoot, branch, ctx.baseBranch));
     try {
+      const gate = createGuardrailGate({ repoRoot: ctx.repoRoot });
       const baseCommit = (await git(sandbox.worktreePath, "rev-parse", "--verify", "-q", "HEAD")).stdout.trim() || undefined;
-      const baselines = await timer.measure({ phase: "guardrail_baseline" }, () =>
-        runCachedBaseline(sandbox.worktreePath, { repoRoot: ctx.repoRoot, baseCommit }),
+      const { baselines } = await timer.measure({ phase: "guardrail_baseline" }, () =>
+        gate.prepareBaseline(sandbox.worktreePath, { baseCommit }),
       );
       record.guardrail_baseline = baselines.map(baselineRecord);
       const { installedSession, selfCheckCommand } = await timer.measure({ phase: "safety_hooks" }, async () => {
         const installed = await installSafetyHooks({ repoRoot: ctx.repoRoot, worktreePath: sandbox.worktreePath, runDir: ctx.run.dir, taskId: task.id });
-        const specPath = writeSelfCheckSpec(ctx.run.dir, task.id, {
-          schema_version: 1,
-          repoRoot: ctx.repoRoot,
+        const { command } = gate.stageSelfCheck(ctx.run.dir, task.id, {
           worktreePath: sandbox.worktreePath,
           ...(baseCommit ? { baseCommit } : {}),
           baselines,
         });
-        return { installedSession: installed, selfCheckCommand: formatSelfCheckCommand(specPath) };
+        return { installedSession: installed, selfCheckCommand: command };
       });
       session = installedSession;
-      const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, selfCheckCommand, timer };
+      const build: Build = { task, ctx, sandbox, session, record, gate, baselines, baseCommit, selfCheckCommand, timer };
       const { problem, commits } = await implement(build, async () => {
         const implementerContext = await buildRepoContextSnapshot({
           worktreePath: sandbox.worktreePath,
