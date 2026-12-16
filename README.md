@@ -144,12 +144,14 @@ Alongside headless CLI runs (`--agent claude` and `--agent agy`), Turbo ships a 
 
 ```
 npm run turbo -- swarm prepare <target-repo-path>
-npm run turbo -- swarm handoff --manifest <path> --task <task-id> --worktree <path> [--review-file <path>]
+npm run turbo -- swarm stage-hooks --manifest <path> --task <task-id> --worktree <path>
+npm run turbo -- swarm handoff --manifest <path> --task <task-id> --worktree <path> [--review-file <path>] [--fix-rounds <n>]
 ```
 
-- **`swarm prepare`** compiles per-task safety hook policies, computes or loads the cached two-layer Guardrail baseline, stages compact read-only `self-check` specs, marks ready tasks `in-progress`, and emits a JSON manifest (`schemaVersion: 1`) under `.turbo/runs/<run id>/swarm/manifest.json`.
-- **`/turbo-swarm`** runs a `gemini-4-neon-medium` Coordinator, parallel `gemini-4-hydrogen-high` Implementers (isolated `workspace: "share"` or dedicated git worktrees) that run `self-check` until `0` new errors and park warm in `waiting`, and an independent diff-only `gemini-4-neon-medium` Reviewer driving up to `3` warm Reviewer-to-Implementer fix rounds before writing `<review-findings>`.
-- **`swarm handoff`** is the sole authority allowed to mark a task `handed-off` (exit `0`) or `ready-for-human` (exit `2`, branch kept). It enforces the full two-layer differential Guardrail gate against the staged baseline, validates and writes the ADR-0002 `Task run record` (`harness/validate_run_record.py`), and adds the empty Handoff branch summary commit on pass.
+- **`swarm prepare`** compiles initial per-task safety hook policies, computes or loads the cached two-layer Guardrail baseline, stages compact read-only `self-check` specs, marks ready tasks `in-progress`, and emits a JSON manifest (`schemaVersion: 1`) under `.turbo/runs/<run id>/swarm/manifest.json`.
+- **`swarm stage-hooks`** compiles a task's safety policy pinned to its Implementer worktree and stages git-excluded `.agents/hooks.json` (wired to `harness/core/agy_hook.py`) plus `.agy-settings.json` before the Implementer starts editing, ensuring PreToolUse safety denials reach `denialLog`.
+- **`/turbo-swarm`** runs a `gemini-4-neon-medium` Coordinator, parallel `gemini-4-hydrogen-high` Implementers (isolated git worktrees or `workspace: "share"`) that run `self-check` until `0` new errors and park warm in `waiting`, and an independent diff-only `gemini-4-neon-medium` Reviewer driving up to `3` warm Reviewer-to-Implementer fix rounds before writing `<review-findings>`. Any task whose prerequisite ends in `ready-for-human` is held back (`Held back`) rather than started.
+- **`swarm handoff`** is the sole authority allowed to mark a task `handed-off` (exit `0`) or `ready-for-human` (exit `2`, branch kept). It cleans up staged `.agents/hooks.json`, enforces the full two-layer differential Guardrail gate against the staged baseline, records `hook_denials` and `--fix-rounds`, validates and writes the ADR-0002 `Task run record` (`harness/validate_run_record.py`), and adds the empty Handoff branch summary commit on pass.
 
 ## Two-layer guardrail
 

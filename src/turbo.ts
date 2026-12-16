@@ -1,8 +1,7 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { defaultAgents, type Agents } from "./agents.js";
 import { createRunFolder, writeOrchestratorRecord, writeTurboRunRecord, type RunFolder } from "./evidence.js";
-import { git } from "./git.js";
+import { refExists } from "./git.js";
 import type { GuardrailGate } from "./guardrail.js";
 import { orchestrate } from "./orchestrator.js";
 import { ensureExcluded, inspectTarget, PreflightError, type TargetRepo } from "./target-repo.js";
@@ -42,24 +41,7 @@ export interface TurboResult {
   worktreePool?: WorktreePoolStats;
 }
 
-async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
-  const ref = `refs/heads/${branch}`;
-  const dotGit = path.join(repoRoot, ".git");
-  try {
-    if (statSync(dotGit).isDirectory()) {
-      if (existsSync(path.join(dotGit, ...ref.split("/")))) return true;
-      const packed = path.join(dotGit, "packed-refs");
-      if (!existsSync(packed)) return false;
-      for (const line of readFileSync(packed, "utf8").split(/\r?\n/)) {
-        if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-        const space = line.indexOf(" ");
-        if (space !== -1 && line.slice(space + 1).trim() === ref) return true;
-      }
-      return false;
-    }
-  } catch {}
-  return (await git(repoRoot, "rev-parse", "--verify", "--quiet", ref)).exitCode === 0;
-}
+const branchExists = (repoRoot: string, branch: string): Promise<boolean> => refExists(repoRoot, `refs/heads/${branch}`);
 
 async function checkPrerequisites(task: Task, all: Task[], done: Map<string, TaskResult | HeldBack>, repoRoot: string): Promise<{ heldBack: string } | { baseBranch?: string }> {
   const bases: { id: string; branch: string }[] = [];

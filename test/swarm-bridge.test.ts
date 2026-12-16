@@ -468,6 +468,171 @@ describe("swarm deterministic CLI bridge (Seam 4)", () => {
     }
   });
 
+  it("stages .agents/hooks.json pinned to the worker worktree via stage-hooks, enforces agy_hook.py denials, cleans up on handoff, and records fix_rounds in the Task run record", async () => {
+    const customerWs = "99999999-cccc-4ccc-8ccc-999999999999";
+    const repo = buildTargetRepo([readyA]);
+    const repoHarness = [
+      "schema_version: 1",
+      "project:",
+      "  name: sample-target",
+      "extends:",
+      "  - builtin:base",
+      "turbo:",
+      "  customer_workspaces:",
+      `    - "${customerWs}"`,
+      "",
+    ].join("\n");
+    writeFileSync(path.join(repo.root, "harness.yaml"), repoHarness, "utf8");
+    repo.git("add", "harness.yaml");
+    repo.git("commit", "-q", "-m", "add customer workspace config");
+
+    const baseCommit = repo.git("rev-parse", "HEAD").trim();
+    const wt = createWorkerWorktree(repo, "swarm-staged-greet-01", baseCommit);
+    try {
+      const { exitCode: prepCode, manifest } = await prepareRepo(repo);
+      expect(prepCode).toBe(0);
+      const task = manifest.tasks[0]!;
+
+      const stageLines: string[] = [];
+      const stageCode = await runCli(
+        [
+          "swarm",
+          "stage-hooks",
+          "--manifest",
+          manifest.manifestPath!,
+          "--task",
+          task.taskId,
+          "--worktree",
+          wt.worktreePath,
+        ],
+        { out: (l) => stageLines.push(l) },
+      );
+      expect(stageCode).toBe(0);
+      const staged = JSON.parse(stageLines.join("\n")) as {
+        schemaVersion: number;
+        runId: string;
+        taskId: string;
+        worktreePath: string;
+        policyPath: string;
+        denialLog: string;
+        hooksPath: string;
+        settingsPath: string;
+      };
+      expect(staged.schemaVersion).toBe(1);
+      expect(staged.taskId).toBe(task.taskId);
+      expect(staged.worktreePath).toBe(wt.worktreePath);
+      expect(staged.policyPath).toBe(task.policyPath);
+      expect(staged.denialLog).toBe(task.denialLog);
+      expect(existsSync(staged.hooksPath)).toBe(true);
+      expect(existsSync(staged.settingsPath)).toBe(true);
+      expect(gitIn(wt.worktreePath, "status", "--porcelain").trim()).toBe("");
+
+      const hooksJson = JSON.parse(readFileSync(staged.hooksPath, "utf8")) as {
+        "turbo-safety-gate": { PreToolUse: { hooks: { command: string }[] }[] };
+      };
+      const stagedCommand = hooksJson["turbo-safety-gate"].PreToolUse[0]!.hooks[0]!.command;
+      expect(stagedCommand).toContain("agy_hook.py");
+      expect(stagedCommand).toContain(staged.policyPath);
+      expect(stagedCommand).toContain(staged.denialLog);
+
+      const allowInWorktree = invokePythonHook(
+        "harness/core/agy_hook.py",
+        staged.policyPath,
+        {
+          hookEventName: "PreToolUse",
+          cwd: wt.worktreePath,
+          toolCall: { id: "a1", name: "write_file", args: { Path: path.join(wt.worktreePath, "greet.py"), Content: "greeting = 'ok'\n" } },
+        },
+        staged.denialLog,
+      );
+      expect(allowInWorktree.exitCode).toBe(0);
+      expect(JSON.parse(allowInWorktree.stdout)).toEqual({ decision: "allow" });
+
+      const denyOutside = invokePythonHook(
+        "harness/core/agy_hook.py",
+        staged.policyPath,
+        {
+          hookEventName: "PreToolUse",
+          cwd: wt.worktreePath,
+          toolCall: { id: "d1", name: "write_file", args: { Path: path.join(repo.root, "escaped.txt"), Content: "bad\n" } },
+        },
+        staged.denialLog,
+      );
+      expect(denyOutside.exitCode).toBe(0);
+      expect(JSON.parse(denyOutside.stdout).decision).toBe("deny");
+      expect(JSON.parse(denyOutside.stdout).reason).toContain("TURBO.WORKTREE.WRITE_OUTSIDE");
+
+      const denyCustomer = invokePythonHook(
+        "harness/core/agy_hook.py",
+        staged.policyPath,
+        {
+          hookEventName: "PreToolUse",
+          cwd: wt.worktreePath,
+          toolCall: { id: "d2", name: "run_command", args: { CommandLine: `fab ls -w ${customerWs}` } },
+        },
+        staged.denialLog,
+      );
+      expect(denyCustomer.exitCode).toBe(0);
+      expect(JSON.parse(denyCustomer.stdout).decision).toBe("deny");
+      expect(JSON.parse(denyCustomer.stdout).reason).toContain("TURBO.FABRIC.CUSTOMER_WORKSPACE");
+
+      writeFileSync(path.join(wt.worktreePath, "greet.py"), "greeting = 'hi'\n", "utf8");
+      gitIn(wt.worktreePath, "add", "greet.py");
+      gitIn(wt.worktreePath, "commit", "-q", "-m", "feat: add staged greeting");
+
+      const handoffLines: string[] = [];
+      const handoffCode = await runCli(
+        [
+          "swarm",
+          "handoff",
+          "--manifest",
+          manifest.manifestPath!,
+          "--task",
+          task.taskId,
+          "--worktree",
+          wt.worktreePath,
+          "--fix-rounds",
+          "2",
+        ],
+        { out: (l) => handoffLines.push(l) },
+      );
+      expect(handoffCode).toBe(0);
+      expect(existsSync(staged.hooksPath)).toBe(false);
+      expect(existsSync(path.join(wt.worktreePath, ".agents"))).toBe(false);
+
+      const handoff = JSON.parse(handoffLines.join("\n")) as {
+        outcome: string;
+        handoffCommit: string;
+        evidencePath: string;
+        hookDenials: number;
+        fixRounds: number;
+        validated: boolean;
+      };
+      expect(handoff.outcome).toBe("handed-off");
+      expect(handoff.hookDenials).toBe(2);
+      expect(handoff.fixRounds).toBe(2);
+      expect(handoff.validated).toBe(true);
+
+      const record = JSON.parse(readFileSync(handoff.evidencePath, "utf8"));
+      expect(record.fix_rounds).toBe(2);
+      expect(record.hook_denials.map((d: { rule_id: string }) => d.rule_id)).toEqual([
+        "TURBO.WORKTREE.WRITE_OUTSIDE",
+        "TURBO.FABRIC.CUSTOMER_WORKSPACE",
+      ]);
+
+      const commitBody = repo.git("log", "-1", "--format=%B", handoff.handoffCommit);
+      expect(commitBody).toContain("Fix rounds: 2 of 3");
+      expect(repo.git("ls-tree", "-r", "--name-only", "turbo/greet/01-add-greeting")).not.toContain(".agents/hooks.json");
+
+      const validated = validateRecordFile(handoff.evidencePath);
+      expect(validated.status).toBe(0);
+      expect(validated.output).toContain("OK");
+    } finally {
+      wt.cleanup();
+      rmSync(repo.root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects invalid swarm CLI invocations without mutating tasks and preserves backwards-compatible CLI flags", async () => {
     const repo = buildTargetRepo([readyA]);
     const before = repo.readTask("greet", "01-add-greeting");
@@ -475,12 +640,26 @@ describe("swarm deterministic CLI bridge (Seam 4)", () => {
       expect(await runCli(["swarm"], { out: () => {} })).toBe(1);
       expect(await runCli(["swarm", "unknown"], { out: () => {} })).toBe(1);
       expect(await runCli(["swarm", "prepare"], { out: () => {} })).toBe(1);
+      expect(await runCli(["swarm", "stage-hooks", "--manifest", "missing.json"], { out: () => {} })).toBe(1);
+      expect(
+        await runCli(["swarm", "stage-hooks", "--manifest", path.join(repo.root, "missing.json"), "--task", "greet/01-add-greeting", "--worktree", repo.root], {
+          out: () => {},
+        }),
+      ).toBe(1);
       expect(await runCli(["swarm", "handoff", "--manifest", "missing.json"], { out: () => {} })).toBe(1);
       expect(
         await runCli(["swarm", "handoff", "--manifest", path.join(repo.root, "missing.json"), "--task", "greet/01-add-greeting", "--worktree", repo.root], {
           out: () => {},
         }),
       ).toBe(1);
+      for (const badRounds of ["-1", "abc", "1.5", ""]) {
+        expect(
+          await runCli(
+            ["swarm", "handoff", "--manifest", "m.json", "--task", "greet/01-add-greeting", "--worktree", repo.root, "--fix-rounds", badRounds],
+            { out: () => {} },
+          ),
+        ).toBe(1);
+      }
       expect(repo.readTask("greet", "01-add-greeting")).toBe(before);
 
       expect(await runCli(["--agent", "unknown", repo.root], { out: () => {} })).toBe(1);

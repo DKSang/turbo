@@ -337,8 +337,7 @@ interface MemoizedPolicyHash {
 
 const policyHashMemo = new Map<string, MemoizedPolicyHash>();
 
-/** Compute a deterministic SHA-256 content and presence fingerprint for a list of watched config files. */
-export function fingerprintWatchedFiles(files: readonly string[]): string {
+function fingerprintWatchedFiles(files: readonly string[]): string {
   const hash = createHash("sha256");
   for (const file of files) {
     hash.update(file);
@@ -571,6 +570,18 @@ function newErrors(result: GuardrailResult, baseline?: GuardrailResult): Finding
     if (n > 0) left.set(findingKey(f), n - 1);
     return n === 0;
   });
+}
+
+function describeLayer(g: GatedRun): string {
+  if (g.status === "error") return `${g.layer} layer error: ${g.error ?? "unknown"}`;
+  const rules = [...new Set(g.new_findings.map((f) => f.rule_id))].slice(0, 5).join(", ");
+  return `${g.layer} layer ${g.new_errors} new error(s)${rules ? ` (${rules})` : ""}`;
+}
+
+/** Format failing or errored guardrail layer runs into one concise reason string. */
+export function describeGuardrails(results: GatedRun[]): string {
+  const bad = results.filter((g) => g.status === "error" || g.new_errors > 0);
+  return `guardrail ${bad.every((g) => g.status === "error") ? "error" : "failed"}: ${bad.map(describeLayer).join("; ")}`;
 }
 
 /** What the evidence record keeps of a baseline: counts and when it ran, not its findings. */

@@ -1,56 +1,18 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentProvider, Sandbox } from "@ai-hero/sandcastle";
-import { git } from "../../src/git.js";
+import { git, readHeadShaSync, readRefSha, resolveGitPaths } from "../../src/git.js";
 import type { SafetyHookConfig } from "../../src/hooks.js";
 import { createWorktreeLeaseManager, type WorktreeLeaseManager, type WorktreePoolStats } from "../../src/worktree.js";
 import type { FakeAgentSpec } from "./fake-agent.js";
 
 const FLAGS = ["-c", "core.longpaths=true", "-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
 
-function readHeadShaSync(cwd: string): string | undefined {
-  try {
-    const dotGit = path.join(cwd, ".git");
-    let gitDir: string;
-    let commonDir: string;
-    if (statSync(dotGit).isDirectory()) {
-      gitDir = dotGit;
-      commonDir = dotGit;
-    } else {
-      const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
-      if (!match) return undefined;
-      gitDir = path.resolve(cwd, match[1]!.trim());
-      const commonFile = path.join(gitDir, "commondir");
-      commonDir = existsSync(commonFile) ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim()) : gitDir;
-    }
-    const head = readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
-    if (/^[0-9a-f]{40}$/i.test(head)) return head;
-    const refMatch = /^ref:\s*(.+)$/.exec(head);
-    if (!refMatch) return undefined;
-    const refPath = path.join(commonDir, ...refMatch[1]!.trim().split("/"));
-    if (existsSync(refPath)) return readFileSync(refPath, "utf8").trim();
-  } catch {}
-  return undefined;
-}
-
 function branchRefExistsSync(repoRoot: string, branch: string): boolean {
-  const ref = `refs/heads/${branch}`;
-  const dotGit = path.join(repoRoot, ".git");
-  try {
-    if (statSync(dotGit).isDirectory()) {
-      if (existsSync(path.join(dotGit, ...ref.split("/")))) return true;
-      const packed = path.join(dotGit, "packed-refs");
-      if (existsSync(packed)) {
-        for (const line of readFileSync(packed, "utf8").split(/\r?\n/)) {
-          if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-          const space = line.indexOf(" ");
-          if (space !== -1 && line.slice(space + 1).trim() === ref) return true;
-        }
-      }
-    }
-  } catch {}
-  return false;
+  const paths = resolveGitPaths(repoRoot);
+  if (!paths) return false;
+  return readRefSha(paths.commonDir, `refs/heads/${branch}`) !== undefined;
 }
 
 function runHookProcess(command: string, args: string[], cwd: string, input: string): Promise<{ status: number | null; stderr: string }> {

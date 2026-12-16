@@ -6,7 +6,6 @@ import { defaultAgents, providerFor } from "../src/agents.js";
 import { openSafetySession } from "../src/hooks.js";
 import { runTurbo } from "../src/turbo.js";
 import { fakeAgentUnderHooks, fakeAgents, type FakeAgentSpec } from "./kit/fake-agent.js";
-import { fastWorktreeManager } from "./kit/fast-worktree.js";
 import { buildTargetRepo, cloneTargetRepo, type TargetRepo } from "./kit/target-repo.js";
 
 const task = { feature: "greet", slug: "01-add-greeting", title: "Add a greeting", status: "ready-for-agent" };
@@ -36,7 +35,6 @@ async function turbo(repo: TargetRepo, spec: FakeAgentSpec) {
     agents: fakeAgents(fakeAgentUnderHooks(spec)),
     out: (l) => lines.push(l),
     idleTimeoutSeconds: 60,
-    worktreeManager: fastWorktreeManager,
   });
   return { ...result, output: lines.join("\n") };
 }
@@ -105,7 +103,7 @@ describe("hook denials reach the task's evidence record", () => {
     expect(readRecord(repo).iterations).toEqual([]);
   });
 
-  it("invalidates the session policy memo and fails closed when harness/project/exceptions.yaml is added and corrupt", async () => {
+  it("recompiles fresh and fails closed when harness/project/exceptions.yaml is added and corrupt", async () => {
     const repo = targetWithConfig();
     const runDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-exc-")));
     const first = await openSafetySession({ repoRoot: repo.root, worktreePath: repo.root, runDir, taskId: "t1" });
@@ -120,7 +118,7 @@ describe("hook denials reach the task's evidence record", () => {
     ).rejects.toThrow(/^safety hooks could not be installed/);
   });
 
-  it("invalidates the session policy memo when a profile extended by harness.json changes or becomes corrupt", async () => {
+  it("recompiles fresh when a profile extended by harness.json changes or becomes corrupt", async () => {
     const repo = buildTargetRepo([task]);
     const localProfile = path.join(repo.root, "local-profile.yaml");
     writeFileSync(
