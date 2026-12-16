@@ -2,33 +2,46 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, real
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { createSandbox, createWorktree, type Sandbox } from "@ai-hero/sandcastle";
+import { createWorktree, type Sandbox } from "@ai-hero/sandcastle";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { gitWithin } from "./git.js";
-import { withRepoLock } from "./lock.js";
-import {
-  allocatePoolSlotPath,
-  closeWorktreePool,
-  isPooledWorktreePath,
-  isWorktreePoolActive,
-  openWorktreePool,
-  recordPoolDiscard,
-  recordPoolHit,
-  recordPoolMiss,
-  returnIdleWorktree,
-  takeIdleWorktree,
-  worktreePoolStats,
-} from "./worktree-pool.js";
 
 const WORKTREE_TIMEOUT_MS = 15 * 60 * 1000;
-
-export { worktreePoolStats };
-
 const LONG_PATHS = ["-c", "core.longpaths=true"];
 const NO_UPSTREAM_TRACKING = ["-c", "branch.autoSetupMerge=false", "-c", "push.autoSetupRemote=false"];
 const FLAGS = [...LONG_PATHS, ...NO_UPSTREAM_TRACKING];
 
 const noHooksFlag = (repoRoot: string): string[] => ["-c", `core.hooksPath=${path.join(repoRoot, ".sandcastle", "no-hooks")}`];
+
+export interface WorktreePoolStats {
+  hits: number;
+  misses: number;
+  returned: number;
+  discarded: number;
+  idle: number;
+}
+
+interface AcquireWorktreeOptions {
+  branch: string;
+  baseBranch: string;
+  deleteBranchOnRelease?: boolean;
+}
+
+interface WorktreeLease {
+  readonly branch: string;
+  readonly worktreePath: string;
+  readonly sandbox: Sandbox;
+  release(): Promise<void>;
+}
+
+export interface WorktreeLeaseManager {
+  /** Acquire a serialized, sandboxed worktree lease for `options.branch` from `options.baseBranch`. */
+  acquire(options: AcquireWorktreeOptions): Promise<WorktreeLease>;
+  /** Snapshot of pool counters for this lease manager. */
+  stats(): WorktreePoolStats;
+  /** Destroy every remaining idle parked slot and close this manager. Idempotent. */
+  close(): Promise<void>;
+}
 
 /** Convert an absolute Windows path to extended-length form (`\\?\...`) so deep deletions past 260 chars succeed. */
 export function toLongPath(target: string): string {
@@ -37,6 +50,18 @@ export function toLongPath(target: string): string {
   if (resolved.startsWith("\\\\?\\")) return resolved;
   if (resolved.startsWith("\\\\")) return `\\\\?\\UNC\\${resolved.slice(2)}`;
   return `\\\\?\\${resolved}`;
+}
+
+const normalizePath = (p: string): string => {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+
+const samePath = (a: string, b: string): boolean => normalizePath(a) === normalizePath(b);
+
+function isPooledWorktreePath(repoRoot: string, target: string): boolean {
+  const root = normalizePath(path.join(repoRoot, ".sandcastle", "worktrees"));
+  return normalizePath(target).startsWith(root + path.sep);
 }
 
 function worktreePathFor(repoRoot: string, branch: string): string {
@@ -65,15 +90,8 @@ function prepareSandboxGitConfig(repoRoot: string, target: string): string {
   return file;
 }
 
-const exists = async (repoRoot: string, ref: string) => (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
-
-const samePath = (a: string, b: string): boolean => {
-  const norm = (p: string) => {
-    const resolved = path.resolve(p);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
-  return norm(a) === norm(b);
-};
+const refExists = async (repoRoot: string, ref: string): Promise<boolean> =>
+  (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "show-ref", "--verify", "--quiet", ref)).exitCode === 0;
 
 async function isLinkedWorktree(worktreePath: string): Promise<boolean> {
   const dotGit = path.join(worktreePath, ".git");
@@ -97,11 +115,20 @@ async function isCleanWithIgnored(worktreePath: string): Promise<boolean> {
   return status.exitCode === 0 && status.stdout.trim() === "";
 }
 
+async function destroyWorktree(repoRoot: string, target: string): Promise<void> {
+  try {
+    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
+    await rm(toLongPath(target), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 });
+    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
+  } catch {}
+}
+
 async function resetWorktree(repoRoot: string, slotPath: string, branch: string, baseBranch: string): Promise<boolean> {
   if (!(await isLinkedWorktree(slotPath))) return false;
   if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, "reset", "--hard")).exitCode !== 0) return false;
   if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
-  const checkoutArgs = (await exists(repoRoot, `refs/heads/${branch}`))
+  const checkoutArgs = (await refExists(repoRoot, `refs/heads/${branch}`))
     ? ["checkout", "--force", branch]
     : ["checkout", "--force", "-b", branch, baseBranch];
   if ((await gitWithin(slotPath, WORKTREE_TIMEOUT_MS, ...FLAGS, ...checkoutArgs)).exitCode !== 0) return false;
@@ -111,145 +138,153 @@ async function resetWorktree(repoRoot: string, slotPath: string, branch: string,
   return head.exitCode === 0 && head.stdout.trim() === branch;
 }
 
-async function acquirePooledWorktree(repoRoot: string, branch: string, baseBranch: string, target: string): Promise<boolean> {
-  for (let slot = takeIdleWorktree(repoRoot); slot !== undefined; slot = takeIdleWorktree(repoRoot)) {
-    try {
-      if (!existsSync(slot) || !(await resetWorktree(repoRoot, slot, branch, baseBranch))) {
-        recordPoolDiscard(repoRoot);
-        await destroyWorktree(repoRoot, slot);
-        continue;
-      }
-      mkdirSync(path.dirname(target), { recursive: true });
-      if (existsSync(target)) await destroyWorktree(repoRoot, target);
-      const moved = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "move", slot, target);
-      if (moved.exitCode !== 0) {
-        recordPoolDiscard(repoRoot);
-        await destroyWorktree(repoRoot, slot);
-        await destroyWorktree(repoRoot, target);
-        continue;
-      }
-      recordPoolHit(repoRoot);
-      return true;
-    } catch {
-      recordPoolDiscard(repoRoot);
-      await destroyWorktree(repoRoot, slot);
-      await destroyWorktree(repoRoot, target);
-    }
-  }
-  return false;
-}
-
-async function parkWorktreeInPool(repoRoot: string, target: string): Promise<boolean> {
-  await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
-  if (!(await isLinkedWorktree(target))) return false;
-  if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "reset", "--hard")).exitCode !== 0) return false;
-  if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
-  if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, ...noHooksFlag(repoRoot), "checkout", "--detach", "--force", "HEAD")).exitCode !== 0) {
-    return false;
-  }
-  if (!(await isCleanWithIgnored(target))) return false;
-  const slotPath = allocatePoolSlotPath(repoRoot);
-  if (existsSync(slotPath)) await destroyWorktree(repoRoot, slotPath);
-  const moved = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "move", target, slotPath);
-  if (moved.exitCode !== 0) return false;
-  returnIdleWorktree(repoRoot, slotPath);
-  return true;
-}
-
 /**
- * Run `fn` with an active reusable worktree pool for `repoRoot`. Completed clean worktrees are parked and reused by
- * later tasks in the same session, and every remaining idle slot is destroyed when `fn` completes.
- */
-export async function withWorktreePool<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
-  openWorktreePool(repoRoot);
-  try {
-    return await fn();
-  } finally {
-    await withRepoLock(repoRoot, () => closeWorktreePool(repoRoot, destroyWorktree));
-  }
-}
-
-/**
- * Create or reuse the worktree of `branch` where Sandcastle will look for it: on the existing local branch, or on a new
- * branch from `baseBranch`. Call inside the repo lock. Throws when git fails or takes longer than WORKTREE_TIMEOUT_MS.
- */
-export async function prepareWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<string> {
-  const target = worktreePathFor(repoRoot, branch);
-  const registered = (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "list", "--porcelain")).stdout;
-  const alreadyRegistered = registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`);
-  if (alreadyRegistered) return target;
-  if (isWorktreePoolActive(repoRoot) && (await acquirePooledWorktree(repoRoot, branch, baseBranch, target))) {
-    return target;
-  }
-  const args = (await exists(repoRoot, `refs/heads/${branch}`)) ? [target, branch] : ["-b", branch, target, baseBranch];
-  const add = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "add", ...args);
-  if (add.exitCode !== 0) {
-    await destroyWorktree(repoRoot, target);
-    throw new Error(`could not create the worktree for branch ${branch}`);
-  }
-  if (isWorktreePoolActive(repoRoot)) recordPoolMiss(repoRoot);
-  return target;
-}
-
-/** Create the worktree with Turbo's own generous cap, then hand it to Sandcastle, which reuses it. Removes the worktree again when the sandbox cannot be created. */
-export function createSandboxOnPreparedWorktree(repoRoot: string, branch: string, baseBranch: string): Promise<Sandbox> {
-  return withRepoLock(repoRoot, async () => {
-    const target = await prepareWorktree(repoRoot, branch, baseBranch);
-    const gitConfig = prepareSandboxGitConfig(repoRoot, target);
-    try {
-      if (!isWorktreePoolActive(repoRoot)) {
-        return await createSandbox({ branch, baseBranch, sandbox: noSandbox({ env: { GIT_CONFIG_GLOBAL: gitConfig } }), cwd: repoRoot });
-      }
-      const wt = await createWorktree({ cwd: repoRoot, branchStrategy: { type: "branch", branch, baseBranch } });
-      const raw = await wt.createSandbox({ sandbox: noSandbox({ env: { GIT_CONFIG_GLOBAL: gitConfig } }) });
-      let closed = false;
-      const close = async () => {
-        if (closed) return { preservedWorktreePath: undefined };
-        closed = true;
-        await raw.close();
-        await rm(gitConfig, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
-        const status = await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "status", "--porcelain");
-        if (status.exitCode !== 0 || status.stdout.trim() !== "") return { preservedWorktreePath: target };
-        return { preservedWorktreePath: undefined };
-      };
-      return {
-        ...raw,
-        close,
-        async [Symbol.asyncDispose]() {
-          await close();
-        },
-      };
-    } catch (e) {
-      await destroyWorktree(repoRoot, target);
-      throw e;
-    }
-  });
-}
-
-/**
- * Physically remove the worktree at `target`: unregistered, folder deleted (including Windows long paths past 260 chars),
- * sandbox gitconfig deleted, and worktree metadata pruned. Call inside the repo lock. Never throws; the branch is left alone.
- */
-export async function destroyWorktree(repoRoot: string, target: string): Promise<void> {
-  try {
-    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "remove", "--force", "--force", target);
-    await rm(toLongPath(target), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 });
-    await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "prune");
-  } catch {}
-}
-
-/**
- * Release the worktree at `target`: when a pool is active for `repoRoot` and `target` is managed under `.sandcastle/worktrees/`,
- * reset, detach, and park it in the idle pool (destroying it instead if parking fails). Otherwise physically remove it.
- * Call inside the repo lock. Never throws; the branch is left alone.
+ * Physically remove a standalone worktree at `target`: unregistered, folder deleted (including Windows long paths past
+ * 260 chars), sandbox gitconfig deleted, and worktree metadata pruned. Never throws; the branch is left alone.
  */
 export async function removeWorktree(repoRoot: string, target: string): Promise<void> {
-  if (isWorktreePoolActive(repoRoot) && isPooledWorktreePath(repoRoot, target)) {
-    try {
-      if (await parkWorktreeInPool(repoRoot, target)) return;
-    } catch {}
-    recordPoolDiscard(repoRoot);
-  }
   await destroyWorktree(repoRoot, target);
+}
+
+/**
+ * Create a run-scoped worktree lease manager for `repoRoot`. Serializes `.git` worktree operations, prepares sandbox
+ * gitconfigs with identity fallback, preserves dirty worktrees on release, parks clean worktrees for reuse within this
+ * run, and destroys idle slots on `close()`.
+ */
+export function createWorktreeLeaseManager(repoRoot: string): WorktreeLeaseManager {
+  let lockTail: Promise<unknown> = Promise.resolve();
+  const idle: string[] = [];
+  let nextSlot = 0;
+  let closed = false;
+  const counters: WorktreePoolStats = { hits: 0, misses: 0, returned: 0, discarded: 0, idle: 0 };
+
+  function withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = lockTail.then(fn, fn);
+    lockTail = run.catch(() => {});
+    return run;
+  }
+
+  async function acquirePooledWorktree(branch: string, baseBranch: string, target: string): Promise<boolean> {
+    while (idle.length > 0) {
+      const slot = idle.pop()!;
+      counters.idle = idle.length;
+      try {
+        if (!existsSync(slot) || !(await resetWorktree(repoRoot, slot, branch, baseBranch))) {
+          counters.discarded += 1;
+          await destroyWorktree(repoRoot, slot);
+          continue;
+        }
+        mkdirSync(path.dirname(target), { recursive: true });
+        if (existsSync(target)) await destroyWorktree(repoRoot, target);
+        const moved = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "move", slot, target);
+        if (moved.exitCode !== 0) {
+          counters.discarded += 1;
+          await destroyWorktree(repoRoot, slot);
+          await destroyWorktree(repoRoot, target);
+          continue;
+        }
+        counters.hits += 1;
+        return true;
+      } catch {
+        counters.discarded += 1;
+        await destroyWorktree(repoRoot, slot);
+        await destroyWorktree(repoRoot, target);
+      }
+    }
+    return false;
+  }
+
+  async function prepareWorktree(branch: string, baseBranch: string): Promise<string> {
+    const target = worktreePathFor(repoRoot, branch);
+    const registered = (await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "worktree", "list", "--porcelain")).stdout;
+    const alreadyRegistered = registered.split("\n").some((l) => l.trim() === `branch refs/heads/${branch}`);
+    if (alreadyRegistered) return target;
+    if (await acquirePooledWorktree(branch, baseBranch, target)) return target;
+    const args = (await refExists(repoRoot, `refs/heads/${branch}`)) ? [target, branch] : ["-b", branch, target, baseBranch];
+    const add = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "add", ...args);
+    if (add.exitCode !== 0) {
+      await destroyWorktree(repoRoot, target);
+      throw new Error(`could not create the worktree for branch ${branch}`);
+    }
+    counters.misses += 1;
+    return target;
+  }
+
+  async function parkWorktree(target: string): Promise<boolean> {
+    await rm(sandboxGitConfigPath(repoRoot, target), { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    if (!(await isLinkedWorktree(target))) return false;
+    if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "reset", "--hard")).exitCode !== 0) return false;
+    if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, "clean", "-ffdx")).exitCode !== 0) return false;
+    if ((await gitWithin(target, WORKTREE_TIMEOUT_MS, ...FLAGS, ...noHooksFlag(repoRoot), "checkout", "--detach", "--force", "HEAD")).exitCode !== 0) {
+      return false;
+    }
+    if (!(await isCleanWithIgnored(target))) return false;
+    const slotPath = path.join(repoRoot, ".sandcastle", "worktrees", `__pool-${++nextSlot}`);
+    if (existsSync(slotPath)) await destroyWorktree(repoRoot, slotPath);
+    const moved = await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, ...FLAGS, "worktree", "move", target, slotPath);
+    if (moved.exitCode !== 0) return false;
+    idle.push(slotPath);
+    counters.returned += 1;
+    counters.idle = idle.length;
+    return true;
+  }
+
+  async function acquire({ branch, baseBranch, deleteBranchOnRelease = false }: AcquireWorktreeOptions): Promise<WorktreeLease> {
+    return withLock(async () => {
+      if (closed) throw new Error("worktree lease manager is closed");
+      const target = await prepareWorktree(branch, baseBranch);
+      const gitConfig = prepareSandboxGitConfig(repoRoot, target);
+      try {
+        const wt = await createWorktree({ cwd: repoRoot, branchStrategy: { type: "branch", branch, baseBranch } });
+        const sandbox = await wt.createSandbox({ sandbox: noSandbox({ env: { GIT_CONFIG_GLOBAL: gitConfig } }) });
+        const worktreePath = sandbox.worktreePath || target;
+        let released = false;
+
+        const release = async (): Promise<void> => {
+          if (released) return;
+          released = true;
+          await withLock(async () => {
+            try {
+              await sandbox.close();
+            } finally {
+              await rm(gitConfig, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+            }
+            const status = await gitWithin(worktreePath, WORKTREE_TIMEOUT_MS, ...FLAGS, "status", "--porcelain");
+            const dirty = status.exitCode !== 0 || status.stdout.trim() !== "";
+            if (dirty) return;
+            let parked = false;
+            if (!closed && isPooledWorktreePath(repoRoot, worktreePath)) {
+              try {
+                parked = await parkWorktree(worktreePath);
+              } catch {}
+              if (!parked) counters.discarded += 1;
+            }
+            if (!parked) await destroyWorktree(repoRoot, worktreePath);
+            if (deleteBranchOnRelease) {
+              await gitWithin(repoRoot, WORKTREE_TIMEOUT_MS, "branch", "-D", branch);
+            }
+          });
+        };
+
+        return { branch, worktreePath, sandbox, release };
+      } catch (e) {
+        await destroyWorktree(repoRoot, target);
+        throw e;
+      }
+    });
+  }
+
+  const stats = (): WorktreePoolStats => ({ ...counters, idle: idle.length });
+
+  const close = async (): Promise<void> => {
+    await withLock(async () => {
+      if (closed) return;
+      closed = true;
+      const slots = idle.splice(0);
+      counters.idle = 0;
+      for (const slot of slots) await destroyWorktree(repoRoot, slot);
+    });
+  };
+
+  return { acquire, stats, close };
 }
