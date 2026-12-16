@@ -11,12 +11,17 @@ function selfCheckRuleLines(selfCheckCommand?: string): string[] {
   ];
 }
 
+function repoContextBlock(repoContext?: string): string[] {
+  if (!repoContext?.trim()) return [];
+  return ["", "----- REPO CONTEXT -----", repoContext.trimEnd(), "----- END REPO CONTEXT -----"];
+}
+
 /**
  * Implementer prompt. Built in TypeScript as a literal string: no template placeholders and no shell
  * expressions, so nothing depends on POSIX shell features (ADR 0001). The task text is read on the host
  * because `.scratch/` is not in the worktree.
  */
-export function implementerPrompt(task: Task, selfCheckCommand?: string): string {
+export function implementerPrompt(task: Task, selfCheckCommand?: string, repoContext?: string): string {
   return [
     "You are the Implementer for one task in this repository. Work on this task only.",
     "",
@@ -34,6 +39,7 @@ export function implementerPrompt(task: Task, selfCheckCommand?: string): string
     "----- TASK -----",
     task.text,
     "----- END TASK -----",
+    ...repoContextBlock(repoContext),
   ].join("\n");
 }
 
@@ -43,7 +49,14 @@ export function implementerPrompt(task: Task, selfCheckCommand?: string): string
  * were there before the task are not mentioned. Plain text only (no shell expressions), like the
  * implementer prompt.
  */
-export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRounds: number, selfCheckCommand?: string): string {
+export function fixPrompt(
+  task: Task,
+  results: GatedRun[],
+  round: number,
+  maxRounds: number,
+  selfCheckCommand?: string,
+  repoContext?: string,
+): string {
   const blocks = results
     .filter((r) => r.status !== "error" && r.new_errors > 0)
     .map((r) => {
@@ -77,6 +90,7 @@ export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRou
     "----- TASK -----",
     task.text,
     "----- END TASK -----",
+    ...repoContextBlock(repoContext),
   ].join("\n");
 }
 
@@ -85,7 +99,7 @@ export function fixPrompt(task: Task, results: GatedRun[], round: number, maxRou
  * review, then the correctness review with fixing, commits its fixes, and reports its findings in a parseable block.
  * Plain text only (no shell expressions), like the other prompts.
  */
-export function reviewerPrompt(task: Task, baseBranch: string, selfCheckCommand?: string): string {
+export function reviewerPrompt(task: Task, baseBranch: string, selfCheckCommand?: string, repoContext?: string): string {
   return [
     "You are the Reviewer for one task in this repository. A different agent implemented the task and its work is committed on the current branch. You review that work; you are not the one who wrote it.",
     "",
@@ -110,5 +124,6 @@ export function reviewerPrompt(task: Task, baseBranch: string, selfCheckCommand?
     "----- TASK -----",
     task.text,
     "----- END TASK -----",
+    ...repoContextBlock(repoContext),
   ].join("\n");
 }

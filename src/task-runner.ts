@@ -20,6 +20,7 @@ import { createSandboxOnPreparedWorktree, removeWorktree } from "./worktree.js";
 import { createPhaseTimer, type PhaseTimer } from "./timing.js";
 import { tapUsage } from "./usage.js";
 import { fixPrompt, implementerPrompt, reviewerPrompt } from "./prompts.js";
+import { buildRepoContextSnapshot } from "./repo-context.js";
 import { openReviewItems, parseReview } from "./review.js";
 import { formatSelfCheckCommand, writeSelfCheckSpec } from "./self-check.js";
 import { appendComment, setStatus, type Task } from "./task-source.js";
@@ -107,7 +108,14 @@ async function iterate(b: Build, role: Role, prompt: string, fixRound?: number):
 }
 
 async function review(b: Build): Promise<{ problem?: string; commits: number }> {
-  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand));
+  const repoContext = await buildRepoContextSnapshot({
+    worktreePath: b.sandbox.worktreePath,
+    branch: b.record.branch,
+    baseBranch: b.ctx.baseBranch,
+    baseCommit: b.baseCommit,
+    includeDiff: true,
+  });
+  const { stdout, logFile, ...outcome } = await iterate(b, "reviewer", reviewerPrompt(b.task, b.ctx.baseBranch, b.selfCheckCommand, repoContext));
   b.record.review = parseReview(stdout);
   b.record.open_items.push(
     ...(b.record.review.parsed ? [] : [`The Reviewer's findings block was missing or unreadable (see ${logFile}).`]),
@@ -136,7 +144,14 @@ async function gateAndFix(b: Build, after: Role): Promise<string | undefined> {
     if (engineErrored) return describeGuardrails(results);
     if (b.record.fix_rounds >= MAX_FIX_ROUNDS) return `still failing after ${MAX_FIX_ROUNDS} fix rounds: ${describeGuardrails(results)}`;
     const round = ++b.record.fix_rounds;
-    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand), round);
+    const fixContext = await buildRepoContextSnapshot({
+      worktreePath: b.sandbox.worktreePath,
+      branch: b.record.branch,
+      baseBranch: b.ctx.baseBranch,
+      baseCommit: b.baseCommit,
+      includeDiff: true,
+    });
+    const { problem } = await implement(b, fixPrompt(b.task, results, round, MAX_FIX_ROUNDS, b.selfCheckCommand, fixContext), round);
     if (problem) return problem;
     results = await gate("fix");
   }
@@ -197,7 +212,13 @@ export async function runTask(task: Task, ctx: TaskRunContext): Promise<TaskResu
       });
       const selfCheckCommand = formatSelfCheckCommand(selfCheckSpecPath);
       const build: Build = { task, ctx, sandbox, session, record, baselines, baseCommit, selfCheckCommand, timer };
-      const { problem, commits } = await implement(build, implementerPrompt(task, selfCheckCommand));
+      const implementerContext = await buildRepoContextSnapshot({
+        worktreePath: sandbox.worktreePath,
+        branch,
+        baseBranch: ctx.baseBranch,
+        baseCommit,
+      });
+      const { problem, commits } = await implement(build, implementerPrompt(task, selfCheckCommand, implementerContext));
       if (problem) reason = problem;
       else if (commits === 0) reason = "the Implementer made no commits";
       else reason = await gateAndFix(build, "implementer");
