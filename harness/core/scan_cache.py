@@ -51,7 +51,7 @@ JS_REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset(
 )
 
 _DIFF_HEADER_RE = re.compile(r"^\+\+\+ b/(.+)$")
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _BRACKET_CLASS_RE = re.compile(r"\[[^\]]*\]")
 
 
@@ -198,67 +198,85 @@ def _git_status_untracked_paths(
 def _parse_unified_diff_bytes(
     out: bytes,
     path_normalizer: Callable[[str], str],
-) -> dict[str, list[tuple[int, str]]]:
+) -> tuple[dict[str, list[tuple[int, str]]], dict[str, list[tuple[int, str]]]]:
     text = out.decode("utf-8", errors="replace")
     added: dict[str, list[tuple[int, str]]] = {}
+    removed: dict[str, list[tuple[int, str]]] = {}
     current_path: str | None = None
     current_line = 0
+    old_line = 0
+    in_hunk = False
 
     for line in text.splitlines():
         if line.startswith("diff --git "):
             current_path = None
             current_line = 0
+            old_line = 0
+            in_hunk = False
             continue
-        if line.startswith("--- "):
-            continue
-        header_match = _DIFF_HEADER_RE.match(line)
-        if header_match:
-            raw_p = header_match.group(1)
-            if raw_p == "/dev/null":
+        if not in_hunk:
+            if line.startswith("--- "):
+                continue
+            header_match = _DIFF_HEADER_RE.match(line)
+            if header_match:
+                raw_p = header_match.group(1)
+                if raw_p == "/dev/null":
+                    current_path = None
+                else:
+                    if raw_p.startswith('"') and raw_p.endswith('"'):
+                        raw_p = raw_p[1:-1]
+                    current_path = _fast_rel_posix(raw_p, path_normalizer)
+                continue
+            if line.startswith("+++ "):
                 current_path = None
-            else:
-                if raw_p.startswith('"') and raw_p.endswith('"'):
-                    raw_p = raw_p[1:-1]
-                current_path = _fast_rel_posix(raw_p, path_normalizer)
-            continue
-        if line.startswith("+++ "):
-            current_path = None
-            continue
+                continue
         hunk_match = _HUNK_HEADER_RE.match(line)
         if hunk_match:
-            current_line = int(hunk_match.group(1))
+            old_line = int(hunk_match.group(1))
+            current_line = int(hunk_match.group(2))
+            in_hunk = True
             continue
-        if current_path is None or current_line < 1:
+        if not in_hunk or current_path is None:
             continue
         if line.startswith("+"):
-            added.setdefault(current_path, []).append((current_line, line[1:]))
+            if current_line >= 1:
+                added.setdefault(current_path, []).append((current_line, line[1:]))
             current_line += 1
-        elif line.startswith(("-", "\\")):
+        elif line.startswith("-"):
+            if old_line >= 1:
+                removed.setdefault(current_path, []).append((old_line, line[1:]))
+            old_line += 1
+        elif line.startswith("\\"):
             continue
         else:
+            old_line += 1
             current_line += 1
-    return added
+    return added, removed
 
 
-def _parse_git_diff_added_lines(
+def _parse_git_diff_lines(
     repo_root: Path,
     path_normalizer: Callable[[str], str],
     *,
     targets: Sequence[str] | None = None,
-) -> dict[str, list[tuple[int, str]]]:
+) -> tuple[dict[str, list[tuple[int, str]]], dict[str, list[tuple[int, str]]]]:
     tail: list[str] = ["--", *targets] if targets else []
     out = _run_git_bytes(repo_root, ["diff", "HEAD", "-U0", "--no-color", *tail])
     if out is None:
-        combined: dict[str, list[tuple[int, str]]] = {}
+        combined_added: dict[str, list[tuple[int, str]]] = {}
+        combined_removed: dict[str, list[tuple[int, str]]] = {}
         for extra_args in (
             ["diff", "--cached", "-U0", "--no-color", *tail],
             ["diff", "-U0", "--no-color", *tail],
         ):
             part = _run_git_bytes(repo_root, extra_args)
             if part:
-                for k, v in _parse_unified_diff_bytes(part, path_normalizer).items():
-                    combined.setdefault(k, []).extend(v)
-        return combined
+                part_added, part_removed = _parse_unified_diff_bytes(part, path_normalizer)
+                for k, v in part_added.items():
+                    combined_added.setdefault(k, []).extend(v)
+                for k, v in part_removed.items():
+                    combined_removed.setdefault(k, []).extend(v)
+        return combined_added, combined_removed
     return _parse_unified_diff_bytes(out, path_normalizer)
 
 
@@ -447,6 +465,7 @@ class CheckScanCache:
     cached_git_paths: list[str] | None = None
     untracked_all: set[str] | None = None
     diff_added: dict[str, list[tuple[int, str]]] | None = None
+    diff_removed: dict[str, list[tuple[int, str]]] | None = None
     diff_covered_targets: frozenset[str] | None = None
     untracked_checked_targets: dict[str, bool] = field(default_factory=dict)
     dir_walk_cache: dict[str, list[tuple[str, Path]]] = field(default_factory=dict)
@@ -466,6 +485,7 @@ class CheckScanCache:
             self.cached_git_paths = None
             self.untracked_all = None
             self.diff_added = None
+            self.diff_removed = None
             self.diff_covered_targets = None
             self.untracked_checked_targets.clear()
             self.dir_walk_cache.clear()
@@ -567,6 +587,72 @@ class CheckScanCache:
                 self.untracked_checked_targets[rel] = rel in found
         return {rel for rel, is_untracked in self.untracked_checked_targets.items() if is_untracked}
 
+    def _ensure_diff_lines(
+        self,
+        repo_root: Path,
+        layer2_static: Mapping[str, Any],
+        *,
+        targets: Sequence[str] | None = None,
+    ) -> None:
+        if not self.has_git_dir(repo_root):
+            return
+
+        if targets is None:
+            if self.diff_added is not None and self.diff_covered_targets is None:
+                return
+            raw_added, raw_removed = _parse_git_diff_lines(repo_root, self.path_normalizer, targets=None)
+            self.diff_added = {
+                rel: entries
+                for rel, entries in raw_added.items()
+                if not self.is_excluded_secret_path(layer2_static, rel)
+            }
+            self.diff_removed = {
+                rel: entries
+                for rel, entries in raw_removed.items()
+                if not self.is_excluded_secret_path(layer2_static, rel)
+            }
+            self.diff_covered_targets = None
+            return
+
+        safe_targets = [
+            rel
+            for rel in sorted(set(targets))
+            if rel and not self.is_excluded_secret_path(layer2_static, rel)
+        ]
+        if not safe_targets:
+            return
+
+        if self.diff_added is not None:
+            if self.diff_covered_targets is None:
+                return
+            missing = [rel for rel in safe_targets if rel not in self.diff_covered_targets]
+            if not missing:
+                return
+            extra_added, extra_removed = _parse_git_diff_lines(repo_root, self.path_normalizer, targets=missing)
+            if self.diff_removed is None:
+                self.diff_removed = {}
+            for rel, entries in extra_added.items():
+                if not self.is_excluded_secret_path(layer2_static, rel):
+                    self.diff_added[rel] = entries
+            for rel, entries in extra_removed.items():
+                if not self.is_excluded_secret_path(layer2_static, rel):
+                    self.diff_removed[rel] = entries
+            self.diff_covered_targets = self.diff_covered_targets | frozenset(missing)
+            return
+
+        raw_added, raw_removed = _parse_git_diff_lines(repo_root, self.path_normalizer, targets=safe_targets)
+        self.diff_added = {
+            rel: entries
+            for rel, entries in raw_added.items()
+            if not self.is_excluded_secret_path(layer2_static, rel)
+        }
+        self.diff_removed = {
+            rel: entries
+            for rel, entries in raw_removed.items()
+            if not self.is_excluded_secret_path(layer2_static, rel)
+        }
+        self.diff_covered_targets = frozenset(safe_targets)
+
     def diff_added_lines(
         self,
         repo_root: Path,
@@ -575,51 +661,19 @@ class CheckScanCache:
         targets: Sequence[str] | None = None,
     ) -> dict[str, list[tuple[int, str]]]:
         """Return added diff lines per file, excluding forbidden paths before invoking git."""
-        if not self.has_git_dir(repo_root):
-            return {}
+        self._ensure_diff_lines(repo_root, layer2_static, targets=targets)
+        return self.diff_added if self.diff_added is not None else {}
 
-        if targets is None:
-            if self.diff_added is not None and self.diff_covered_targets is None:
-                return self.diff_added
-            raw = _parse_git_diff_added_lines(repo_root, self.path_normalizer, targets=None)
-            filtered = {
-                rel: entries
-                for rel, entries in raw.items()
-                if not self.is_excluded_secret_path(layer2_static, rel)
-            }
-            self.diff_added = filtered
-            self.diff_covered_targets = None
-            return filtered
-
-        safe_targets = [
-            rel
-            for rel in sorted(set(targets))
-            if rel and not self.is_excluded_secret_path(layer2_static, rel)
-        ]
-        if not safe_targets:
-            return {}
-
-        if self.diff_added is not None:
-            if self.diff_covered_targets is None:
-                return self.diff_added
-            missing = [rel for rel in safe_targets if rel not in self.diff_covered_targets]
-            if not missing:
-                return self.diff_added
-            extra = _parse_git_diff_added_lines(repo_root, self.path_normalizer, targets=missing)
-            for rel, entries in extra.items():
-                if not self.is_excluded_secret_path(layer2_static, rel):
-                    self.diff_added[rel] = entries
-            self.diff_covered_targets = self.diff_covered_targets | frozenset(missing)
-            return self.diff_added
-
-        raw = _parse_git_diff_added_lines(repo_root, self.path_normalizer, targets=safe_targets)
-        self.diff_added = {
-            rel: entries
-            for rel, entries in raw.items()
-            if not self.is_excluded_secret_path(layer2_static, rel)
-        }
-        self.diff_covered_targets = frozenset(safe_targets)
-        return self.diff_added
+    def diff_removed_lines(
+        self,
+        repo_root: Path,
+        layer2_static: Mapping[str, Any],
+        *,
+        targets: Sequence[str] | None = None,
+    ) -> dict[str, list[tuple[int, str]]]:
+        """Return removed diff lines per file, excluding forbidden paths before invoking git."""
+        self._ensure_diff_lines(repo_root, layer2_static, targets=targets)
+        return self.diff_removed if self.diff_removed is not None else {}
 
     def walk_root(self, repo_root: Path, root: str) -> list[tuple[str, Path]]:
         """Walk one configured subdirectory and cache the sorted (rel_path, full_path) list."""

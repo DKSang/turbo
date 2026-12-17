@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from harness.core.config import load_config, load_structured_file
 from harness.core.layer2_static.adapters import polyglot_adapters, python_adapter
+from harness.core.layer2_static.adapters.dead_code import DeadCodeVultureCheck
 from harness.core.layer2_static.adapters.base import (
     SubprocessOutcome,
     ToolAdapter,
@@ -28,7 +29,7 @@ from harness.core.layer2_static.adapters.base import (
     split_command,
 )
 from harness.core.runner import discover_checks
-from harness.core.schema import CheckContext, CheckResult, Finding, HarnessConfig, ProjectConfig
+from harness.core.schema import CheckContext, CheckResult, Finding, HarnessConfig, ProjectConfig, render_text
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # engine root (this repo)
 TARGET_REPO = REPO_ROOT / "tests" / "fixtures" / "target_repo"  # stand-in target repo owning harness.yaml
@@ -42,6 +43,7 @@ def _make_ctx(
     strict: bool = False,
     changed_only: bool = False,
     target_files: tuple[str, ...] = (),
+    diff_files: tuple[str, ...] | None = None,
 ) -> CheckContext:
     cfg = HarnessConfig(
         schema_version=1,
@@ -56,6 +58,7 @@ def _make_ctx(
         strict=strict,
         changed_only=changed_only,
         target_files=target_files,
+        diff_files=diff_files,
     )
 
 
@@ -424,8 +427,93 @@ class TestPythonAdapters(unittest.TestCase):
             self.assertIn("Remove pdb", tid[0].fix_hint)
 
             f401 = [f for f in findings if f.rule_id == "L2.PY.RUFF.F401"]
-            self.assertEqual(len(f401), 6)  # 5 capped + 1 info summary
-            self.assertIn("2 more finding(s)", f401[-1].message)
+            self.assertEqual(len(f401), 7)
+            self.assertTrue(all(f.severity == "error" for f in f401))
+
+            check_result = CheckResult.from_findings(
+                findings=findings,
+                checks_run=["l2.python.ruff"],
+                checks_skipped=[],
+                risk_tier=2,
+                mode="fast",
+                scope="code",
+                duration_ms=1.0,
+                strict=True,
+            )
+            self.assertEqual(len(check_result.to_dict()["findings"]), 8)
+            rendered = render_text(check_result, max_per_rule=5)
+            self.assertIn("...and 2 more finding(s) for [L2.PY.RUFF.F401]", rendered)
+
+    def test_tool_adapter_and_vulture_stay_uncapped_in_check_result_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dead_lines = [f"def dead_{i}() -> int:\n    return {i}\n" for i in range(7)]
+            (root / "dead_mod.py").write_text("\n".join(dead_lines), encoding="utf-8")
+
+            vulture_ctx = _make_ctx(
+                root,
+                layer2_static={"dead_code": {"vulture": {"enabled": True}}},
+            )
+            vulture_findings = DeadCodeVultureCheck().run(vulture_ctx)
+            self.assertEqual(len(vulture_findings), 7)
+            self.assertTrue(all(f.rule_id == "L2.PY.VULTURE.UNUSED_FUNCTION" for f in vulture_findings))
+            self.assertTrue(all(f.severity == "error" for f in vulture_findings))
+
+            vulture_result = CheckResult.from_findings(
+                findings=vulture_findings,
+                checks_run=["l2.dead_code.vulture"],
+                checks_skipped=[],
+                risk_tier=2,
+                mode="fast",
+                scope="code",
+                duration_ms=1.0,
+            )
+            vulture_payload = vulture_result.to_dict()
+            self.assertEqual(vulture_payload["summary"]["errors"], 7)
+            self.assertEqual(vulture_payload["summary"]["info"], 0)
+            self.assertEqual(len(vulture_payload["findings"]), 7)
+            self.assertIn("...and 2 more finding(s) for [L2.PY.VULTURE.UNUSED_FUNCTION]", render_text(vulture_result))
+
+            adapter = ToolAdapter(
+                rule_id="L2.TEST.TOOL",
+                tool_name="demo",
+                binary="demo",
+                install_hint="install demo",
+                invariant="demo must succeed",
+            )
+            synthetic = [
+                Finding(
+                    rule_id="L2.TEST.RULE",
+                    layer="L2_STATIC",
+                    scope="code",
+                    severity="error",
+                    path=f"src/m{i}.py",
+                    line=i + 1,
+                    message=f"err {i}",
+                    fix_hint="fix err",
+                )
+                for i in range(7)
+            ]
+            with (
+                patch("shutil.which", return_value="/usr/bin/demo"),
+                patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["demo"], 1, stdout="err", stderr=""),
+                ),
+            ):
+                adapter_findings = adapter.run_and_parse(vulture_ctx, parser=lambda _out, _c: synthetic)
+            self.assertEqual(len(adapter_findings), 7)
+            adapter_payload = CheckResult.from_findings(
+                findings=adapter_findings,
+                checks_run=["demo"],
+                checks_skipped=[],
+                risk_tier=2,
+                mode="fast",
+                scope="code",
+                duration_ms=1.0,
+            ).to_dict()
+            self.assertEqual(adapter_payload["summary"]["errors"], 7)
+            self.assertEqual(len(adapter_payload["findings"]), 7)
 
     def test_tach_issue_877_remediation_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -545,6 +633,224 @@ class TestPythonAdapters(unittest.TestCase):
             self.assertEqual(pytest_findings[0].severity, "error")
             self.assertEqual(pytest_findings[0].path, "tests/unit/test_demo.py")
             self.assertIn("test_param[hello world]", pytest_findings[1].message)
+
+    def test_mypy_fast_unscoped_diff_scoped_and_full_mode(self) -> None:
+        mypy_check = python_adapter.PythonMypyCheck()
+        self.assertTrue(mypy_check.fast)
+        self.assertEqual(mypy_check.file_scope, "repo_wide")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "pkg").mkdir(parents=True)
+            (root / "scripts").mkdir(parents=True)
+            (root / "tests" / "unit").mkdir(parents=True)
+            (root / "src" / "pkg" / "mod.py").write_text("x: int = 1\n", encoding="utf-8")
+            (root / "src" / "pkg" / "untouched.py").write_text("y: int = 2\n", encoding="utf-8")
+            (root / "scripts" / "tool.py").write_text("z = 3\n", encoding="utf-8")
+            (root / "tests" / "unit" / "test_mod.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+
+            py_cfg = {
+                "python": {
+                    "enabled": True,
+                    "mypy_strict_paths": ["src/pkg"],
+                    "mypy_cmd": "mypy --strict --config-file mypy.ini src/pkg",
+                }
+            }
+
+            recorded: list[list[str]] = []
+
+            def _fake_mypy(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                recorded.append(cmd)
+                if "src/pkg/mod.py" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="src/pkg/mod.py:1: error: Incompatible types  [assignment]\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/mypy"),
+                patch("subprocess.run", side_effect=_fake_mypy),
+            ):
+                unscoped_fast = mypy_check.run(_make_ctx(root, mode="fast", layer2_static=py_cfg))
+                self.assertEqual(unscoped_fast, [])
+                self.assertEqual(recorded, [])
+
+                outside_strict = mypy_check.run(
+                    _make_ctx(
+                        root,
+                        mode="fast",
+                        layer2_static=py_cfg,
+                        diff_files=("scripts/tool.py", "tests/unit/test_mod.py", "docs/readme.md"),
+                    )
+                )
+                self.assertEqual(outside_strict, [])
+                self.assertEqual(recorded, [])
+
+                diff_findings = mypy_check.run(
+                    _make_ctx(
+                        root,
+                        mode="fast",
+                        layer2_static=py_cfg,
+                        diff_files=("src/pkg/mod.py", "scripts/tool.py", "tests/unit/test_mod.py"),
+                    )
+                )
+                self.assertEqual(len(diff_findings), 1)
+                self.assertEqual(diff_findings[0].rule_id, "L2.PY.MYPY.assignment")
+                self.assertEqual(len(recorded), 1)
+                self.assertIn("--strict", recorded[0])
+                self.assertIn("--config-file", recorded[0])
+                self.assertIn("mypy.ini", recorded[0])
+                self.assertIn("src/pkg/mod.py", recorded[0])
+                self.assertNotIn("src/pkg", recorded[0])
+                self.assertNotIn("src/pkg/untouched.py", recorded[0])
+
+                recorded.clear()
+                changed_only_findings = mypy_check.run(
+                    _make_ctx(
+                        root,
+                        mode="fast",
+                        changed_only=True,
+                        target_files=("src/pkg/mod.py",),
+                        layer2_static=py_cfg,
+                    )
+                )
+                self.assertEqual(len(changed_only_findings), 1)
+                self.assertEqual(len(recorded), 1)
+                self.assertIn("src/pkg/mod.py", recorded[0])
+
+                recorded.clear()
+                full_findings = mypy_check.run(_make_ctx(root, mode="full", layer2_static=py_cfg))
+                self.assertEqual(full_findings, [])
+                self.assertEqual(len(recorded), 1)
+                self.assertIn("src/pkg", recorded[0])
+                self.assertNotIn("src/pkg/mod.py", recorded[0])
+
+    def test_pytest_gate_fast_unscoped_diff_scoped_and_full_mode(self) -> None:
+        pytest_check = python_adapter.PythonPytestGateCheck()
+        self.assertTrue(pytest_check.fast)
+        self.assertEqual(pytest_check.file_scope, "repo_wide")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "src/pkg/subpkg/worker.py",
+                "src/pkg/other/helper.py",
+                "src/pkg/env.py",
+                "src/top.py",
+                "tests/unit/subpkg/test_worker.py",
+                "tests/unit/test_other.py",
+                "tests/unit/test_env.py",
+                "tests/test_top.py",
+                "tests/unit/extra/test_extra.py",
+                "tests/misc/test_misc.py",
+                "tests/e2e/test_live.py",
+            ):
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("pass\n", encoding="utf-8")
+
+            py_cfg = {
+                "python": {
+                    "enabled": True,
+                    "unit_test_cmd": (
+                        "pytest -q -k fast -m not_slow -c pyproject.toml --maxfail 2 -o log_cli=false tests/unit"
+                    ),
+                    "e2e_collect_cmd": "pytest -q --collect-only tests/e2e",
+                }
+            }
+
+            recorded: list[list[str]] = []
+
+            def _fake_pytest(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                recorded.append(cmd)
+                if "tests/unit/test_env.py" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="FAILED tests/unit/test_env.py::test_x - AssertionError\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/pytest"),
+                patch("subprocess.run", side_effect=_fake_pytest),
+            ):
+                self.assertEqual(pytest_check.run(_make_ctx(root, mode="fast", layer2_static=py_cfg)), [])
+                self.assertEqual(recorded, [])
+
+                self.assertEqual(
+                    pytest_check.run(
+                        _make_ctx(
+                            root,
+                            mode="fast",
+                            layer2_static=py_cfg,
+                            diff_files=("docs/guide.md", "tests/e2e/test_live.py"),
+                        )
+                    ),
+                    [],
+                )
+                self.assertEqual(recorded, [])
+
+                diff_findings = pytest_check.run(
+                    _make_ctx(
+                        root,
+                        mode="fast",
+                        layer2_static=py_cfg,
+                        diff_files=(
+                            "src/pkg/subpkg/worker.py",
+                            "src/pkg/other/helper.py",
+                            "src/pkg/env.py",
+                            "src/top.py",
+                            "tests/unit/extra/test_extra.py",
+                            "tests/misc/test_misc.py",
+                            "tests/e2e/test_live.py",
+                        ),
+                    )
+                )
+                self.assertEqual(len(diff_findings), 1)
+                self.assertEqual(diff_findings[0].path, "tests/unit/test_env.py")
+                self.assertEqual(len(recorded), 1)
+                cmd = recorded[0]
+                self.assertNotIn("--collect-only", cmd)
+                self.assertNotIn("tests/unit", cmd)
+                self.assertNotIn("tests/e2e/test_live.py", cmd)
+                for flag_tok in ("-q", "-k", "fast", "-m", "not_slow", "-c", "pyproject.toml", "--maxfail", "2", "-o", "log_cli=false"):
+                    self.assertIn(flag_tok, cmd)
+                expected_targets = {
+                    "tests/unit/subpkg",
+                    "tests/unit/test_other.py",
+                    "tests/unit/test_env.py",
+                    "tests/test_top.py",
+                    "tests/unit/extra/test_extra.py",
+                    "tests/misc/test_misc.py",
+                }
+                self.assertEqual(set(cmd[-len(expected_targets) :]), expected_targets)
+
+                recorded.clear()
+                changed_only_pytest = pytest_check.run(
+                    _make_ctx(
+                        root,
+                        mode="fast",
+                        changed_only=True,
+                        target_files=("src/pkg/env.py",),
+                        layer2_static=py_cfg,
+                    )
+                )
+                self.assertEqual(len(changed_only_pytest), 1)
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(recorded[0][-1], "tests/unit/test_env.py")
+
+                recorded.clear()
+                full_findings = pytest_check.run(_make_ctx(root, mode="full", layer2_static=py_cfg))
+                self.assertEqual(full_findings, [])
+                self.assertEqual(len(recorded), 2)
+                self.assertIn("tests/unit", recorded[0])
+                self.assertIn("--collect-only", recorded[1])
+                self.assertIn("tests/e2e", recorded[1])
 
     def test_python_default_mode_real_errors_windows_tach_ty_multiline_and_pytest_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -831,6 +831,18 @@ class CheckContext:
             targets=targets,
         )
 
+    def cached_diff_removed_lines(
+        self,
+        *,
+        targets: Sequence[str] | None = None,
+    ) -> dict[str, list[tuple[int, str]]]:
+        """Return removed diff lines per file, excluding forbidden paths before invoking git."""
+        return self._scan_cache.diff_removed_lines(
+            self.repo_root,
+            self.config.layer2_static,
+            targets=targets,
+        )
+
     def cached_walk_roots(self, roots: tuple[str, ...]) -> list[tuple[str, Path]]:
         """Return root-level files plus cached walks of configured roots."""
         return self._scan_cache.walk_roots(self.repo_root, roots)
