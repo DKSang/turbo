@@ -140,7 +140,7 @@ describe("the Reviewer's commits", () => {
 });
 
 describe("the Reviewer prompt", () => {
-  it("carries the task, points at the repo's own instructions and runs the two review skills in order, with no shell expressions", async () => {
+  it("carries the task, points at the repo's own instructions and runs the two self-contained review passes in order, with no external skills or shell expressions", async () => {
     const repo = buildTargetRepo([ready]);
     const revLog = recordFile();
 
@@ -151,10 +151,13 @@ describe("the Reviewer prompt", () => {
     expect(prompt).toContain("Add a greeting");
     expect(prompt).toContain("Add a greeting file that says hello.");
     for (const pointer of ["AGENTS.md", "CLAUDE.md", "GLOSSARY.md", "docs/adr/"]) expect(before).toContain(pointer);
-    const standards = before.indexOf("mattpocock-skills:code-review");
-    const correctness = before.indexOf("code-review medium --fix");
+    const standards = before.indexOf("Standards-and-Spec review");
+    const correctness = before.indexOf("Correctness review with fixing");
     expect(standards).toBeGreaterThan(-1);
     expect(correctness).toBeGreaterThan(standards);
+    expect(before).toContain("main...HEAD");
+    expect(before).not.toContain("mattpocock-skills");
+    expect(before).not.toContain("Skill tool");
     expect(before).toContain("<promise>COMPLETE</promise>");
     expect(before).toContain("<review-findings>");
     for (const severity of ['"important"', '"pre_existing"', '"nit"']) expect(before).toContain(severity);

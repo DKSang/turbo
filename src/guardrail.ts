@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -167,8 +167,33 @@ export function turboRoot(): string {
   return dir;
 }
 
-/** The Python executable that runs the engine and the hooks: the given one, else `$TURBO_PYTHON`, else `python`. */
-export const pythonExe = (explicit?: string): string => explicit ?? process.env.TURBO_PYTHON ?? "python";
+function findRepoVenvPython(repoRoot: string): string | undefined {
+  const candidates =
+    process.platform === "win32"
+      ? [path.join(repoRoot, ".venv", "Scripts", "python.exe"), path.join(repoRoot, ".venv", "bin", "python")]
+      : [path.join(repoRoot, ".venv", "bin", "python"), path.join(repoRoot, ".venv", "Scripts", "python.exe")];
+  for (const candidate of candidates) {
+    try {
+      const st = statSync(candidate);
+      if (st.isFile() && st.size > 0) return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
+/** The Python executable that runs the engine and the hooks: the given one, else `$TURBO_PYTHON`, else target `.venv` Python, else `python`. */
+export function pythonExe(explicit?: string, repoRoot?: string): string {
+  const direct = explicit?.trim();
+  if (direct) return direct;
+  const envPython = process.env.TURBO_PYTHON?.trim();
+  if (envPython) return envPython;
+  const trimmedRoot = repoRoot?.trim();
+  if (trimmedRoot) {
+    const venvPython = findRepoVenvPython(trimmedRoot);
+    if (venvPython) return venvPython;
+  }
+  return "python";
+}
 
 /** The target repo's own guardrail configuration file in its main checkout, if it has one. */
 export function repoGuardrailConfig(repoRoot: string): string | undefined {
@@ -356,9 +381,9 @@ function fingerprintWatchedFiles(files: readonly string[]): string {
 async function resolvePolicyHash(
   root: string,
   repoConfig: string | undefined,
-  options: { python?: string; today?: string },
+  options: { repoRoot?: string; python?: string; today?: string },
 ): Promise<PolicyHashOutcome> {
-  const python = pythonExe(options.python);
+  const python = pythonExe(options.python, options.repoRoot);
   const effectiveToday = options.today ?? new Date().toISOString().slice(0, 10);
   const memoKey = JSON.stringify([root, repoConfig ?? "", python]);
   const validTodayFormat = /^\d{4}-\d{2}-\d{2}$/.test(effectiveToday);
@@ -435,10 +460,10 @@ async function runSingleLayerTimed(
   layer: GuardrailLayer,
   worktreePath: string,
   extraArgs: string[],
-  options: { python?: string; changeSummary?: ChangeSummary },
+  options: { repoRoot?: string; python?: string; changeSummary?: ChangeSummary },
 ): Promise<TimedGuardrailResult> {
   const root = turboRoot();
-  const python = pythonExe(options.python);
+  const python = pythonExe(options.python, options.repoRoot ?? worktreePath);
   const { scopeArgs, stdin } = scopeInputArgs(options.changeSummary);
   const args = [path.join(root, "harness", "cli.py"), "--repo-root", worktreePath, "check", "--fast", "--format", "json", ...scopeArgs, ...extraArgs];
   const started = performance.now();
@@ -489,7 +514,7 @@ async function runLayersOnceTimed(
   options: { repoRoot?: string; python?: string; changeSummary?: ChangeSummary },
 ): Promise<TimedGuardrailResult[]> {
   const root = turboRoot();
-  const python = pythonExe(options.python);
+  const python = pythonExe(options.python, options.repoRoot ?? worktreePath);
   const repoConfig = options.repoRoot ? repoGuardrailConfig(options.repoRoot) : undefined;
   const expectedLayers: GuardrailLayer[] = repoConfig ? ["turbo", "repo"] : ["turbo"];
   const { scopeArgs, stdin } = scopeInputArgs(options.changeSummary);
@@ -818,7 +843,11 @@ export function createGuardrailGate(gateOptions: GuardrailGateOptions = {}): Gua
 
       const repoConfig = gateOptions.repoRoot ? repoGuardrailConfig(gateOptions.repoRoot) : undefined;
       const expectedLayers: GuardrailLayer[] = repoConfig ? ["turbo", "repo"] : ["turbo"];
-      const policy = await resolvePolicyHash(root, repoConfig, { python: gateOptions.python, today: gateOptions.today });
+      const policy = await resolvePolicyHash(root, repoConfig, {
+        repoRoot: gateOptions.repoRoot ?? worktreePath,
+        python: gateOptions.python,
+        today: gateOptions.today,
+      });
       if (!policy.ok) {
         const ran_at = new Date().toISOString();
         const timed = expectedLayers.map((layer) => ({

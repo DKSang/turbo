@@ -202,10 +202,10 @@ async function syncBranchToTargetRepo(repoRoot: string, worktreeRoot: string, br
   return fetched.exitCode === 0;
 }
 
-async function validateRunRecord(recordPath: string, python?: string): Promise<void> {
+async function validateRunRecord(recordPath: string, python?: string, repoRoot?: string): Promise<void> {
   const script = path.join(turboRoot(), "harness", "validate_run_record.py");
   try {
-    await execFileAsync(pythonExe(python), [script, recordPath], {
+    await execFileAsync(pythonExe(python, repoRoot), [script, recordPath], {
       encoding: "utf8",
       env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" },
     });
@@ -568,7 +568,7 @@ export async function swarmHandoff(options: SwarmHandoffOptions): Promise<{ exit
     record.finished_at = new Date().toISOString();
 
     const evidencePath = writeTaskRecord({ id: manifest.runId!, dir: manifest.runDir! }, record);
-    await validateRunRecord(evidencePath, options.python);
+    await validateRunRecord(evidencePath, options.python, manifest.repoRoot);
 
     setStatus(hostTask, outcome);
     const rounds = fixRounds === 0 ? "" : ` after ${fixRounds} fix round${fixRounds === 1 ? "" : "s"}`;

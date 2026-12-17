@@ -71,7 +71,7 @@ export interface SafetySessionOptions {
   taskId: string;
   /** Stage Antigravity `.agents/hooks.json` and per-session `--settings` upfront so provider construction stays pure. */
   antigravity?: boolean;
-  /** Python executable; defaults to `$TURBO_PYTHON` or `python`. */
+  /** Python executable; defaults to `$TURBO_PYTHON`, target `.venv` Python, or `python`. */
   python?: string;
 }
 
@@ -256,7 +256,7 @@ export function readDenialLog(denialLog: string): HookDenial[] {
  */
 export async function openSafetySession(o: SafetySessionOptions): Promise<SafetySession> {
   const root = turboRoot();
-  const python = pythonExe(o.python);
+  const python = pythonExe(o.python, o.repoRoot);
   const script = path.join(root, "harness", "core", "turbo_hook.py");
   const hooksDir = path.join(o.runDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });

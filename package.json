@@ -12,7 +12,7 @@
     "turbo": "npm run build --silent && node dist/src/bin.js",
     "bench:gate": "npm run build --silent && node dist/src/gate-bench-bin.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
+    "test": "npm run build --silent && vitest run",
     "test:fast": "vitest run test/scaffold.test.ts test/vitest-config.test.ts test/repo-context.test.ts test/model-config.test.ts",
     "test:e2e": "vitest run",
     "test:py": "python -m unittest discover -s tests/unit/harness -t . -q",
