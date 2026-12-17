@@ -11,7 +11,6 @@ from typing import Any, Mapping, Sequence
 from harness.core.layer2_static.adapters.base import (
     SubprocessOutcome,
     ToolAdapter,
-    cap_findings,
     enabled_layer2_section,
     ensure_flag,
     execution_error_finding,
@@ -1090,7 +1089,7 @@ class SqlglotAstCheck:
                     severity=severity,
                 )
             )
-        return cap_findings(findings)
+        return findings
 
 
 @dataclass

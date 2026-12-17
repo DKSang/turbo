@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from harness.core.schema import (
     CheckContext,
@@ -61,9 +63,12 @@ _ESLINT_RULE_RE = re.compile(
 _METADATA_RE = re.compile(
     r"reason:\s*([^|\n]+?)\s*\|\s*owner:\s*([^|\n]+?)\s*\|\s*expires:\s*(\d{4}-\d{2}-\d{2})"
 )
-_PY_SKIP_RE = re.compile(r"\b(?:pytest\.mark\.skip|pytest\.skip|unittest\.skip)\b(?!\s*(?:If|Unless)\b)")
+_PY_SKIP_RE = re.compile(
+    r"\b(?:pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail)|unittest\.skip)\b(?!\s*(?:If|Unless)\b)"
+)
 _JS_SKIP_ONLY_RE = re.compile(r"\b(?:describe|it|test|context|suite)\.(?:skip|only)\s*\(")
 _ASSERT_TRUE_RE = re.compile(r"\bassert\s+True\b")
+_ASSERT_STMT_RE = re.compile(r"(?:^|[;:])\s*assert(?=\s|\(|\\|$)")
 
 @dataclass(frozen=True)
 class _InlineMetadata:
@@ -296,6 +301,98 @@ def _evaluate_coded_suppression(
     ]
 
 
+def _find_python_assert_lines(text: str) -> list[int]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        lines: set[int] = set()
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type == tokenize.NAME and tok.string == "assert":
+                    lines.add(tok.start[0])
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return sorted(lines)
+    return sorted({node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)})
+
+
+def _strip_line_strings_and_comments(
+    line_text: str,
+    triple_delim: str | None,
+) -> tuple[str, str | None]:
+    n = len(line_text)
+    i = 0
+    if triple_delim is not None:
+        while i < n:
+            if line_text[i] == "\\":
+                i += 2
+                continue
+            if line_text.startswith(triple_delim, i):
+                i += 3
+                triple_delim = None
+                break
+            i += 1
+        if triple_delim is not None:
+            return "", triple_delim
+
+    code_parts: list[str] = []
+    in_single: str | None = None
+    while i < n:
+        ch = line_text[i]
+        if ch == "\\":
+            if in_single is None:
+                code_parts.append(ch)
+                if i + 1 < n:
+                    code_parts.append(line_text[i + 1])
+            i += 2
+            continue
+        if in_single is not None:
+            if ch == in_single:
+                in_single = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line_text.startswith('"""', i) or line_text.startswith("'''", i):
+            delim = line_text[i : i + 3]
+            i += 3
+            closed = False
+            while i < n:
+                if line_text[i] == "\\":
+                    i += 2
+                    continue
+                if line_text.startswith(delim, i):
+                    i += 3
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return "".join(code_parts), delim
+            continue
+        if ch in ('"', "'"):
+            in_single = ch
+            i += 1
+            continue
+        code_parts.append(ch)
+        i += 1
+
+    return "".join(code_parts), None
+
+
+def _removed_assert_lines(removed_entries: Sequence[tuple[int, str]]) -> list[int]:
+    lines: list[int] = []
+    triple_delim: str | None = None
+    prev_line: int | None = None
+    for line_no, raw_line in removed_entries:
+        if prev_line is not None and line_no != prev_line + 1:
+            triple_delim = None
+        prev_line = line_no
+        code_only, triple_delim = _strip_line_strings_and_comments(raw_line, triple_delim)
+        if code_only and _ASSERT_STMT_RE.search(code_only):
+            lines.append(line_no)
+    return lines
+
+
 def _find_python_assert_true_lines(text: str) -> list[int]:
     if not _ASSERT_TRUE_RE.search(text):
         return []
@@ -338,11 +435,16 @@ class EscapeHatchCheck:
         has_git = ctx.has_git_dir()
 
         diff_lines: dict[str, list[tuple[int, str]]] = {}
+        diff_removed_lines: dict[str, list[tuple[int, str]]] = {}
         untracked: set[str] = set()
         if ctx.changed_only and has_git and target_files:
             target_rels = [rel for rel, _ in target_files]
             diff_lines = ctx.cached_diff_added_lines(targets=target_rels)
-            missing = [rel for rel in target_rels if rel not in diff_lines]
+            diff_removed_lines = ctx.cached_diff_removed_lines(targets=target_rels)
+            missing = [
+                rel for rel in target_rels
+                if rel not in diff_lines and rel not in diff_removed_lines
+            ]
             if missing:
                 untracked = ctx.cached_untracked_set(targets=missing)
 
@@ -353,18 +455,22 @@ class EscapeHatchCheck:
             is_test = is_python and _is_test_file(rel_path)
 
             allowed_lines: set[int] | None = None
+            has_added_cand = True
+            has_removed_assert_cand = False
             if ctx.changed_only and has_git:
-                if rel_path in diff_lines:
-                    added_entries = diff_lines[rel_path]
+                if rel_path in diff_lines or rel_path in diff_removed_lines:
+                    added_entries = diff_lines.get(rel_path, [])
                     allowed_lines = {ln for ln, _ in added_entries}
                     added_joined = "\n".join(txt for _, txt in added_entries)
                     added_low = added_joined.lower()
-                    has_cand = (
+                    has_added_cand = (
                         (
                             "noqa" in added_low
                             or ("ignore" in added_joined and "type:" in added_joined)
                             or "pytest.mark.skip" in added_joined
                             or "pytest.skip" in added_joined
+                            or "pytest.mark.xfail" in added_joined
+                            or "pytest.xfail" in added_joined
                             or "unittest.skip" in added_joined
                             or (is_test and "assert" in added_joined)
                         )
@@ -376,7 +482,10 @@ class EscapeHatchCheck:
                             or ".only(" in added_joined
                         )
                     )
-                    if not has_cand:
+                    has_removed_assert_cand = is_test and any(
+                        "assert" in txt for _, txt in diff_removed_lines.get(rel_path, [])
+                    )
+                    if not has_added_cand and not has_removed_assert_cand:
                         continue
                 elif rel_path in untracked:
                     allowed_lines = None
@@ -388,13 +497,19 @@ class EscapeHatchCheck:
                 continue
 
             low = text.lower()
-            need_comments = (
+            need_comments = has_added_cand and (
                 ("noqa" in low or ("ignore" in text and "type:" in text))
                 if is_python
                 else ("@ts-" in text or "eslint-disable" in text)
             )
-            need_skip_scan = (
-                ("pytest.mark.skip" in text or "pytest.skip" in text or "unittest.skip" in text)
+            need_skip_scan = has_added_cand and (
+                (
+                    "pytest.mark.skip" in text
+                    or "pytest.skip" in text
+                    or "pytest.mark.xfail" in text
+                    or "pytest.xfail" in text
+                    or "unittest.skip" in text
+                )
                 if is_python
                 else (".skip(" in text or ".only(" in text)
             )
@@ -451,7 +566,7 @@ class EscapeHatchCheck:
                             )
                         )
 
-            if is_test:
+            if is_test and has_added_cand:
                 for line_no in _find_python_assert_true_lines(text):
                     if allowed_lines is not None and line_no not in allowed_lines:
                         continue
@@ -471,6 +586,34 @@ class EscapeHatchCheck:
                             ),
                         )
                     )
+
+            if ctx.changed_only and has_git and is_test and has_removed_assert_cand:
+                removed_asserts = _removed_assert_lines(diff_removed_lines.get(rel_path, []))
+                if removed_asserts:
+                    added_set = allowed_lines if allowed_lines is not None else set()
+                    added_asserts = [
+                        ln for ln in _find_python_assert_lines(text) if ln in added_set
+                    ]
+                    if len(removed_asserts) > len(added_asserts):
+                        findings.append(
+                            Finding(
+                                rule_id="L2.ESC.TEST_WEAKENING",
+                                layer="L2_STATIC",
+                                scope="code",
+                                severity="error",
+                                path=rel_path,
+                                line=removed_asserts[0],
+                                message=(
+                                    f"Net test assertion deletion: removed {len(removed_asserts)} assert statement(s) "
+                                    f"but added {len(added_asserts)}."
+                                ),
+                                invariant="Modifying existing Python test files must not delete assertions without replacement.",
+                                fix_hint=(
+                                    "Restore the deleted assert statement(s) or replace them with equally strong assertions.\n"
+                                    "If removing obsolete test cases intentionally, obtain an approved waiver in harness/project/exceptions.yaml."
+                                ),
+                            )
+                        )
 
         return findings
 

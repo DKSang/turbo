@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 from harness.core.layer2_static.adapters.base import (
     SubprocessOutcome,
@@ -65,6 +66,66 @@ _RUFF_FLAGS_WITH_VALUE: frozenset[str] = frozenset(
     }
 )
 
+_MYPY_FLAGS_WITH_VALUE: frozenset[str] = frozenset(
+    {
+        "--config-file",
+        "--python-version",
+        "-p",
+        "--package",
+        "-m",
+        "--module",
+        "--exclude",
+        "--follow-imports",
+        "--cache-dir",
+        "--platform",
+        "--enable-error-code",
+        "--disable-error-code",
+        "--package-root",
+    }
+)
+
+_PYTEST_FLAGS_WITH_VALUE: frozenset[str] = frozenset(
+    {
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "--override-ini",
+        "--maxfail",
+        "--rootdir",
+        "--tb",
+        "--capture",
+        "--show-capture",
+        "--durations",
+        "--durations-min",
+        "--junitxml",
+        "--junit-xml",
+        "--junit-prefix",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-file",
+        "--log-file-level",
+        "--basetemp",
+        "--confcutdir",
+        "--import-mode",
+        "--assert",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "-W",
+        "--pythonwarnings",
+        "-n",
+        "--dist",
+        "--tx",
+        "-p",
+        "-r",
+        "--color",
+        "--verbosity",
+    }
+)
+
 
 def _python_config(ctx: CheckContext) -> dict[str, Any] | None:
     raw = ctx.config.layer2_static.get("python")
@@ -83,21 +144,147 @@ def _str_list(raw: Any) -> list[str]:
     return []
 
 
-def _changed_python_files(ctx: CheckContext, roots: Sequence[str]) -> list[str]:
-    source_files = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
+def _changed_candidate_paths(ctx: CheckContext) -> tuple[str, ...]:
+    if ctx.diff_files is not None:
+        return ctx.diff_files
+    if ctx.changed_only:
+        return ctx.target_files
+    return ()
+
+
+def _filter_existing_python_files(
+    ctx: CheckContext,
+    candidates: Sequence[str],
+    roots: Sequence[str],
+) -> list[str]:
     norm_roots = [normalize_posix_path(r).rstrip("/") for r in roots if r.strip()]
+    allow_all = not norm_roots or any(r in {"", "."} for r in norm_roots)
     matched: list[str] = []
-    for rel in source_files:
-        if not rel.endswith(".py"):
+    seen: set[str] = set()
+    for raw in candidates:
+        rel = normalize_posix_path(raw, ctx.repo_root)
+        if not rel or rel in seen or not rel.endswith(".py"):
             continue
         if not (ctx.repo_root / rel).is_file():
             continue
-        if norm_roots and not any(
+        if not allow_all and not any(
             rel == root or rel.startswith(f"{root}/") for root in norm_roots
         ):
             continue
+        seen.add(rel)
         matched.append(rel)
     return matched
+
+
+def _changed_python_files(ctx: CheckContext, roots: Sequence[str]) -> list[str]:
+    source_files = ctx.target_files if ctx.changed_only else (ctx.scope_files or ())
+    return _filter_existing_python_files(ctx, source_files, roots)
+
+
+def _dir_has_unit_tests(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return any(directory.glob("test_*.py")) or any(directory.glob("*_test.py"))
+
+
+def _map_changed_unit_tests(ctx: CheckContext, candidates: Sequence[str]) -> list[str]:
+    dir_targets: set[str] = set()
+    file_targets: set[str] = set()
+
+    def _add_file(rel_candidate: str) -> bool:
+        if (ctx.repo_root / rel_candidate).is_file():
+            file_targets.add(rel_candidate)
+            return True
+        return False
+
+    def _add_dir(rel_candidate: str) -> bool:
+        if (ctx.repo_root / rel_candidate).is_dir():
+            dir_targets.add(rel_candidate)
+            return True
+        return False
+
+    for raw in candidates:
+        rel = normalize_posix_path(raw, ctx.repo_root)
+        if not rel or not rel.endswith(".py"):
+            continue
+        parts = rel.split("/")
+        name = Path(rel).name
+        stem = Path(rel).stem
+
+        if parts[0] in {"tests", "test"}:
+            if len(parts) >= 2 and parts[1] == "e2e":
+                continue
+            if not (ctx.repo_root / rel).is_file():
+                continue
+            if name.startswith("test_") or name.endswith("_test.py"):
+                file_targets.add(rel)
+            elif len(parts) >= 2 and parts[1] == "unit":
+                parent_rel = Path(rel).parent.as_posix()
+                if _dir_has_unit_tests(ctx.repo_root / parent_rel):
+                    dir_targets.add(parent_rel)
+                else:
+                    file_targets.add(rel)
+            continue
+
+        inner = parts[1:] if parts[0] == "src" and len(parts) > 1 else parts
+        if len(inner) >= 3:
+            pkg, subpkg = inner[0], inner[1]
+            matched = (
+                _add_dir(f"tests/unit/{subpkg}")
+                or _add_file(f"tests/unit/test_{subpkg}.py")
+                or _add_file(f"tests/unit/{subpkg}_test.py")
+                or _add_dir(f"tests/unit/{pkg}/{subpkg}")
+                or _add_file(f"tests/unit/{pkg}/test_{subpkg}.py")
+            )
+            if not matched and subpkg not in {"e2e", "fixtures"}:
+                matched = (
+                    _add_dir(f"tests/{subpkg}")
+                    or _add_file(f"tests/test_{subpkg}.py")
+                )
+            if not matched and stem != "__init__":
+                matched = (
+                    _add_file(f"tests/unit/test_{stem}.py")
+                    or _add_file(f"tests/unit/{stem}_test.py")
+                    or _add_file(f"tests/test_{stem}.py")
+                    or _add_file(f"tests/unit/{pkg}/test_{stem}.py")
+                )
+            if not matched and parts[0] != "src":
+                _add_dir(f"tests/unit/{pkg}")
+            continue
+
+        if len(inner) == 2:
+            pkg = inner[0]
+            if stem != "__init__":
+                matched = (
+                    _add_file(f"tests/unit/test_{stem}.py")
+                    or _add_file(f"tests/unit/{stem}_test.py")
+                    or _add_file(f"tests/test_{stem}.py")
+                    or _add_file(f"tests/{stem}_test.py")
+                    or _add_file(f"tests/unit/{pkg}/test_{stem}.py")
+                    or _add_file(f"tests/{pkg}/test_{stem}.py")
+                )
+                if not matched and pkg not in {"e2e", "fixtures"}:
+                    _add_dir(f"tests/unit/{pkg}")
+            else:
+                (
+                    _add_dir(f"tests/unit/{pkg}")
+                    or _add_file(f"tests/unit/test_{pkg}.py")
+                    or _add_file(f"tests/test_{pkg}.py")
+                )
+            continue
+
+        if stem != "__init__":
+            (
+                _add_file(f"tests/unit/test_{stem}.py")
+                or _add_file(f"tests/unit/{stem}_test.py")
+                or _add_file(f"tests/test_{stem}.py")
+                or _add_file(f"tests/{stem}_test.py")
+            )
+
+    kept_files = {
+        f for f in file_targets if not any(f.startswith(f"{d}/") for d in dir_targets)
+    }
+    return sorted(dir_targets | kept_files)
 
 
 def _replace_positional_targets(
@@ -708,12 +895,12 @@ class PythonTachCheck:
 
 @dataclass
 class PythonMypyCheck:
-    """Run mypy in --full mode when configured in layer2_static.python."""
+    """Run mypy (diff-scoped in --fast / changed mode, full repo in --full mode) when configured."""
 
     id: str = "l2.python.mypy"
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
-    fast: bool = False
+    fast: bool = True
     file_scope: FileScope = "repo_wide"
 
     def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
@@ -729,9 +916,13 @@ class PythonMypyCheck:
         if not mypy_cmd and not sec.get("mypy_enabled"):
             return []
 
+        scoped = ctx.mode != "full" or ctx.changed_only or ctx.diff_files is not None
         changed_py: list[str] = []
-        if ctx.changed_only:
-            changed_py = _changed_python_files(ctx, strict_paths)
+        if scoped:
+            candidates = _changed_candidate_paths(ctx)
+            if not candidates:
+                return []
+            changed_py = _filter_existing_python_files(ctx, candidates, strict_paths)
             if not changed_py:
                 return []
 
@@ -746,11 +937,11 @@ class PythonMypyCheck:
 
         def _transform(args: tuple[str, ...]) -> Sequence[str]:
             updated = list(args)
-            if ctx.changed_only:
+            if scoped:
                 updated = _replace_positional_targets(
                     updated,
                     changed_py,
-                    frozenset({"--config-file", "--python-version", "-p", "-m"}),
+                    _MYPY_FLAGS_WITH_VALUE,
                 )
             updated = ensure_flag(updated, "--show-error-codes")
             updated = ensure_flag(updated, "--no-error-summary")
@@ -807,12 +998,12 @@ class PythonImportLinterCheck:
 
 @dataclass
 class PythonPytestGateCheck:
-    """Run offline unit test and optional e2e test-collection gate in --full mode."""
+    """Run targeted unit tests in --fast / changed mode and full unit + e2e collection in --full mode."""
 
     id: str = "l2.python.pytest"
     layer: Layer = "L2_STATIC"
     scope: Scope = "code"
-    fast: bool = False
+    fast: bool = True
     file_scope: FileScope = "repo_wide"
 
     def effective_config_key(self, config: HarnessConfig, risk_tier: RiskTier) -> Any:
@@ -828,6 +1019,18 @@ class PythonPytestGateCheck:
         if not unit_cmd and not e2e_collect_cmd:
             return []
 
+        scoped = ctx.mode != "full" or ctx.changed_only or ctx.diff_files is not None
+        mapped_targets: list[str] = []
+        if scoped:
+            if not unit_cmd:
+                return []
+            candidates = _changed_candidate_paths(ctx)
+            if not candidates:
+                return []
+            mapped_targets = _map_changed_unit_tests(ctx, candidates)
+            if not mapped_targets:
+                return []
+
         adapter = ToolAdapter(
             rule_id="L2.PY.PYTEST",
             tool_name="pytest",
@@ -838,16 +1041,34 @@ class PythonPytestGateCheck:
             timeout_seconds=180.0,
         )
 
-        cmds: list[tuple[Any, tuple[str, ...], str]] = []
+        cmds: list[
+            tuple[
+                Any,
+                tuple[str, ...],
+                str,
+                Callable[[tuple[str, ...]], Sequence[str]] | None,
+            ]
+        ] = []
         if unit_cmd:
-            cmds.append((unit_cmd, ("-q", "tests/unit"), "Offline unit tests"))
-        if e2e_collect_cmd:
-            cmds.append((e2e_collect_cmd, ("-q", "--collect-only", "tests/e2e"), "E2E test collection"))
+            unit_transform: Callable[[tuple[str, ...]], Sequence[str]] | None = (
+                (
+                    lambda args: _replace_positional_targets(
+                        args,
+                        mapped_targets,
+                        _PYTEST_FLAGS_WITH_VALUE,
+                    )
+                )
+                if scoped
+                else None
+            )
+            cmds.append((unit_cmd, ("-q", "tests/unit"), "Offline unit tests", unit_transform))
+        if e2e_collect_cmd and ctx.mode != "fast":
+            cmds.append((e2e_collect_cmd, ("-q", "--collect-only", "tests/e2e"), "E2E test collection", None))
 
         findings: list[Finding] = []
         missing_finding = adapter.missing_tool_finding(ctx)
         saw_missing = False
-        for cfg_cmd, default_args, label in cmds:
+        for cfg_cmd, default_args, label, transform_args in cmds:
             def _parse_batch(
                 out: SubprocessOutcome,
                 c: CheckContext,
@@ -859,6 +1080,7 @@ class PythonPytestGateCheck:
                 ctx,
                 configured_cmd=cfg_cmd,
                 default_args=default_args,
+                transform_args=transform_args,
                 parser=_parse_batch,
             )
             if batch == [missing_finding]:

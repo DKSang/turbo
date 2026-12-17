@@ -603,6 +603,131 @@ class TestEscapeHatches(unittest.TestCase):
             self.assertEqual(res_expired_today.errors_count, 1)
             self.assertEqual(res_expired_today.waived_count, 0)
 
+    def test_xfail_markers_flagged_in_full_and_changed_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_xfail.py").write_text(
+                "\n".join(
+                    [
+                        "import pytest",
+                        "@pytest.mark.xfail(reason='later')",
+                        "def test_marked_xfail():",
+                        "    assert 1 == 2",
+                        "def test_inline_xfail():",
+                        "    pytest.xfail('broken')",
+                        "@pytest.mark.skipif(False, reason='env gated')",
+                        "def test_skipif_allowed():",
+                        "    assert 1 == 1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            full_findings = EscapeHatchCheck().run(
+                CheckContext(repo_root=root, config=_minimal_config(), mode="full", scope="code")
+            )
+            by_loc = {(f.path, f.line): f.rule_id for f in full_findings}
+            self.assertEqual(by_loc[("tests/test_xfail.py", 2)], "L2.ESC.TEST_WEAKENING")
+            self.assertEqual(by_loc[("tests/test_xfail.py", 6)], "L2.ESC.TEST_WEAKENING")
+            self.assertNotIn(("tests/test_xfail.py", 7), by_loc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init_and_commit(
+                root,
+                {
+                    "tests/test_legacy.py": "def test_ok():\n    assert 1 == 1\n",
+                },
+            )
+            (root / "tests" / "test_legacy.py").write_text(
+                "\n".join(
+                    [
+                        "import pytest",
+                        "@pytest.mark.xfail(reason='flaky')",
+                        "def test_ok():",
+                        "    assert 1 == 1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = run_checks(
+                root,
+                _minimal_config(),
+                mode="fast",
+                scope="code",
+                changed_only=True,
+                plugins=(EscapeHatchCheck(),),
+            )
+            self.assertEqual(
+                [(f.path, f.line, f.rule_id) for f in res.findings],
+                [("tests/test_legacy.py", 2, "L2.ESC.TEST_WEAKENING")],
+            )
+
+    def test_net_assert_deletion_detected_only_in_changed_only_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git_init_and_commit(
+                root,
+                {
+                    "tests/test_deleted_assert.py": "def test_a():\n    x = 1 + 1\n    assert x == 2\n",
+                    "tests/test_pure_delete_only.py": "def test_p():\n    assert 1 == 1\n    return None\n",
+                    "tests/test_replaced_assert.py": "def test_b():\n    x = 1 + 1\n    assert x == 2\n",
+                    "tests/test_docstring_only.py": (
+                        'def test_c():\n    """\n    assert doc example\n    """\n    assert 1 == 1\n'
+                    ),
+                    "tests/test_comment_only.py": "def test_d():\n    # assert old comment\n    assert 1 == 1\n",
+                },
+            )
+            (root / "tests" / "test_deleted_assert.py").write_text(
+                "def test_a():\n    x = 1 + 1\n    pass\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_pure_delete_only.py").write_text(
+                "def test_p():\n    return None\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_replaced_assert.py").write_text(
+                "def test_b():\n    x = 1 + 1\n    assert x > 0\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_docstring_only.py").write_text(
+                "def test_c():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_comment_only.py").write_text(
+                "def test_d():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+
+            res_changed = run_checks(
+                root,
+                _minimal_config(),
+                mode="fast",
+                scope="code",
+                changed_only=True,
+                plugins=(EscapeHatchCheck(),),
+            )
+            self.assertEqual(
+                sorted((f.path, f.rule_id) for f in res_changed.findings),
+                [
+                    ("tests/test_deleted_assert.py", "L2.ESC.TEST_WEAKENING"),
+                    ("tests/test_pure_delete_only.py", "L2.ESC.TEST_WEAKENING"),
+                ],
+            )
+
+            res_snapshot = run_checks(
+                root,
+                _minimal_config(),
+                mode="full",
+                scope="code",
+                changed_only=False,
+                plugins=(EscapeHatchCheck(),),
+            )
+            self.assertEqual(res_snapshot.findings, ())
+
 
 class TestCommentsSlop(unittest.TestCase):
     def test_todo_tickets_commented_code_workaround_and_empty_bodies(self) -> None:

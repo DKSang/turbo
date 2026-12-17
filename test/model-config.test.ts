@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -209,5 +209,59 @@ describe("per-role model and effort configuration (ticket 11)", () => {
     const validator = path.join(turboRoot(), "harness", "validate_run_record.py");
     const validationOut = execFileSync(pythonExe(), [validator, recordFile], { encoding: "utf8" });
     expect(validationOut).toContain(": OK");
+  });
+});
+
+describe("pythonExe precedence and target .venv auto-discovery", () => {
+  it("resolves explicit > TURBO_PYTHON > non-empty <repoRoot>/.venv > python, skipping 0-byte stubs", () => {
+    const priorEnv = process.env.TURBO_PYTHON;
+    const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-py-exe-")));
+    try {
+      delete process.env.TURBO_PYTHON;
+      expect(pythonExe(undefined, dir)).toBe("python");
+
+      const scriptsDir = path.join(dir, ".venv", "Scripts");
+      const binDir = path.join(dir, ".venv", "bin");
+      mkdirSync(scriptsDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      const winPython = path.join(scriptsDir, "python.exe");
+      const posixPython = path.join(binDir, "python");
+
+      writeFileSync(winPython, "");
+      writeFileSync(posixPython, "");
+      expect(pythonExe(undefined, dir)).toBe("python");
+      expect(pythonExe("", dir)).toBe("python");
+      expect(pythonExe("   ", dir)).toBe("python");
+
+      writeFileSync(posixPython, "#!/bin/sh\n");
+      expect(pythonExe(undefined, dir)).toBe(posixPython);
+
+      writeFileSync(winPython, "MZ");
+      const preferred = process.platform === "win32" ? winPython : posixPython;
+      expect(pythonExe(undefined, dir)).toBe(preferred);
+      expect(pythonExe("  ", dir)).toBe(preferred);
+
+      process.env.TURBO_PYTHON = "   ";
+      expect(pythonExe(undefined, dir)).toBe(preferred);
+
+      process.env.TURBO_PYTHON = "/env/python3";
+      expect(pythonExe(undefined, dir)).toBe("/env/python3");
+      expect(pythonExe("", dir)).toBe("/env/python3");
+
+      expect(pythonExe("/explicit/python3", dir)).toBe("/explicit/python3");
+
+      const dirAsFile = realpathSync.native(mkdtempSync(path.join(tmpdir(), "turbo-py-dir-")));
+      try {
+        delete process.env.TURBO_PYTHON;
+        mkdirSync(path.join(dirAsFile, ".venv", "Scripts", "python.exe"), { recursive: true });
+        expect(pythonExe(undefined, dirAsFile)).toBe("python");
+      } finally {
+        rmSync(dirAsFile, { recursive: true, force: true });
+      }
+    } finally {
+      if (priorEnv === undefined) delete process.env.TURBO_PYTHON;
+      else process.env.TURBO_PYTHON = priorEnv;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
