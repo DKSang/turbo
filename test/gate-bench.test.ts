@@ -190,6 +190,15 @@ describe("Seam: npm run bench:gate", () => {
     expect(lines.join("\n")).toMatch(/unknown variant "nope".*full/);
   });
 
+  it("prints usage and fails when required --repo, --base, or --head flags are missing", async () => {
+    const lines: string[] = [];
+
+    const code = await runGateBenchCli([], (l) => lines.push(l));
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toMatch(/--repo <bench-clone> --base <ref> --head <ref>/);
+  });
+
   it("explains why it refused a dirty clone and exits 1", async () => {
     const { repo, base, head } = repoWithBaseAndHead();
     writeFileSync(path.join(repo.root, "old.py"), "edited\n");

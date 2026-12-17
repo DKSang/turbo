@@ -4,6 +4,53 @@ Unattended build loop that drives coding agents against guardrails. Built on
 [Sandcastle](https://github.com/mattpocock/sandcastle) (`@ai-hero/sandcastle`, pinned to exactly `0.19.0`).
 See `GLOSSARY.md` and `docs/adr/` for the domain language and decisions.
 
+## Quick start (for testers)
+
+### Prerequisites
+
+- **Node.js 20+** and **npm**
+- **Python 3.12+** (standard library only; no third-party Python packages required)
+- **Git** with `user.name` and `user.email` configured
+- At least one coding agent CLI installed and signed in:
+  - **Claude Code** (`claude`), or
+  - **Google Antigravity CLI** (`agy`)
+
+### Install and verify
+
+```bash
+git clone <repo-url> turbo
+cd turbo
+npm install
+npm run build
+npm run test:fast
+```
+
+Optionally expose `turbo` globally on your `PATH`:
+
+```bash
+npm link
+```
+
+### Run on a target repo
+
+1. In your target git repository, create a task file at `.scratch/<feature>/issues/01-<slug>.md` containing `**Status:** ready-for-agent` and clear acceptance criteria.
+2. Run Turbo (the target's working tree and checked-out branch stay untouched; Turbo creates local `turbo/<feature>/<task>` branches and never pushes):
+
+```bash
+# Using Claude Code (default)
+npm run turbo -- /path/to/target-repo
+
+# Using Antigravity CLI (agy)
+npm run turbo -- --agent agy /path/to/target-repo
+
+# Or, after `npm link`:
+turbo --agent agy /path/to/target-repo
+```
+
+3. For interactive **Antigravity IDE Hybrid Swarm mode**, copy `skills/turbo-swarm/SKILL.md` into your Antigravity skills folder (for example `~/.gemini/config/skills/turbo-swarm/SKILL.md`) and invoke `/turbo-swarm` against your target repo.
+
+Per-role models and efforts are configurable via `turbo.config.json` (or `--config <path>`).
+
 ## Layout
 
 - `src/`, `test/`: TypeScript (Node, ESM). Tests run with vitest; `test/kit/` builds throwaway target repos and scripted fake agents.
@@ -22,7 +69,8 @@ when the target has no local copy.
 
 ```
 npm install
-npm test          # TypeScript tests (vitest)
+npm run test:fast # Fast TypeScript unit/seam checks (< 30s)
+npm test          # Full TypeScript integration suite (vitest)
 npm run test:py   # Python guardrail tests (unittest, no third-party installs needed)
 npm run test:all  # both
 npm run build     # type-check and compile
@@ -187,14 +235,11 @@ It works on a dedicated clone, never on your own checkout: it moves the clone to
 head commit out in a throwaway worktree beside it (`<clone>-gate-worktree`). It refuses a clone with uncommitted changes.
 
 ```
-git clone C:\Users\sanbo\Code\fabric-model-analyzer C:\Users\sanbo\Code\turbo-bench\fma
-npm run bench:gate
-npm run bench:gate -- --repo <clone> --base <ref> --head <ref> --runs 3 --variant full
+git clone /path/to/target-repo /path/to/turbo-bench-clone
+npm run bench:gate -- --repo /path/to/turbo-bench-clone --base <base-ref> --head <head-ref> --runs 3 --variant full
 ```
 
-The defaults are the fixed pair on the FMA clone above: base `docs/7867-phase6-fabric-research`, head `0f4eaecb`. Other
-repos are measured by passing `--repo`, `--base` and `--head`. A repo with no `harness.yaml` has no repo layer, so only the
-`turbo` rows appear. Measure on an idle machine or note the load, because the engine is CPU-bound.
+Pass `--repo`, `--base`, and `--head` to measure any commit pair on a dedicated clone. A repo with no `harness.yaml` has no repo layer, so only the `turbo` rows appear. Measure on an idle machine or note the load, because the engine is CPU-bound.
 
 The gate under measurement is a `GateVariant` (`src/gate-bench.ts`): a `baseline` and a `gate` (the two phases of a `Gate`, taking its `GateInput`) that return each layer's result
 and time. `full` is today's gate. A faster gate adds its variant to `gateVariants` and is compared with `npm run bench:gate --

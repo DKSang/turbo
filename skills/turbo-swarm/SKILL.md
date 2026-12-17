@@ -200,7 +200,7 @@ Enforce these rules deterministically via `turbo swarm stage-hooks` PreToolUse h
 
 - **Worktree-pinned PreToolUse hooks:** Always run `turbo swarm stage-hooks` on every Implementer worktree before the Implementer starts work so `harness/core/agy_hook.py` blocks out-of-worktree writes, secret access, engine/artifact tampering, and Customer workspace calls and records denials to `denialLog`.
 - **Local Handoff branches only:** Never run `git push`, and never open or merge a PR. Leave Handoff branches local for human review.
-- **Zero Customer workspace access:** Never query, reference for live operations, or deploy to any Customer workspace (`Dynam-UAT`, `Dynam-Prod`, or any entry under `turbo.customer_workspaces` in `harness.yaml`). Use Lab workspaces only when explicitly required.
+- **Zero Customer workspace access:** Never query, reference for live operations, or deploy to any Customer workspace (for example `Contoso-Prod`, or any entry under `turbo.customer_workspaces` in `harness.yaml`). Use Lab workspaces only when explicitly required.
 - **No hook, MCP, or artifact tampering:** Never call MCP tools in unattended tasks, never bypass PreToolUse hooks, and never edit `.turbo/` run artifacts (`manifest.json`, `baseline.json`, `self-check` specs, `policy.json`, `denialLog`).
 - **Single status authority:** Never edit `**Status:**` lines or `## Comments` inside `.scratch/` manually. Only `turbo swarm prepare` and `turbo swarm handoff` update task files.
 - **Untouched Target checkout:** Never commit, stash, reset, or edit tracked files in `<target-repo>`'s main checkout; all edits happen inside isolated task worktrees.

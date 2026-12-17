@@ -4,6 +4,9 @@
   "private": true,
   "description": "Unattended build loop that drives coding agents against guardrails (Sandcastle-based).",
   "type": "module",
+  "bin": {
+    "turbo": "dist/src/bin.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "turbo": "npm run build --silent && node dist/src/bin.js",

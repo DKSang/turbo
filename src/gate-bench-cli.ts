@@ -1,13 +1,7 @@
-import { homedir } from "node:os";
-import path from "node:path";
 import { benchmarkGate, DEFAULT_RUNS, formatTable, gateVariants, GateBenchError, toJsonLines } from "./gate-bench.js";
 
-const DEFAULT_BENCH_REPO = path.join(homedir(), "Code", "turbo-bench", "fma");
-const DEFAULT_BASE = "docs/7867-phase6-fabric-research";
-const DEFAULT_HEAD = "0f4eaecb";
-
-const USAGE = `usage: npm run bench:gate -- [--repo <bench-clone>] [--base <ref>] [--head <ref>] [--runs <n>] [--variant <name>]
-defaults: --repo ${DEFAULT_BENCH_REPO} --base ${DEFAULT_BASE} --head ${DEFAULT_HEAD} --runs ${DEFAULT_RUNS} --variant full`;
+const USAGE = `usage: npm run bench:gate -- --repo <bench-clone> --base <ref> --head <ref> [--runs <n>] [--variant <name>]
+defaults: --runs ${DEFAULT_RUNS} --variant full`;
 
 const FLAGS = ["--repo", "--base", "--head", "--runs", "--variant"];
 
@@ -39,11 +33,18 @@ export async function runGateBenchCli(argv: string[], out: (line: string) => voi
     out(USAGE);
     return 1;
   }
+  const repo = flags.get("--repo");
+  const base = flags.get("--base");
+  const head = flags.get("--head");
+  if (!repo || !base || !head) {
+    out(USAGE);
+    return 1;
+  }
   try {
     const result = await benchmarkGate({
-      repo: flags.get("--repo") ?? DEFAULT_BENCH_REPO,
-      base: flags.get("--base") ?? DEFAULT_BASE,
-      head: flags.get("--head") ?? DEFAULT_HEAD,
+      repo,
+      base,
+      head,
       runs,
       variant,
     });
