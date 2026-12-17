@@ -17,11 +17,9 @@ from typing import Any, Mapping, Sequence
 import warnings
 
 from harness.core.layer2_static.adapters.base import (
-    DEFAULT_MAX_FINDINGS_PER_RULE,
     SubprocessOutcome,
     ToolAdapter,
     ToolCommand,
-    cap_findings,
     enabled_layer2_section,
     ensure_flag,
     execution_error_finding,
@@ -413,7 +411,7 @@ class DeadCodeKnipCheck:
                     fix_hint="Run knip locally to inspect configuration or runtime errors.",
                 )
             ]
-        return cap_findings(parsed, max_per_rule=adapter.max_per_rule)
+        return parsed
 
 
 def _read_python_source(path_str: str) -> str:
@@ -543,7 +541,7 @@ class DeadCodeVultureCheck:
             )
 
         findings.sort(key=lambda f: (f.path, f.line or 0, f.rule_id, f.message))
-        return cap_findings(findings, max_per_rule=DEFAULT_MAX_FINDINGS_PER_RULE)
+        return findings
 
 
 CHECKS: tuple[CheckPlugin, ...] = (

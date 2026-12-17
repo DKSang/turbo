@@ -375,7 +375,7 @@ def ensure_flag(args: Sequence[str], flag: str, value: str | None = None) -> lis
 
 @dataclass(frozen=True)
 class ToolAdapter:
-    """Reusable subprocess wrapper normalizing discovery, timeouts, missing tools, and caps."""
+    """Reusable subprocess wrapper normalizing discovery, timeouts, and missing tools."""
 
     rule_id: str
     tool_name: str
@@ -388,7 +388,6 @@ class ToolAdapter:
     check_node_modules: bool = False
     required: bool = True
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
-    max_per_rule: int = DEFAULT_MAX_FINDINGS_PER_RULE
 
     def missing_tool_finding(
         self,
@@ -487,7 +486,7 @@ class ToolAdapter:
         required: bool | None = None,
         timeout: float | None = None,
     ) -> list[Finding]:
-        """Resolve, execute, parse, and cap findings for a single tool invocation."""
+        """Resolve, execute, and parse findings for a single tool invocation."""
         try:
             resolved, args = resolve_configured_command(
                 ctx.repo_root,
@@ -558,4 +557,4 @@ class ToolAdapter:
                     scope=self.scope,
                 )
             ]
-        return cap_findings(parsed, max_per_rule=self.max_per_rule)
+        return parsed

@@ -20,6 +20,7 @@ from harness.core.config import load_config
 from harness.core.layer2_static.adapters.dead_code import (
     DeadCodeKnipCheck,
     DeadCodeVultureCheck,
+    _resolve_knip_command,
 )
 from harness.core.runner import plugin_file_scope, run_layers
 from harness.core.schema import CheckContext, CheckPlugin, FileScope, Finding
@@ -91,6 +92,8 @@ class TestDeadCodeGuardrailLayer(unittest.TestCase):
         self.assertNotIn("dead_code", base_cfg.layer2_static)
 
     def test_knip_fails_on_planted_unused_ts_export_and_passes_when_removed(self) -> None:
+        if _resolve_knip_command(ENGINE_ROOT, None)[0] is None:
+            self.skipTest("knip is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write(
@@ -237,8 +240,10 @@ class TestDeadCodeGuardrailLayer(unittest.TestCase):
     def test_turbo_own_codebase_passes_both_dead_code_checks(self) -> None:
         cfg = load_config(ENGINE_ROOT, config_path=TURBO_LAYER, config_root=ENGINE_ROOT)
         ctx = CheckContext(repo_root=ENGINE_ROOT, config=cfg, mode="fast", scope="code")
-        self.assertEqual(DeadCodeKnipCheck().run(ctx), [])
         self.assertEqual(DeadCodeVultureCheck().run(ctx), [])
+        if _resolve_knip_command(ENGINE_ROOT, None)[0] is None:
+            self.skipTest("knip is not installed")
+        self.assertEqual(DeadCodeKnipCheck().run(ctx), [])
 
     def test_repo_config_cannot_disable_dead_code_sections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
