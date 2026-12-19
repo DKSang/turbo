@@ -1,23 +1,33 @@
-import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
+  CompiledFactory,
   CompiledRunner,
   CompiledWorker,
+  HarnessAdapter,
   HookEvent,
   HookSessionReport,
   HookVerdict,
   HookVerdictDecision,
   PreparedHookSession,
   RunnerLease,
+  SpawnStreamHandle,
+  SpawnStreamRequest,
 } from "../../src/contracts/index.js";
 import {
   AgyAdapter,
   ClaudeCodeAdapter,
+  CodexAdapter,
+  CustomHarnessAdapter,
+  DefaultHarnessRegistry,
   createHarnessRegistry,
 } from "../../src/harnesses/index.js";
+import { assembleSystemPrompt } from "../../src/harnesses/prompt.js";
+import { createHookEngine } from "../../src/hooks/index.js";
 
 const tempDirs: string[] = [];
 
@@ -128,6 +138,12 @@ function makeMockHooks(
 afterEach(async () => {
   delete process.env.CLAUDE_BIN;
   delete process.env.TURBO_AGY_BIN;
+  delete process.env.CODEX_BIN;
+  delete process.env.HOST_LEAK_SECRET;
+  delete process.env.HOST_LEAK_TOKEN;
+  delete process.env.HOST_LEAK_KEY;
+  delete process.env.HOST_LEAK_PASSWORD;
+  delete process.env.HOST_LEAK_PAT;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir !== undefined) {
@@ -502,5 +518,729 @@ process.stdin.on("end", () => {
     expect(() => registry.get("unknown" as "agy")).toThrow(
       /Unsupported harness driver/i,
     );
+  });
+
+  it("delegates execution to lease.spawnStream when present and scrubs host secrets on local fallback spawn", async () => {
+    const workDir = await makeTempDir("of-harness-stream-");
+    const spawnCalls: SpawnStreamRequest[] = [];
+
+    const streamStandin = join(workDir, "stream-standin.mjs");
+    await writeFile(
+      streamStandin,
+      `
+let stdinText = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdinText += c; });
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "via-spawnStream:" + stdinText + "|hostLeak=" + String(process.env.HOST_LEAK_SECRET ?? null) }] }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "stream-sess-1" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    process.env.HOST_LEAK_SECRET = "never-pass-to-spawn-stream";
+    process.env.HOST_LEAK_TOKEN = "never-leak-token";
+    process.env.HOST_LEAK_KEY = "never-leak-key";
+    process.env.HOST_LEAK_PASSWORD = "never-leak-password";
+    process.env.HOST_LEAK_PAT = "never-leak-pat";
+
+    const leaseWithSpawnStream: RunnerLease = {
+      ...makeLease(workDir),
+      async spawnStream(req: SpawnStreamRequest): Promise<SpawnStreamHandle> {
+        spawnCalls.push(req);
+        const child = spawn(req.command, [...req.args], {
+          cwd: req.cwd,
+          env: { PATH: process.env.PATH, ...req.env },
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        if (req.stdinPayload !== undefined) {
+          child.stdin.end(req.stdinPayload, "utf8");
+        }
+        return {
+          pid: child.pid,
+          stdin: child.stdin,
+          stdout: child.stdout,
+          stderr: child.stderr,
+          kill() {
+            child.kill();
+          },
+          wait() {
+            return new Promise((resolveWait) => {
+              child.on("close", (code, signal) => {
+                resolveWait({ exitCode: code ?? 1, signal });
+              });
+            });
+          },
+        };
+      },
+    };
+
+    const claude = new ClaudeCodeAdapter({ binaryPath: streamStandin });
+    const streamRes = await claude.runTurn({
+      sessionId: "s-stream",
+      workItemId: "wi-stream",
+      worker: makeWorker(),
+      prompt: "hello-stream",
+      systemPrompt: "sys",
+      lease: leaseWithSpawnStream,
+      hooks: makeMockHooks().session,
+      env: { DECLARED_TOKEN: "ok-token" },
+    });
+
+    expect(streamRes.success).toBe(true);
+    expect(streamRes.outputText).toBe("via-spawnStream:hello-stream|hostLeak=null");
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.env).toEqual({ DECLARED_TOKEN: "ok-token" });
+    expect(spawnCalls[0]?.stdinPayload).toBe("hello-stream");
+
+    const envProbeStandin = join(workDir, "env-probe.mjs");
+    await writeFile(
+      envProbeStandin,
+      `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const snapshot = {
+    secret: process.env.HOST_LEAK_SECRET ?? null,
+    token: process.env.HOST_LEAK_TOKEN ?? null,
+    key: process.env.HOST_LEAK_KEY ?? null,
+    password: process.env.HOST_LEAK_PASSWORD ?? null,
+    pat: process.env.HOST_LEAK_PAT ?? null,
+    declared: process.env.DECLARED_TOKEN ?? null,
+  };
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: JSON.stringify(snapshot) }] }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "scrub-sess" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    const fallbackAdapter = new ClaudeCodeAdapter({ binaryPath: envProbeStandin });
+    const fallbackRes = await fallbackAdapter.runTurn({
+      sessionId: "s-fallback",
+      workItemId: "wi-fallback",
+      worker: makeWorker(),
+      prompt: "probe",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      env: { DECLARED_TOKEN: "declared-ok" },
+    });
+
+    expect(fallbackRes.success).toBe(true);
+    const parsedEnv = JSON.parse(fallbackRes.outputText) as Record<string, string | null>;
+    expect(parsedEnv).toEqual({
+      secret: null,
+      token: null,
+      key: null,
+      password: null,
+      pat: null,
+      declared: "declared-ok",
+    });
+  });
+
+  it("wires --permission-mode auto, staged --settings, --mcp-config, --effort for ClaudeCodeAdapter and NDJSON user line for AgyAdapter", async () => {
+    const workDir = await makeTempDir("of-harness-flags-");
+    const claudeStandin = join(workDir, "claude-flags.mjs");
+    const agyStandin = join(workDir, "agy-flags.mjs");
+
+    await writeFile(
+      claudeStandin,
+      `
+import { readFileSync } from "node:fs";
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const rawArgs = process.argv.slice(2);
+  const sysIdx = rawArgs.indexOf("--append-system-prompt");
+  const args = sysIdx >= 0 ? rawArgs.slice(0, sysIdx) : rawArgs;
+  const mcpIdx = args.indexOf("--mcp-config");
+  const mcpJson = mcpIdx >= 0 ? JSON.parse(readFileSync(args[mcpIdx + 1], "utf8")) : null;
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: JSON.stringify({ args, mcpJson }) }] }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "sess-claude-flags" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    await writeFile(
+      agyStandin,
+      `
+import { readFileSync } from "node:fs";
+let stdinText = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdinText += c; });
+process.stdin.on("end", () => {
+  const rawArgs = process.argv.slice(2);
+  const sysIdx = rawArgs.indexOf("--system-prompt");
+  const args = sysIdx >= 0 ? rawArgs.slice(0, sysIdx) : rawArgs;
+  const mcpIdx = args.indexOf("--mcp-config");
+  const mcpJson = mcpIdx >= 0 ? JSON.parse(readFileSync(args[mcpIdx + 1], "utf8")) : null;
+  const stdinParsed = JSON.parse(stdinText.trim());
+  const sanitizedStdin = {
+    type: stdinParsed.type,
+    sessionId: stdinParsed.sessionId,
+    resumeSession: stdinParsed.resumeSession,
+    prompt: stdinParsed.prompt,
+  };
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: JSON.stringify({ args, endsWithNewline: stdinText.endsWith("\\n"), stdinJson: sanitizedStdin, mcpJson }) }] }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", sessionId: "sess-agy-flags" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    const worker = makeWorker({
+      harness: { type: "claude-code", model: "claude-sonnet-4-5", reasoningLevel: "high" },
+      mcpServers: {
+        linear: { transport: "http", url: "https://mcp.linear.app/mcp" },
+        localTools: { transport: "stdio", command: "node", args: ["tool.mjs"] },
+      },
+    });
+    const factory: CompiledFactory = {
+      rootDir: workDir,
+      schemaVersion: "0.2.0",
+      name: "flags-factory",
+      codeForges: ["github"],
+      repositories: [],
+      secrets: [],
+      mcpServers: {},
+      hooks: [],
+      foremanWorker: "foreman",
+      workers: { implementer: worker },
+      runners: {},
+      automations: {},
+      webhooks: {},
+      scorers: {},
+      benchmarks: {},
+      sharedSkillPaths: [],
+      diagnostics: [],
+    };
+
+    const hookEngine = createHookEngine();
+    const preparedHooks = await hookEngine.prepare({
+      factory,
+      worker,
+      workItemId: "wi-flags",
+      sessionId: "sess-claude-flags",
+      workspaceDir: workDir,
+    });
+
+    try {
+      const claude = new ClaudeCodeAdapter({ binaryPath: claudeStandin });
+      const claudeRes = await claude.runTurn({
+        sessionId: "sess-claude-flags",
+        workItemId: "wi-flags",
+        worker,
+        prompt: "run with flags",
+        systemPrompt: "sys",
+        lease: makeLease(workDir),
+        hooks: preparedHooks,
+        reasoningLevel: "max",
+      });
+
+      expect(claudeRes.error).toBeUndefined();
+      expect(claudeRes.success).toBe(true);
+      const claudeParsed = JSON.parse(claudeRes.outputText) as {
+        readonly args: string[];
+        readonly mcpJson: { readonly mcpServers: Record<string, unknown> };
+      };
+      expect(claudeParsed.args).toContain("--permission-mode");
+      expect(claudeParsed.args[claudeParsed.args.indexOf("--permission-mode") + 1]).toBe("auto");
+      expect(claudeParsed.args).toContain("--effort");
+      expect(claudeParsed.args[claudeParsed.args.indexOf("--effort") + 1]).toBe("max");
+      expect(claudeParsed.args).toContain("--settings");
+      expect(claudeParsed.args[claudeParsed.args.indexOf("--settings") + 1]).toBe(
+        join(workDir, ".factory-hooks", "claude-settings-sess-claude-flags.json"),
+      );
+      expect(claudeParsed.args).toContain("--mcp-config");
+      expect(Object.keys(claudeParsed.mcpJson.mcpServers)).toEqual(["linear", "localTools"]);
+      expect(
+        existsSync(join(workDir, ".factory-hooks", "mcp-config-sess-claude-flags.json")),
+      ).toBe(false);
+    } finally {
+      await preparedHooks.dispose();
+    }
+
+    const agy = new AgyAdapter({ binaryPath: agyStandin });
+    const agyRes = await agy.runTurn({
+      sessionId: "sess-agy-flags",
+      workItemId: "wi-agy-flags",
+      worker: makeWorker({
+        harness: { type: "agy", model: "gemini-2.5-pro", reasoningLevel: "medium" },
+        mcpServers: { github: { transport: "http", url: "https://api.githubcopilot.com/mcp" } },
+      }),
+      prompt: "run agy",
+      systemPrompt: "sys-agy",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+    });
+
+    expect(agyRes.error).toBeUndefined();
+    expect(agyRes.success).toBe(true);
+    const agyParsed = JSON.parse(agyRes.outputText) as {
+      readonly args: string[];
+      readonly endsWithNewline: boolean;
+      readonly stdinJson: Record<string, unknown>;
+      readonly mcpJson: { readonly mcpServers: Record<string, unknown> };
+    };
+    expect(agyParsed.args.slice(0, 7)).toEqual([
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--mode",
+      "auto",
+      "--disable-slash-commands",
+    ]);
+    expect(agyParsed.args).toContain("--mcp-config");
+    expect(Object.keys(agyParsed.mcpJson.mcpServers)).toEqual(["github"]);
+    expect(agyParsed.endsWithNewline).toBe(true);
+    expect(agyParsed.stdinJson.type).toBe("user");
+    expect(agyParsed.stdinJson.prompt).toBe("run agy");
+    expect(existsSync(join(workDir, ".factory-hooks"))).toBe(false);
+  });
+
+  it("supports CodexAdapter JSONL execution, thread resumption, token usage, and directives", async () => {
+    const workDir = await makeTempDir("of-harness-codex-");
+    const codexStandin = join(workDir, "codex-standin.mjs");
+
+    await writeFile(
+      codexStandin,
+      `
+let stdinText = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdinText += c; });
+process.stdin.on("end", () => {
+  const args = process.argv.slice(2);
+  const resumeIdx = args.indexOf("resume");
+  const threadId = resumeIdx >= 0 ? args[resumeIdx + 1] : "codex-thread-77";
+
+  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: threadId }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "item.started",
+    item: { id: "cmd_1", type: "command_execution", command: "npm test", status: "in_progress" }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "item.completed",
+    item: { id: "cmd_1", type: "command_execution", command: "npm test", status: "completed", exit_code: 0 }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "item.completed",
+    item: {
+      id: "msg_1",
+      type: "agent_message",
+      text: "Args=" + JSON.stringify(args) + "\\n" +
+        '<factory-spawn>[{"title":"Fix lint","prompt":"Run lint fix","entryStage":"implement"}]</factory-spawn>' +
+        '<factory-transition>{"toStage":"end","summary":"Codex done"}</factory-transition>'
+    }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "turn.completed",
+    usage: { input_tokens: 1500, cached_input_tokens: 400, output_tokens: 220 }
+  }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    process.env.CODEX_BIN = codexStandin;
+    const registry = new DefaultHarnessRegistry();
+    expect(registry.has("codex")).toBe(true);
+    const codex = registry.get("codex");
+    const hooks = makeMockHooks();
+
+    const first = await codex.runTurn({
+      sessionId: "init-codex",
+      workItemId: "wi-codex",
+      worker: makeWorker({
+        harness: { type: "codex", model: "gpt-5.3-codex", reasoningLevel: "high" },
+      }),
+      prompt: "Implement feature",
+      systemPrompt: "Codex worker",
+      lease: makeLease(workDir),
+      hooks: hooks.session,
+      resumeSession: false,
+    });
+
+    expect(first.success).toBe(true);
+    expect(first.sessionId).toBe("codex-thread-77");
+    expect(first.outputText).toContain('["exec","--json","--full-auto","--model","gpt-5.3-codex","-c","model_reasoning_effort=high","-"]');
+    expect(first.usage).toEqual({
+      inputTokens: 1500,
+      cacheReadTokens: 400,
+      outputTokens: 220,
+    });
+    expect(first.transition).toEqual({
+      toStage: "end",
+      summary: "Codex done",
+    });
+    expect(first.spawns).toEqual([
+      { title: "Fix lint", prompt: "Run lint fix", entryStage: "implement" },
+    ]);
+    expect(hooks.events.map((e) => e.event)).toEqual([
+      "SessionStart",
+      "PreToolUse",
+      "PostToolUse",
+      "Stop",
+      "SessionEnd",
+    ]);
+
+    const second = await codex.runTurn({
+      sessionId: first.sessionId,
+      workItemId: "wi-codex",
+      worker: makeWorker({
+        harness: { type: "codex", model: "gpt-5.3-codex" },
+      }),
+      prompt: "Follow up",
+      systemPrompt: "Codex worker",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      resumeSession: true,
+    });
+    expect(second.success).toBe(true);
+    expect(second.outputText).toContain('"resume","codex-thread-77"');
+  });
+
+  it("supports CustomHarnessAdapter raw stdout and NDJSON, fails closed without command, and supports DefaultHarnessRegistry.register()", async () => {
+    const workDir = await makeTempDir("of-harness-custom-");
+    const customScript = join(workDir, "custom-agent.mjs");
+    await writeFile(
+      customScript,
+      `
+let stdinText = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdinText += c; });
+process.stdin.on("end", () => {
+  process.stdout.write("Custom echo: " + stdinText + " args=" + JSON.stringify(process.argv.slice(2)) + "\\n");
+  process.stdout.write('<factory-transition>{"toStage":"review","summary":"Custom raw ok"}</factory-transition>\\n');
+});
+`,
+      "utf8",
+    );
+
+    const registry = new DefaultHarnessRegistry();
+    expect(registry.has("custom")).toBe(true);
+    const custom = registry.get("custom");
+
+    const missingCmd = await custom.runTurn({
+      sessionId: "s-missing-cmd",
+      workItemId: "wi-custom-1",
+      worker: makeWorker({ harness: { type: "custom", model: "local-qwen" } }),
+      prompt: "hello",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+    });
+    expect(missingCmd.success).toBe(false);
+    expect(missingCmd.error).toContain("requires worker.harness.command");
+
+    const customRes = await custom.runTurn({
+      sessionId: "s-custom-ok",
+      workItemId: "wi-custom-2",
+      worker: makeWorker({
+        harness: {
+          type: "custom",
+          model: "qwen-coder",
+          command: customScript,
+          args: ["--temperature", "0"],
+        },
+      }),
+      prompt: "do custom work",
+      systemPrompt: "custom system",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+    });
+
+    expect(customRes.success).toBe(true);
+    expect(customRes.outputText).toContain('Custom echo: do custom work args=["--temperature","0"]');
+    expect(customRes.transition).toEqual({
+      toStage: "review",
+      summary: "Custom raw ok",
+    });
+
+    const dynamicAdapter: HarnessAdapter = new CustomHarnessAdapter();
+    const customPluginAdapter: HarnessAdapter = {
+      driver: "vllm-custom",
+      runTurn: (input) => dynamicAdapter.runTurn(input),
+    };
+    registry.register(customPluginAdapter);
+    expect(registry.has("vllm-custom")).toBe(true);
+    expect(registry.get("vllm-custom")).toBe(customPluginAdapter);
+  });
+
+  it("enforces auth.source secret fail-closed and maps provider API keys alongside open-weight baseUrl", async () => {
+    const workDir = await makeTempDir("of-harness-auth-");
+    const envScript = join(workDir, "auth-env.mjs");
+    await writeFile(
+      envScript,
+      `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          anthropicKey: process.env.ANTHROPIC_API_KEY ?? null,
+          openaiKey: process.env.OPENAI_API_KEY ?? null,
+          codexKey: process.env.CODEX_API_KEY ?? null,
+          geminiKey: process.env.GEMINI_API_KEY ?? null,
+          anthropicBase: process.env.ANTHROPIC_BASE_URL ?? null,
+          openaiBase: process.env.OPENAI_BASE_URL ?? null,
+          ollamaHost: process.env.OLLAMA_HOST ?? null,
+        })
+      }]
+    }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "s-auth" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    const claude = new ClaudeCodeAdapter({ binaryPath: envScript });
+    const missingSecret = await claude.runTurn({
+      sessionId: "s-auth-miss",
+      workItemId: "wi-auth-miss",
+      worker: makeWorker({
+        harness: {
+          type: "claude-code",
+          model: "claude-sonnet-4-5",
+          auth: { source: "secret", secretName: "MY_ANTHROPIC_SECRET" },
+        },
+      }),
+      prompt: "hi",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      env: {},
+    });
+    expect(missingSecret.success).toBe(false);
+    expect(missingSecret.error).toContain("MY_ANTHROPIC_SECRET");
+
+    const claudeOk = await claude.runTurn({
+      sessionId: "s-auth-claude",
+      workItemId: "wi-auth-claude",
+      worker: makeWorker({
+        harness: {
+          type: "claude-code",
+          model: "claude-sonnet-4-5",
+          auth: { source: "secret", secretName: "MY_ANTHROPIC_SECRET" },
+          baseUrl: "http://127.0.0.1:4000/anthropic",
+        },
+      }),
+      prompt: "hi",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      env: { MY_ANTHROPIC_SECRET: "sk-ant-test-123" },
+    });
+    expect(claudeOk.success).toBe(true);
+    const claudeEnv = JSON.parse(claudeOk.outputText) as Record<string, string | null>;
+    expect(claudeEnv.anthropicKey).toBe("sk-ant-test-123");
+    expect(claudeEnv.anthropicBase).toBe("http://127.0.0.1:4000/anthropic");
+    expect(claudeEnv.openaiBase).toBe("http://127.0.0.1:4000/anthropic");
+    expect(claudeEnv.ollamaHost).toBe("http://127.0.0.1:4000/anthropic");
+
+    const codex = new CodexAdapter({ binaryPath: envScript });
+    const codexOk = await codex.runTurn({
+      sessionId: "s-auth-codex",
+      workItemId: "wi-auth-codex",
+      worker: makeWorker({
+        harness: {
+          type: "codex",
+          model: "qwen2.5-coder",
+          auth: { source: "secret", secretName: "VLLM_KEY" },
+          baseUrl: "http://localhost:11434/v1",
+        },
+      }),
+      prompt: "hi",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      env: { VLLM_KEY: "sk-vllm-456" },
+    });
+    expect(codexOk.success).toBe(true);
+    const codexEnv = JSON.parse(codexOk.outputText) as Record<string, string | null>;
+    expect(codexEnv.openaiKey).toBe("sk-vllm-456");
+    expect(codexEnv.codexKey).toBe("sk-vllm-456");
+    expect(codexEnv.openaiBase).toBe("http://localhost:11434/v1");
+    expect(codexEnv.ollamaHost).toBe("http://localhost:11434/v1");
+
+    const agy = new AgyAdapter({ binaryPath: envScript });
+    const agyOk = await agy.runTurn({
+      sessionId: "s-auth-agy",
+      workItemId: "wi-auth-agy",
+      worker: makeWorker({
+        harness: {
+          type: "agy",
+          model: "gemini-2.5-pro",
+          auth: { source: "secret", secretName: "MY_GEMINI_KEY" },
+        },
+      }),
+      prompt: "hi",
+      systemPrompt: "sys",
+      lease: makeLease(workDir),
+      hooks: makeMockHooks().session,
+      env: { MY_GEMINI_KEY: "gm-test-789" },
+    });
+    expect(agyOk.success).toBe(true);
+    const agyEnv = JSON.parse(agyOk.outputText) as Record<string, string | null>;
+    expect(agyEnv.geminiKey).toBe("gm-test-789");
+  });
+
+  it("injects Attached Repositories table into assembleSystemPrompt and parses <factory-spawn> / factory_spawn directives", async () => {
+    const workDir = await makeTempDir("of-harness-prompt-");
+    mkdirSync(join(workDir, "backend"), { recursive: true });
+    mkdirSync(join(workDir, "frontend"), { recursive: true });
+    const lease: RunnerLease = {
+      ...makeLease(workDir),
+      repos: [
+        {
+          attachment: {
+            codeForge: "github",
+            owner: "acme",
+            name: "backend",
+            deferred: false,
+          },
+          checkoutPath: join(workDir, "backend"),
+          branch: "feat/fanout",
+          commitSha: "0123456789abcdef0123456789abcdef01234567",
+        },
+        {
+          attachment: {
+            codeForge: "azure-devops",
+            owner: "acme",
+            name: "frontend",
+            deferred: false,
+          },
+          checkoutPath: join(workDir, "frontend"),
+          branch: "main",
+          commitSha: "fedcba9876543210fedcba9876543210fedcba98",
+        },
+      ],
+    };
+
+    const promptText = assembleSystemPrompt({
+      sessionId: "s-repo",
+      workItemId: "wi-repo",
+      worker: makeWorker(),
+      prompt: "Update both repos",
+      systemPrompt: "Base worker prompt",
+      lease,
+      hooks: makeMockHooks().session,
+    });
+
+    expect(promptText).toContain("## Attached Repositories");
+    expect(promptText).toContain("acme/backend");
+    expect(promptText).toContain("github");
+    expect(promptText).toContain(join(workDir, "backend"));
+    expect(promptText).toContain("feat/fanout");
+    expect(promptText).toContain("acme/frontend");
+    expect(promptText).toContain("azure-devops");
+    expect(promptText).toContain(join(workDir, "frontend"));
+    expect(promptText).toContain("main");
+
+    const spawnStandin = join(workDir, "spawn-standin.mjs");
+    await writeFile(
+      spawnStandin,
+      `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({
+    type: "tool_call",
+    id: "sp-tool",
+    name: "factory_spawn",
+    input: { title: "Tool Spawn", prompt: "From tool", entryStage: "implement", context: { idx: 1 } }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: {
+      content: [{
+        type: "text",
+        text: '<factory-spawn>{"title":"Single XML","prompt":"From single XML","entryWorker":"task-worker"}</factory-spawn>' +
+          '<factory-spawn>[{"title":"Batch 1","prompt":"Batch p1"},{"title":"Batch 2","prompt":"Batch p2"}]</factory-spawn>'
+      }]
+    }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "s-spawn" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+
+    const claude = new ClaudeCodeAdapter({ binaryPath: spawnStandin });
+    const spawnRes = await claude.runTurn({
+      sessionId: "s-spawn",
+      workItemId: "wi-spawn",
+      worker: makeWorker(),
+      prompt: "spawn tasks",
+      systemPrompt: "sys",
+      lease,
+      hooks: makeMockHooks().session,
+    });
+    expect(spawnRes.success).toBe(true);
+    expect(spawnRes.spawns).toEqual([
+      {
+        title: "Tool Spawn",
+        prompt: "From tool",
+        entryStage: "implement",
+        context: { idx: 1 },
+      },
+      {
+        title: "Single XML",
+        prompt: "From single XML",
+        entryWorker: "task-worker",
+      },
+      {
+        title: "Batch 1",
+        prompt: "Batch p1",
+      },
+      {
+        title: "Batch 2",
+        prompt: "Batch p2",
+      },
+    ]);
+
+    const badSpawnStandin = join(workDir, "bad-spawn.mjs");
+    await writeFile(
+      badSpawnStandin,
+      `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "<factory-spawn>{bad-json</factory-spawn>" }] }
+  }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", session_id: "s-bad-spawn" }) + "\\n");
+});
+`,
+      "utf8",
+    );
+    const badSpawnRes = await new ClaudeCodeAdapter({ binaryPath: badSpawnStandin }).runTurn({
+      sessionId: "s-bad-spawn",
+      workItemId: "wi-bad-spawn",
+      worker: makeWorker(),
+      prompt: "bad spawn",
+      systemPrompt: "sys",
+      lease,
+      hooks: makeMockHooks().session,
+    });
+    expect(badSpawnRes.success).toBe(false);
+    expect(badSpawnRes.error).toContain("Malformed <factory-spawn>");
   });
 });

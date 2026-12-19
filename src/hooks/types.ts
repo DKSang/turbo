@@ -66,6 +66,7 @@ export interface SerializedShimConfig {
   readonly workItemId: string;
   readonly workspaceDir: string;
   readonly mcpServerNames: readonly string[];
+  readonly computerUseAllowed?: boolean;
   readonly commandsByEvent: Readonly<Partial<Record<HookEventType, readonly SerializedShimCommand[]>>>;
   readonly preToolTimeoutMs: number;
   readonly postToolTimeoutMs: number;

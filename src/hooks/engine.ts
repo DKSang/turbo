@@ -1,3 +1,5 @@
+import { existsSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type {
   CompiledFactory,
   CompiledHookSource,
@@ -11,6 +13,7 @@ import type {
   RepoAttachment,
   ResolvedRepoCheckout,
 } from "../contracts/index.js";
+import { evaluateComputerUseGuard } from "./computer-use.js";
 import {
   ConcurrencySemaphore,
   DEFAULT_MAX_CONCURRENCY,
@@ -29,6 +32,7 @@ import {
   resolveHookSourceAtPrepare,
 } from "./loader.js";
 import { evaluateScopedMcpGuard } from "./mcp-guard.js";
+import { stageAgyWorkspaceHooks, writeClaudeHookSettings } from "./shims.js";
 import type {
   HookEngineOptions,
   LoadedHookCommand,
@@ -66,6 +70,16 @@ function resolveEngineConfig(options?: HookEngineOptions): ResolvedHookEngineCon
   };
 }
 
+function sanitizeSessionFileToken(sessionId: string): string {
+  const sanitized = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return sanitized.length > 0 ? sanitized : "session";
+}
+
+function isCursorHooksSource(source: CompiledHookSource): boolean {
+  const normalized = source.path.replaceAll("\\", "/").toLowerCase();
+  return normalized.includes(".cursor/hooks") || normalized.endsWith(".cursor/hooks.json");
+}
+
 /**
  * Active hook session evaluating events, scoped MCP permissions, and deferred repository hooks.
  */
@@ -78,10 +92,13 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
   private readonly records: LoadedHookSourceRecord[];
   private readonly pendingDeferred: PendingDeferredHookSource[];
   private readonly config: ResolvedHookEngineConfig;
+  private readonly computerUseAllowed: boolean;
+  private readonly runnerName?: string;
   private readonly semaphore: ConcurrencySemaphore;
   private readonly denials: HookVerdict[] = [];
   private readonly failures: HookVerdict[];
   private readonly refreshCallbacks: Array<() => void> = [];
+  private readonly shimHandles: Array<{ dispose(): Promise<void> }> = [];
   private totalInvocations = 0;
   private disposed = false;
 
@@ -94,6 +111,8 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
     readonly pendingDeferred: PendingDeferredHookSource[];
     readonly initialFailures: HookVerdict[];
     readonly config: ResolvedHookEngineConfig;
+    readonly computerUseAllowed?: boolean;
+    readonly runnerName?: string;
   }) {
     this.sessionId = params.sessionId;
     this.workItemId = params.workItemId;
@@ -103,6 +122,8 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
     this.pendingDeferred = params.pendingDeferred;
     this.failures = [...params.initialFailures];
     this.config = params.config;
+    this.computerUseAllowed = params.computerUseAllowed ?? true;
+    this.runnerName = params.runnerName;
     this.semaphore = new ConcurrencySemaphore(params.config.maxConcurrency);
   }
 
@@ -116,6 +137,14 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
 
   getEngineConfig(): ResolvedHookEngineConfig {
     return this.config;
+  }
+
+  isComputerUseAllowed(): boolean {
+    return this.computerUseAllowed;
+  }
+
+  attachShimHandle(handle: { dispose(): Promise<void> }): void {
+    this.shimHandles.push(handle);
   }
 
   onDeferredLoaded(callback: () => void): void {
@@ -137,6 +166,17 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
       this.denials.push(verdict);
       this.failures.push(verdict);
       return verdict;
+    }
+
+    const computerUseDenial = evaluateComputerUseGuard(
+      event,
+      this.computerUseAllowed,
+      this.runnerName,
+      startedAt,
+    );
+    if (computerUseDenial) {
+      this.denials.push(computerUseDenial);
+      return computerUseDenial;
     }
 
     const mcpDenial = evaluateScopedMcpGuard(event, this.mcpServers, startedAt);
@@ -230,6 +270,10 @@ export class DefaultPreparedHookSession implements PreparedHookSession {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    const handles = this.shimHandles.splice(0, this.shimHandles.length);
+    for (let i = handles.length - 1; i >= 0; i -= 1) {
+      await handles[i]!.dispose();
+    }
   }
 }
 
@@ -278,7 +322,13 @@ export class DefaultHookEngine implements HookEngine {
       }
     }
 
-    return new DefaultPreparedHookSession({
+    const runner =
+      params.worker.runner !== undefined
+        ? params.factory.runners[params.worker.runner]
+        : undefined;
+    const computerUseAllowed = runner?.capabilities.computerUse !== false;
+
+    const session = new DefaultPreparedHookSession({
       sessionId: params.sessionId,
       workItemId: params.workItemId,
       workspaceDir: params.workspaceDir,
@@ -287,7 +337,69 @@ export class DefaultHookEngine implements HookEngine {
       pendingDeferred,
       initialFailures,
       config: this.config,
+      computerUseAllowed,
+      runnerName: runner?.name ?? params.worker.runner,
     });
+
+    if (
+      params.workspaceDir.trim().length > 0 &&
+      existsSync(params.workspaceDir) &&
+      statSync(params.workspaceDir).isDirectory()
+    ) {
+      const resolvedWorkspaceDir = resolve(params.workspaceDir);
+      const safeSessionId = sanitizeSessionFileToken(params.sessionId);
+      const factoryHooksDir = join(resolvedWorkspaceDir, ".factory-hooks");
+
+      try {
+        const claudeHandle = await writeClaudeHookSettings({
+          session,
+          workspaceDir: resolvedWorkspaceDir,
+          stateDir: factoryHooksDir,
+          settingsPath: join(
+            factoryHooksDir,
+            `claude-settings-${safeSessionId}.json`,
+          ),
+          shimScriptPath: join(
+            factoryHooksDir,
+            `claude-hook-shim-${safeSessionId}.mjs`,
+          ),
+          shimConfigPath: join(
+            factoryHooksDir,
+            `claude-hook-config-${safeSessionId}.json`,
+          ),
+          computerUseAllowed,
+        });
+        session.attachShimHandle(claudeHandle);
+
+        const shouldStageAgy =
+          params.worker.harness?.type === "agy" ||
+          orderedSources.some(isCursorHooksSource) ||
+          existsSync(join(resolvedWorkspaceDir, ".cursor", "hooks"));
+
+        if (shouldStageAgy) {
+          const agyHandle = await stageAgyWorkspaceHooks({
+            session,
+            workspaceDir: resolvedWorkspaceDir,
+            stateDir: factoryHooksDir,
+            shimScriptPath: join(
+              factoryHooksDir,
+              `agy-hook-shim-${safeSessionId}.mjs`,
+            ),
+            shimConfigPath: join(
+              factoryHooksDir,
+              `agy-hook-config-${safeSessionId}.json`,
+            ),
+            computerUseAllowed,
+          });
+          session.attachShimHandle(agyHandle);
+        }
+      } catch (error) {
+        await session.dispose();
+        throw error;
+      }
+    }
+
+    return session;
   }
 }
 
