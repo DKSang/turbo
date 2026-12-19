@@ -1,0 +1,20 @@
+name: "Core Runtime Evaluation"
+description: "Compares harness/model configurations across core Open Factory Runtime engineering tasks."
+worker: "task-worker"
+correctnessScorer:
+  runner: "local-worktree"
+configurations:
+  - name: "claude-baseline"
+    workers:
+      - worker: "task-worker"
+        harness:
+          type: "claude-code"
+          model: "claude-sonnet-4-5"
+  - name: "agy-variant"
+    workers:
+      - worker: "task-worker"
+        harness:
+          type: "agy"
+          model: "gemini-2.5-pro"
+tasks:
+  - "hook-safety-fix"

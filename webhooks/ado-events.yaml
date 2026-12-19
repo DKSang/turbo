@@ -1,0 +1,5 @@
+authMode: "signature"
+signatureScheme: "azure-devops"
+secretName: "ADO_WEBHOOK_SECRET"
+deliveryIdHeader: "X-Azure-DevOps-Delivery"
+enabled: true

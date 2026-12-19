@@ -1,0 +1,8 @@
+description: "Isolated git worktree runner executing directly on the local host."
+platform:
+  os: "windows"
+  arch: "x86_64"
+setupCommands:
+  - "npm run typecheck"
+capabilities:
+  computerUse: false

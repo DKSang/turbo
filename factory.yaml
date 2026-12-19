@@ -1,0 +1,207 @@
+schemaVersion: "0.2.0"
+name: "turbo-open-factory"
+description: "Self-hosting Open Factory Spec v0.2.0 configuration for the Open Factory Runtime."
+codeForges:
+  - "github"
+  - "azure-devops"
+repositories:
+  - owner: "open-factory"
+    name: "turbo"
+    codeForge: "github"
+  - owner: "open-factory"
+    name: "turbo-enterprise"
+    codeForge: "azure-devops"
+    deferred: true
+secrets:
+  - "GITHUB_TOKEN"
+  - "AZURE_DEVOPS_EXT_PAT"
+  - "GITHUB_WEBHOOK_SECRET"
+  - "ADO_WEBHOOK_SECRET"
+  - "SENTRY_WEBHOOK_SECRET"
+hooks:
+  - format: "cursor"
+    path: ".cursor/hooks"
+    repository:
+      owner: "open-factory"
+      name: "turbo"
+      codeForge: "github"
+    strict: true
+    onAsk: "deny"
+workerDefaults:
+  harness:
+    type: "claude-code"
+    model: "claude-sonnet-4-5"
+    auth:
+      source: "environment"
+  runner: "local-worktree"
+  secrets:
+    - "GITHUB_TOKEN"
+    - "AZURE_DEVOPS_EXT_PAT"
+scorerDefaults:
+  model: "claude-sonnet-4-5"
+  runner: "local-worktree"
+blueprint:
+  worker: "foreman"
+  start:
+    to:
+      - stage: "research"
+        when: "The request is a bounded informational question answerable from static sources, not a failure root-cause investigation or change request."
+      - stage: "work"
+        when: "The request asks for a change, root-cause investigation, or tracked implementation. Default."
+  stages:
+    research:
+      description: "Find answers to bounded questions using repository sources and evidence."
+      worker: "researcher"
+      inputs: |-
+        question: The user's exact question, separate from factual context.
+        context: Relevant links, prior findings, and requester identity.
+      outputs: |-
+        outcome: one of answered or needs_worker.
+        answer: Cited findings and open uncertainties.
+      prompt:
+        file: "components/core/blueprints/core/stages/research.md"
+      to:
+        - stage: "work"
+          when: "outcome is needs_worker; the question requires a change, failure root-causing, or deeper reproduction."
+        - stage: "end"
+          when: "outcome is answered; deliver the cited answer and close out."
+    work:
+      description: "Carry out the requested engineering work across triage, spec, implement, security-check, and review."
+      worker: "task-worker"
+      inputs: |-
+        request: The user's exact request or bounded automation authorization.
+        ownership: Persistent conversation, branch/PR, and issue-status ownership.
+        decisions: Already-resolved goal, approach, and spec approval choices.
+        artifacts: Existing findings, issue, spec, PR, review threads, and verification proof.
+      outputs: |-
+        result: one of answered, declined, or pr_delivered.
+        artifacts: Issue/spec/PR references, checks, security status, remaining human decisions, and proof links.
+        ownership: Retained conversation, branch, and decisions for follow-ups.
+      start:
+        to:
+          - stage: "spec"
+            when: "The requester asked for a spec or plan whose cause and scope are already known."
+          - stage: "review"
+            when: "The requester asked for a review of an existing PR, not a new implementation."
+          - stage: "implement"
+            when: "Trivial work or an adopted work item skips triage with no spec needed, or a delivered PR needs revision."
+          - stage: "triage"
+            when: "The cause or scope is not yet known or needs discovery. Default."
+      stages:
+        triage:
+          description: "Investigate the request and clarify its scope and next steps."
+          worker: "task-worker"
+          outputs: |-
+            goal: one of answer or change.
+            next: for goal change, one of spec or implement.
+            findings: Existing-work discovery, evidence, complexity, and candidate approaches.
+            decisions: Every settled pre-work choice.
+          prompt:
+            file: "components/core/blueprints/core/stages/triage.md"
+          gates:
+            scoping:
+              when: "The goal is unclear or a scoping ask blocks research or reproduction."
+              prompt: "Present all open scoping questions and recommendations together so the user answers once."
+              outputs: "The user's answer to each open ask: whether a change is wanted, chosen approach, spec need, and clarifications."
+          to:
+            - stage: "end"
+              when: "goal is answer, or scoping answered that no change is wanted."
+            - stage: "spec"
+              when: "next is spec; a spec is needed before implementation."
+            - stage: "implement"
+              when: "next is implement; no ambiguity blocks implementation."
+        spec:
+          description: "Define requirements and implementation approach for approval."
+          worker: "task-worker"
+          inputs: "contract: Request, triage findings, agreed spec scope, and resolved pre-work choices."
+          outputs: |-
+            spec_pr: Draft PR holding the committed spec on the implementation branch.
+            decisions: Interview decisions and recorded assumptions.
+          prompt:
+            file: "components/core/blueprints/core/stages/spec.md"
+          gates:
+            approval:
+              when: "A new or revised spec is committed to its draft PR."
+              prompt: "Present the spec PR and ask the user for approval of this revision."
+              outputs: "approved, changes requested with feedback, or declined."
+          to:
+            - stage: "end"
+              when: "The user declined; nothing further is owed."
+            - stage: "spec"
+              when: "approval is changes requested; revise the spec on the same branch and PR."
+            - stage: "implement"
+              when: "approval is approved; proceed with implementation."
+        implement:
+          description: "Build and verify the requested change."
+          worker: "task-worker"
+          inputs: |-
+            authorization: Requested change, settled approach, and approved spec when present.
+            revision: Existing branch/PR, actionable review findings, or CI evidence.
+          outputs: |-
+            needs_triage: true only when trivial work now needs triage; otherwise false.
+            review_decision: one of review or skip.
+            security_surface: touched with matched entries, or none.
+            change: Draft PR reference, implementation or revision, and verification output.
+          prompt:
+            file: "components/core/blueprints/core/stages/implement.md"
+          to:
+            - stage: "end"
+              when: "The user declined further work."
+            - stage: "triage"
+              when: "needs_triage is true."
+            - stage: "security-check"
+              when: "security_surface is touched; run security check before review."
+            - stage: "end"
+              when: "review_decision is skip; the change's effect is obvious on sight."
+            - stage: "review"
+              when: "review_decision is review; run adversarial review. Default."
+        security-check:
+          description: "Run a bounded security pass on changed security surface."
+          worker: "task-worker"
+          inputs: "PR, matched security surface, previous findings, and retained decisions."
+          outputs: |-
+            verdict: one of clean, revision_needed, or human_decision_needed.
+            findings: Location, severity, problem, impact, correction, and classification.
+            coverage: Matched surface and checks run.
+            escalate: yes with reason, or no.
+          prompt:
+            file: "components/core/blueprints/core/stages/security-check.md"
+          to:
+            - stage: "implement"
+              when: "verdict is revision_needed; correct unambiguous findings on the same PR."
+            - stage: "review"
+              when: "verdict is clean or human_decision_needed; continue to review."
+        review:
+          description: "Check the change for correctness, spec fidelity, and verification quality."
+          worker: "task-worker"
+          outputs: |-
+            verdict: one of accepted, revision_needed, or human_decision_needed.
+            findings: Location, severity, problem, impact, correction, and classification.
+            security: Matched surface, status/findings, and coverage.
+            delivery: Reviewed PR, checks, remaining human decisions, and proof.
+          prompt:
+            file: "components/core/blueprints/core/stages/review.md"
+          to:
+            - stage: "end"
+              when: "verdict is accepted or human_decision_needed; deliver PR to human."
+            - stage: "implement"
+              when: "verdict is revision_needed; apply unambiguous findings on the same branch."
+      gates:
+        handoff:
+          prompt: "Present every delivered PR awaiting human merge decision with link, CI checks status, and review summary."
+          outputs: "merged, closed without merge, or more work needed with exact feedback."
+      to:
+        - stage: "work"
+          when: "A delivered PR needs changes; pass what arrived verbatim to the same worker conversation."
+        - stage: "end"
+          when: "The worker returned a reviewed PR, answer, or declined request."
+    nightly_qa:
+      description: "Scheduled QA smoke suite evaluating Factory validation, typecheck, and test health."
+      worker: "qa-worker"
+      inputs: "Scheduled trigger context and repository HEAD."
+      outputs: |-
+        status: pass or fail.
+        summary: Deterministic command results and regression findings.
+      prompt: |-
+        Run deterministic verification (`npm run typecheck`, `npm test`, and `factory validate .`) in an isolated worktree without modifying repository files, and summarize any failing assertions or hook denials.
+      to: "end"

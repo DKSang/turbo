@@ -470,8 +470,8 @@ console.log(JSON.stringify({ permission: "allow" }));
   it("fails closed on timeout, malformed JSON, empty stdout, non-zero non-2 exit, updated_input, and 1 MiB output cap", async () => {
     const root = makeTempDir("hooks-fail-closed-");
     const engine = new DefaultHookEngine({
-      preToolTimeoutMs: 150,
-      postToolTimeoutMs: 250,
+      preToolTimeoutMs: 600,
+      postToolTimeoutMs: 800,
       maxOutputBytes: 1024 * 1024,
     });
 

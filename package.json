@@ -3,6 +3,8 @@
   "version": "0.2.0",
   "description": "Clean-slate TypeScript ESM Software Factory runtime implementing Open Factory Spec v0.2.0",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "engines": {
     "node": ">=20.0.0"
   },

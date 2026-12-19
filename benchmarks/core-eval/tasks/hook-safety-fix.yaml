@@ -1,0 +1,8 @@
+title: "Enforce fail-closed .env access in Cursor pre-tool hook"
+prompt: "Verify that .cursor/hooks/guard.mjs denies reading .env secrets and force-push commands while permitting normal test commands."
+successCriteria: "Hook denies git push --force and .env reads, allows npm test, and passes unit + typecheck verification."
+tags:
+  - "hooks"
+  - "security"
+startingRepoRefs:
+  - "github:open-factory/turbo@6f1d93ec5fde60a6b066808b516bf4f11ed9b9d8"

@@ -716,6 +716,10 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       return existingRuntime;
     }
 
+    if (params.runtimes.size > 0) {
+      await this.disposeRuntimes(params.runtimes, false);
+    }
+
     const existingCheckpoint = params.state.workerSessions[params.worker.name];
     const driverInfo = resolveDriverAndModel(this.deps.harnesses, params.worker);
     const runner = resolveWorkerRunner(params.factory, params.worker);
@@ -1525,11 +1529,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     readonly context?: Readonly<Record<string, unknown>>;
     readonly baseRefs?: Readonly<Record<string, string>>;
   }): Promise<WorkItemRecord> {
-    const entryCount =
-      (params.automationName !== undefined ? 1 : 0) +
-      (params.entryStage !== undefined ? 1 : 0) +
-      (params.entryWorker !== undefined ? 1 : 0);
-    if (entryCount > 1) {
+    if (params.entryStage !== undefined && params.entryWorker !== undefined) {
       throw new Error(
         "Specify at most one of automationName, entryStage, or entryWorker",
       );
@@ -1555,6 +1555,24 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       }
       if (!automation.enabled) {
         throw new Error(`Automation "${params.automationName}" is disabled`);
+      }
+      if (
+        params.entryStage !== undefined &&
+        (automation.target.kind !== "stage" ||
+          automation.target.stage !== params.entryStage)
+      ) {
+        throw new Error(
+          `Automation "${params.automationName}" does not match entryStage "${params.entryStage}"`,
+        );
+      }
+      if (
+        params.entryWorker !== undefined &&
+        (automation.target.kind !== "worker" ||
+          automation.target.worker !== params.entryWorker)
+      ) {
+        throw new Error(
+          `Automation "${params.automationName}" does not match entryWorker "${params.entryWorker}"`,
+        );
       }
       entryType = "automation";
       entryTarget = params.automationName;

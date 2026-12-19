@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "command": "node .cursor/hooks/guard.mjs",
+        "timeoutMs": 10000,
+        "failClosed": true
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "type": "command",
+        "command": "node .cursor/hooks/guard.mjs",
+        "timeoutMs": 10000,
+        "failClosed": true
+      }
+    ]
+  }
+}
