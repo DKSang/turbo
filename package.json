@@ -1,31 +1,27 @@
 {
-  "name": "turbo",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Unattended build loop that drives coding agents against guardrails (Sandcastle-based).",
+  "name": "open-factory",
+  "version": "0.2.0",
+  "description": "Clean-slate TypeScript ESM Software Factory runtime implementing Open Factory Spec v0.2.0",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "bin": {
-    "turbo": "dist/src/bin.js"
+    "factory": "./dist/cli/bin.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "turbo": "npm run build --silent && node dist/src/bin.js",
-    "bench:gate": "npm run build --silent && node dist/src/gate-bench-bin.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build --silent && vitest run",
-    "test:fast": "vitest run test/scaffold.test.ts test/vitest-config.test.ts test/repo-context.test.ts test/model-config.test.ts",
-    "test:e2e": "vitest run",
-    "test:py": "python -m unittest discover -s tests/unit/harness -t . -q",
-    "test:all": "npm test && npm run test:py",
-    "hook-corpus": "python -m tests.unit.harness.hook_corpus"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
-    "@ai-hero/sandcastle": "0.19.0"
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
-    "@types/node": "^24.19.5",
-    "knip": "^6.56.0",
-    "typescript": "^5.9.3",
-    "vitest": "^5.1.2"
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
   }
 }

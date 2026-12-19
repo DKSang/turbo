@@ -1,7 +1,0 @@
-table Sales
-	column DateKey
-		dataType: int64
-		sourceColumn: DateKey
-	column ShipDateKey
-		dataType: int64
-		sourceColumn: ShipDateKey

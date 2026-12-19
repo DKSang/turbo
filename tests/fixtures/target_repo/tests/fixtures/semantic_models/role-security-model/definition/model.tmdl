@@ -1,6 +1,0 @@
-model Model
-	culture: en-US
-
-	ref table Sales
-	ref table Region
-	ref table UserRegion

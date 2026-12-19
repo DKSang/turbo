@@ -1,6 +1,0 @@
-table 'Doanh thu'
-	column 'Số lượng'
-		dataType: int64
-		sourceColumn: So luong
-
-	measure 'Tổng số lượng' = SUM('Doanh thu'[Số lượng])

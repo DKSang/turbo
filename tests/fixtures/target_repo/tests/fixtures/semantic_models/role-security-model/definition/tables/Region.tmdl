@@ -1,7 +1,0 @@
-table Region
-	column RegionCode
-		dataType: string
-		sourceColumn: RegionCode
-	column RegionName
-		dataType: string
-		sourceColumn: RegionName

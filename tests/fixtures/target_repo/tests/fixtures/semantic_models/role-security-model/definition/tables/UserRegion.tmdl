@@ -1,8 +1,0 @@
-/// Maps a signed-in user to the regions they may see.
-table UserRegion
-	column Email
-		dataType: string
-		sourceColumn: Email
-	column RegionCode
-		dataType: string
-		sourceColumn: RegionCode

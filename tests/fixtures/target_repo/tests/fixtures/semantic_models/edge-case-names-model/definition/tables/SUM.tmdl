@@ -1,7 +1,0 @@
-/// A table whose name collides with a DAX function name.
-table SUM
-	column Value
-		dataType: double
-		sourceColumn: Value
-
-	measure FromFunctionNamedTable = SUM(SUM[Value])

@@ -1,21 +1,9 @@
-# Turbo
+# Open Factory Runtime (v0.2.0)
 
-## Principles
+## Architecture Rules
 
-- Fix root causes; subtract before you add.
-- Encode lessons as checks, tests or types, not as prose.
-- No code comments: comments go stale and mislead. Put intent in names, types and tests. Allowed: tool directives (`eslint-*`, `@ts-*`, `noqa`, `type: ignore`), a license header, ticketed `TODO(AB#123)`, and `/** */` doc comments on exported API. Enforced by `comments_slop.forbid_comments` in `guardrail/turbo-layer.yaml`.
-
-## Agent skills
-
-### Issue tracker
-
-Issues and specs live as local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), recorded as a `**Status:**` line in each issue file. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+- **Strict TypeScript ESM**: Target `ES2023` with `NodeNext` module resolution (`"type": "module"`). `strict: true` and `noUncheckedIndexedAccess: true` are mandatory. Never use `any`; use `unknown` and narrow explicitly.
+- **No Inline or Narrative Comments**: Zero `//` inline comments and zero narrative `/* ... */` block comments in `src/` or `test/`. Only `/** ... */` JSDoc comments on exported APIs when needed, and tool directives (`@ts-*`, `eslint-*`), are permitted.
+- **Fail-Closed Boundaries**: Validation, hook evaluation, webhook authentication, and gate checks must fail closed on missing configuration, malformed payloads, timeouts, or parse errors.
+- **Disjoint Module Boundaries**: Feature slices (`compiler`, `hooks`, `runners`, `harnesses`, `store`, `engine`, `triggers`, `api`, `forges`, `eval`, `cli`) must import shared types and service interfaces strictly from `src/contracts/` with zero cross-slice imports.
+- **Spec Fidelity**: All factory manifests, workers, runners, automations, webhooks, scorers, benchmarks, imports, and settings conform to Open Factory Spec `v0.2.0` schemas under `schemas/v0.2.0/`.

@@ -1,12 +1,6 @@
 node_modules/
 dist/
-.sandcastle/
-.scratch/
-__pycache__/
-*.pyc
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+.factory-state/
+.turbo/
 coverage/
 *.tsbuildinfo
-.env

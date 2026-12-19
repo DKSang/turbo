@@ -1,5 +1,0 @@
-model Model
-	culture: en-US
-
-	ref table DirectLakeTable
-	ref table ImportTable
