@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type {
   AutomationRouter,
   CompiledAutomation,
@@ -51,6 +53,35 @@ const EVERY_UNITS_MS: Readonly<Record<string, number>> = {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected JSON object in state file "${filePath}"`);
+  }
+  return parsed;
+}
+
+function writeJsonAtomic(
+  filePath: string,
+  data: Readonly<Record<string, unknown>>,
+): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf8");
+  renameSync(tempPath, filePath);
 }
 
 function escapeXmlAttr(value: string): string {
@@ -485,6 +516,103 @@ function extractAdoMergedPr(
   };
 }
 
+function extractGitLabMergedPr(
+  payload: Readonly<Record<string, unknown>>,
+  requireMergedState: boolean,
+): MergedPullRequestRef | undefined {
+  const objectKind = payload["object_kind"];
+  if (objectKind !== undefined && objectKind !== "merge_request") {
+    return undefined;
+  }
+  const attrs = isPlainObject(payload["object_attributes"])
+    ? payload["object_attributes"]
+    : undefined;
+  if (attrs === undefined) {
+    return undefined;
+  }
+  const isMerged = attrs["action"] === "merge" || attrs["state"] === "merged";
+  if (requireMergedState && !isMerged) {
+    return undefined;
+  }
+  if (
+    !requireMergedState &&
+    attrs["action"] !== undefined &&
+    attrs["state"] !== undefined &&
+    !isMerged
+  ) {
+    return undefined;
+  }
+  const prNumber =
+    typeof attrs["iid"] === "number"
+      ? attrs["iid"]
+      : typeof attrs["id"] === "number"
+        ? attrs["id"]
+        : undefined;
+  const prUrl = typeof attrs["url"] === "string" ? attrs["url"] : undefined;
+  if (prNumber === undefined && prUrl === undefined) {
+    return undefined;
+  }
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl !== undefined ? { prUrl } : {}),
+  };
+}
+
+interface InboundGateReply {
+  readonly workItemId: string;
+  readonly gateId: string;
+  readonly answer: string;
+  readonly answeredBy?: string;
+}
+
+function readNonEmptyString(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function extractGateReply(
+  factory: CompiledFactory,
+  event: InboundEvent,
+): InboundGateReply | undefined {
+  const webhookDef =
+    event.webhookName !== undefined ? factory.webhooks[event.webhookName] : undefined;
+  const isChatProvider =
+    event.provider === "slack" ||
+    event.provider === "microsoft-teams" ||
+    webhookDef?.signatureScheme === "slack" ||
+    event.headers?.["x-slack-signature"] !== undefined;
+  const candidate = isPlainObject(event.payload["reply"])
+    ? event.payload["reply"]
+    : isPlainObject(event.payload["gateReply"])
+      ? event.payload["gateReply"]
+      : event.payload;
+  const workItemId = readNonEmptyString(candidate, "workItemId");
+  const gateId = readNonEmptyString(candidate, "gateId");
+  const answer = readNonEmptyString(candidate, "answer");
+  if (workItemId === undefined || gateId === undefined || answer === undefined) {
+    return undefined;
+  }
+  if (!isChatProvider && event.provider !== "webhook") {
+    return undefined;
+  }
+  const answeredBy =
+    readNonEmptyString(candidate, "answeredBy") ??
+    readNonEmptyString(candidate, "user") ??
+    readNonEmptyString(candidate, "userId") ??
+    event.provider;
+  return {
+    workItemId,
+    gateId,
+    answer,
+    answeredBy,
+  };
+}
+
 function extractMergedPullRequestRef(
   factory: CompiledFactory,
   event: InboundEvent,
@@ -507,6 +635,15 @@ function extractMergedPullRequestRef(
     }
     return undefined;
   }
+  if (event.provider === "gitlab") {
+    if (event.event === "merge_request.merged") {
+      return extractGitLabMergedPr(event.payload, false);
+    }
+    if (event.event === "merge_request") {
+      return extractGitLabMergedPr(event.payload, true);
+    }
+    return undefined;
+  }
   if (event.provider === "webhook") {
     const webhookDef =
       event.webhookName !== undefined ? factory.webhooks[event.webhookName] : undefined;
@@ -517,6 +654,16 @@ function extractMergedPullRequestRef(
       const gh = extractGitHubMergedPr(event.payload, true);
       if (gh !== undefined) {
         return gh;
+      }
+    }
+    const isGitLab =
+      event.headers?.["x-gitlab-event"] === "Merge Request Hook" ||
+      webhookDef?.signatureScheme === "gitlab" ||
+      event.payload["object_kind"] === "merge_request";
+    if (isGitLab) {
+      const gl = extractGitLabMergedPr(event.payload, true);
+      if (gl !== undefined) {
+        return gl;
       }
     }
     const eventType = event.payload["eventType"];
@@ -567,7 +714,9 @@ function artifactMatchesMergedPr(
       return true;
     }
     if (artifact.uri !== undefined) {
-      const match = /\/pull(?:request)?\/(\d+)(?:$|[/?#])/i.exec(artifact.uri);
+      const match = /\/(?:pull(?:request)?|merge_requests)\/(\d+)(?:$|[/?#])/i.exec(
+        artifact.uri,
+      );
       if (match !== null && Number.parseInt(match[1] ?? "", 10) === ref.prNumber) {
         return true;
       }
@@ -620,51 +769,99 @@ export class DefaultAutomationRouter implements AutomationRouter {
       throw new Error("BlueprintEngine is required to dispatch automation events.");
     }
     const matches = this.match(factory, event);
-    const created: WorkItemRecord[] = [];
-    for (const item of matches) {
-      const record = await this.engine.startWorkItem({
-        factory,
-        prompt: item.prompt,
-        title: item.automation.displayName ?? item.automation.name,
-        automationName: item.automation.name,
-        ...(item.automation.target.kind === "stage"
-          ? { entryStage: item.automation.target.stage }
-          : { entryWorker: item.automation.target.worker }),
-        context: {
-          trigger: {
-            provider: event.provider,
-            event: event.event,
-            eventId: event.id,
-            receivedAt: event.receivedAt,
-            ...(event.webhookName !== undefined
-              ? { webhookName: event.webhookName }
-              : {}),
-            ...(event.deliveryId !== undefined
-              ? { deliveryId: event.deliveryId }
-              : {}),
+    const engine = this.engine;
+    const created: WorkItemRecord[] = await Promise.all(
+      matches.map((item) =>
+        engine.startWorkItem({
+          factory,
+          prompt: item.prompt,
+          title: item.automation.displayName ?? item.automation.name,
+          automationName: item.automation.name,
+          ...(item.automation.target.kind === "stage"
+            ? { entryStage: item.automation.target.stage }
+            : { entryWorker: item.automation.target.worker }),
+          context: {
+            trigger: {
+              provider: event.provider,
+              event: event.event,
+              eventId: event.id,
+              receivedAt: event.receivedAt,
+              ...(event.webhookName !== undefined
+                ? { webhookName: event.webhookName }
+                : {}),
+              ...(event.deliveryId !== undefined
+                ? { deliveryId: event.deliveryId }
+                : {}),
+            },
+            eventPayload: event.payload,
           },
-          eventPayload: event.payload,
-        },
-      });
-      created.push(record);
-    }
+        }),
+      ),
+    );
 
     if (this.store !== undefined) {
+      const gateReply = extractGateReply(factory, event);
+      if (gateReply !== undefined) {
+        const item = await this.store.getWorkItem(gateReply.workItemId);
+        const gate = await this.store.getGateCheckpoint(gateReply.gateId);
+        if (
+          item !== undefined &&
+          gate !== undefined &&
+          item.status === "waiting_human" &&
+          item.openGateId === gate.id &&
+          gate.workItemId === item.id &&
+          gate.status === "open"
+        ) {
+          const resumed = await engine.resumeGate({
+            factory,
+            workItemId: item.id,
+            gateId: gate.id,
+            answer: gateReply.answer,
+            ...(gateReply.answeredBy !== undefined
+              ? { answeredBy: gateReply.answeredBy }
+              : {}),
+          });
+          created.push(resumed);
+        }
+      }
+
       const mergedPrRef = extractMergedPullRequestRef(factory, event);
       if (mergedPrRef !== undefined) {
         const waitingItems = await this.store.listWorkItems({ status: "waiting_human" });
         for (const item of waitingItems) {
-          if (item.openGateId === undefined) {
+          let matchedAny = false;
+          const updatedArtifacts = item.artifacts.map((artifact) => {
+            if (!artifactMatchesMergedPr(artifact, mergedPrRef)) {
+              return artifact;
+            }
+            matchedAny = true;
+            return {
+              ...artifact,
+              metadata: {
+                ...(artifact.metadata ?? {}),
+                state: "merged",
+              },
+            };
+          });
+          if (!matchedAny) {
             continue;
           }
-          if (!item.artifacts.some((artifact) => artifactMatchesMergedPr(artifact, mergedPrRef))) {
+          await this.store.updateWorkItem(item.id, { artifacts: updatedArtifacts });
+
+          const prArtifacts = updatedArtifacts.filter(
+            (artifact) => artifact.kind === "PULL_REQUEST",
+          );
+          const allPrsMerged =
+            prArtifacts.length > 0 &&
+            prArtifacts.every((artifact) => artifact.metadata?.["state"] === "merged");
+          if (!allPrsMerged || item.openGateId === undefined) {
             continue;
           }
           const gate = await this.store.getGateCheckpoint(item.openGateId);
           if (gate === undefined || gate.status !== "open" || gate.gateName !== "handoff") {
             continue;
           }
-          const resumed = await this.engine.resumeGate({
+          const resumed = await engine.resumeGate({
             factory,
             workItemId: item.id,
             gateId: gate.id,
@@ -917,6 +1114,7 @@ export interface CronSchedulerOptions {
   readonly router: AutomationRouter;
   readonly pollIntervalMs?: number;
   readonly now?: () => Date;
+  readonly stateFilePath?: string;
 }
 
 /**
@@ -926,6 +1124,7 @@ export class DefaultCronScheduler implements CronScheduler {
   private readonly router: AutomationRouter;
   private readonly pollIntervalMs: number;
   private readonly nowFn: () => Date;
+  private readonly stateFilePath?: string;
   private factory?: CompiledFactory;
   private jobs: readonly InternalScheduledJob[] = [];
   private timer?: ReturnType<typeof setInterval>;
@@ -936,10 +1135,17 @@ export class DefaultCronScheduler implements CronScheduler {
     this.router = options.router;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.nowFn = options.now ?? (() => new Date());
+    if (options.stateFilePath !== undefined) {
+      this.stateFilePath = options.stateFilePath;
+      this.loadFiredSlots();
+    }
   }
 
   async start(factory: CompiledFactory): Promise<void> {
     await this.stop();
+    if (this.stateFilePath !== undefined) {
+      this.loadFiredSlots();
+    }
     this.factory = factory;
     this.jobs = this.collectJobs(factory);
     this.lastReferenceTime = this.nowFn();
@@ -978,6 +1184,7 @@ export class DefaultCronScheduler implements CronScheduler {
         continue;
       }
       this.firedSlots.set(job.key, slot);
+      this.persistFiredSlots();
       const event: InboundEvent = {
         id: randomUUID(),
         provider: "schedule",
@@ -1055,6 +1262,33 @@ export class DefaultCronScheduler implements CronScheduler {
     const min = String(now.getUTCMinutes()).padStart(2, "0");
     return `cron:${y}-${m}-${d}T${h}:${min}Z`;
   }
+
+  private loadFiredSlots(): void {
+    if (this.stateFilePath === undefined) {
+      return;
+    }
+    const raw = readJsonObject(this.stateFilePath);
+    if (raw === undefined) {
+      return;
+    }
+    this.firedSlots.clear();
+    for (const [key, value] of Object.entries(raw)) {
+      if (typeof value === "string" && value.length > 0) {
+        this.firedSlots.set(key, value);
+      }
+    }
+  }
+
+  private persistFiredSlots(): void {
+    if (this.stateFilePath === undefined) {
+      return;
+    }
+    const serialized: Record<string, string> = {};
+    for (const [key, value] of this.firedSlots) {
+      serialized[key] = value;
+    }
+    writeJsonAtomic(this.stateFilePath, serialized);
+  }
 }
 
 export function createCronScheduler(options: CronSchedulerOptions): CronScheduler {
@@ -1070,6 +1304,7 @@ export interface WebhookIngressOptions {
   readonly replayTtlMs?: number;
   readonly maxTimestampSkewSeconds?: number;
   readonly now?: () => number;
+  readonly stateFilePath?: string;
 }
 
 function sha256Digest(value: string | Uint8Array): Buffer {
@@ -1169,6 +1404,55 @@ function verifySignatureScheme(params: {
   const { scheme, secret, rawBody, headers, nowMs, maxTimestampSkewSeconds } = params;
 
   switch (scheme) {
+    case "gitlab": {
+      const provided = headers["x-gitlab-token"];
+      if (provided === undefined || provided.trim().length === 0) {
+        return false;
+      }
+      return constantTimeEquals(secret, provided.trim());
+    }
+    case "slack": {
+      const timestamp = headers["x-slack-request-timestamp"];
+      const provided = headers["x-slack-signature"];
+      if (
+        timestamp === undefined ||
+        provided === undefined ||
+        timestamp.trim().length === 0 ||
+        provided.trim().length === 0
+      ) {
+        return false;
+      }
+      if (!isTimestampWithinSkew(timestamp.trim(), nowMs, maxTimestampSkewSeconds)) {
+        return false;
+      }
+      const baseString = `v0:${timestamp.trim()}:${rawBody.toString("utf8")}`;
+      const expected = `v0=${hmacHex("sha256", secret, baseString)}`;
+      return constantTimeEquals(expected, provided.trim().toLowerCase());
+    }
+    case "linear": {
+      const provided = headers["linear-signature"];
+      if (provided === undefined || provided.trim().length === 0) {
+        return false;
+      }
+      const expectedHex = hmacHex("sha256", secret, rawBody);
+      return constantTimeEquals(expectedHex, provided.trim().toLowerCase());
+    }
+    case "jira": {
+      const provided = headers["x-hub-signature"];
+      if (provided === undefined || provided.trim().length === 0) {
+        return false;
+      }
+      const expected = `sha256=${hmacHex("sha256", secret, rawBody)}`;
+      return constantTimeEquals(expected, provided.trim().toLowerCase());
+    }
+    case "asana": {
+      const provided = headers["x-hook-signature"];
+      if (provided === undefined || provided.trim().length === 0) {
+        return false;
+      }
+      const expectedHex = hmacHex("sha256", secret, rawBody);
+      return constantTimeEquals(expectedHex, provided.trim().toLowerCase());
+    }
     case "github": {
       const provided = headers["x-hub-signature-256"];
       if (provided === undefined || provided.length === 0) {
@@ -1328,6 +1612,7 @@ export class DefaultWebhookIngress implements WebhookIngress {
   private readonly replayTtlMs: number;
   private readonly maxTimestampSkewSeconds: number;
   private readonly nowFn: () => number;
+  private readonly stateFilePath?: string;
   private readonly seenDeliveries = new Map<string, number>();
 
   constructor(options: WebhookIngressOptions = {}) {
@@ -1336,6 +1621,10 @@ export class DefaultWebhookIngress implements WebhookIngress {
     this.maxTimestampSkewSeconds =
       options.maxTimestampSkewSeconds ?? DEFAULT_MAX_SKEW_SECONDS;
     this.nowFn = options.now ?? (() => Date.now());
+    if (options.stateFilePath !== undefined) {
+      this.stateFilePath = options.stateFilePath;
+      this.loadSeenDeliveries();
+    }
   }
 
   async verifyAndIngest(params: {
@@ -1490,6 +1779,7 @@ export class DefaultWebhookIngress implements WebhookIngress {
         };
       }
       this.seenDeliveries.set(replayKey, nowMs + this.replayTtlMs);
+      this.persistSeenDeliveries();
     }
 
     const event: InboundEvent = {
@@ -1518,6 +1808,34 @@ export class DefaultWebhookIngress implements WebhookIngress {
         this.seenDeliveries.delete(key);
       }
     }
+  }
+
+  private loadSeenDeliveries(): void {
+    if (this.stateFilePath === undefined) {
+      return;
+    }
+    const raw = readJsonObject(this.stateFilePath);
+    if (raw === undefined) {
+      return;
+    }
+    const nowMs = this.nowFn();
+    this.seenDeliveries.clear();
+    for (const [key, value] of Object.entries(raw)) {
+      if (typeof value === "number" && Number.isFinite(value) && value > nowMs) {
+        this.seenDeliveries.set(key, value);
+      }
+    }
+  }
+
+  private persistSeenDeliveries(): void {
+    if (this.stateFilePath === undefined) {
+      return;
+    }
+    const serialized: Record<string, number> = {};
+    for (const [key, expiresAt] of this.seenDeliveries) {
+      serialized[key] = expiresAt;
+    }
+    writeJsonAtomic(this.stateFilePath, serialized);
   }
 }
 

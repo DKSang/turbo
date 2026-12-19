@@ -4,12 +4,17 @@ import {
   type AzureDevOpsForgeAdapterOptions,
 } from "./azure-devops.js";
 import { GitHubForgeAdapter, type GitHubForgeAdapterOptions } from "./github.js";
+import {
+  GitLabForgeAdapter,
+  type GitLabForgeAdapterOptions,
+} from "./gitlab.js";
 import { ForgeError } from "./shared.js";
 
 export interface CreateForgeRegistryOptions {
   readonly adapters?: readonly ForgeAdapter[];
   readonly github?: GitHubForgeAdapterOptions;
   readonly azureDevOps?: AzureDevOpsForgeAdapterOptions;
+  readonly gitlab?: GitLabForgeAdapterOptions;
 }
 
 /**
@@ -40,7 +45,7 @@ export class DefaultForgeRegistry implements ForgeRegistry {
 }
 
 /**
- * Builds a ForgeRegistry populated with the supplied adapters or default GitHub and Azure DevOps adapters.
+ * Builds a ForgeRegistry populated with the supplied adapters or default GitHub, Azure DevOps, and GitLab adapters.
  */
 export function createForgeRegistry(options: CreateForgeRegistryOptions = {}): ForgeRegistry {
   if (options.adapters !== undefined) {
@@ -49,5 +54,6 @@ export function createForgeRegistry(options: CreateForgeRegistryOptions = {}): F
   return new DefaultForgeRegistry([
     new GitHubForgeAdapter(options.github),
     new AzureDevOpsForgeAdapter(options.azureDevOps),
+    new GitLabForgeAdapter(options.gitlab),
   ]);
 }

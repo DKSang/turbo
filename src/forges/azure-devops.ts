@@ -1,4 +1,5 @@
 import type {
+  BranchHealthInfo,
   ForgeAdapter,
   ForgeRepoCoordinate,
   MergeMethod,
@@ -223,7 +224,77 @@ export class AzureDevOpsForgeAdapter implements ForgeAdapter {
       secrets,
     });
 
-    return this.parsePullRequest(rawPr, org, project, repo.repo);
+    const parsed = this.parsePullRequest(rawPr, org, project, repo.repo);
+    const checksStatus = await this.fetchPullRequestChecksStatus(
+      org,
+      project,
+      repo.repo,
+      prNumber,
+      parsed.headSha,
+      headers,
+      secrets,
+    );
+    return { ...parsed, checksStatus };
+  }
+
+  async getBranchHealth(
+    repo: ForgeRepoCoordinate,
+    branch: string,
+  ): Promise<BranchHealthInfo> {
+    assertForgeMatch(this.forge, repo.forge);
+    const trimmedBranch = branch.trim();
+    if (!trimmedBranch) {
+      throw new ForgeError(this.forge, "Branch name is required for getBranchHealth", {
+        code: "INVALID_BRANCH",
+      });
+    }
+    const { org, project } = this.resolveOrgAndProject(repo);
+    const token = this.resolveToken();
+    const secrets = this.buildSecretsList(token);
+    const headers = this.buildHeaders(token);
+    const repoBase = this.repositoryBaseUrl(org, project, repo.repo);
+    const targetRef = trimmedBranch.startsWith(REFS_HEADS_PREFIX)
+      ? trimmedBranch
+      : `${REFS_HEADS_PREFIX}${trimmedBranch}`;
+    const filterName = targetRef.slice("refs/".length);
+
+    const refsRaw = await requestJson({
+      forge: this.forge,
+      fetchImpl: this.fetchImpl,
+      url: `${repoBase}/refs?filter=${encodeURIComponent(filterName)}&api-version=${ADO_API_VERSION}`,
+      method: "GET",
+      headers,
+      secrets,
+    });
+    if (!isRecord(refsRaw)) {
+      throw new ForgeError(this.forge, "Azure DevOps refs response was malformed", {
+        code: "INVALID_RESPONSE",
+      });
+    }
+    const refsList = readArray(refsRaw, "value") ?? [];
+    const matchedRef = refsList.find(
+      (entry) => isRecord(entry) && readString(entry, "name") === targetRef,
+    );
+    const headSha =
+      matchedRef !== undefined && isRecord(matchedRef)
+        ? (readString(matchedRef, "objectId") ?? "")
+        : "";
+
+    const detail = await this.fetchBranchStatusDetail(
+      org,
+      project,
+      repo.repo,
+      targetRef,
+      headSha,
+      headers,
+      secrets,
+    );
+    return {
+      branch: stripRefsHeads(targetRef),
+      headSha,
+      status: detail.status,
+      ...(detail.failingChecks.length > 0 ? { failingChecks: detail.failingChecks } : {}),
+    };
   }
 
   async postComment(
@@ -433,11 +504,229 @@ export class AzureDevOpsForgeAdapter implements ForgeAdapter {
     };
   }
 
-  private pullRequestsBaseUrl(org: string, project: string, repoName: string): string {
+  private repositoryBaseUrl(org: string, project: string, repoName: string): string {
     return (
       `${this.apiBaseUrl}/${encodeURIComponent(org)}/${encodeURIComponent(project)}` +
-      `/_apis/git/repositories/${encodeURIComponent(repoName)}/pullrequests`
+      `/_apis/git/repositories/${encodeURIComponent(repoName)}`
     );
+  }
+
+  private pullRequestsBaseUrl(org: string, project: string, repoName: string): string {
+    return `${this.repositoryBaseUrl(org, project, repoName)}/pullrequests`;
+  }
+
+  private evaluateStatusEntries(payload: unknown): {
+    readonly status: "pending" | "passing" | "failing" | "unknown";
+    readonly failingChecks: readonly string[];
+  } {
+    const entries = isRecord(payload)
+      ? (readArray(payload, "value") ?? [])
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    let sawFailure = false;
+    let sawPending = false;
+    let sawPassing = false;
+    const failingChecks: string[] = [];
+
+    for (const entry of entries) {
+      if (!isRecord(entry)) {
+        continue;
+      }
+      const state = readString(entry, "state")?.toLowerCase();
+      const status = readString(entry, "status")?.toLowerCase();
+      const context = readRecord(entry, "context");
+      const name =
+        (context ? readString(context, "name") : undefined) ??
+        readString(entry, "description");
+      const normalized = state ?? status;
+      if (normalized === "failed" || normalized === "error" || normalized === "rejected") {
+        sawFailure = true;
+        if (name !== undefined && name.length > 0) {
+          failingChecks.push(name);
+        }
+      } else if (normalized === "pending" || normalized === "queued" || normalized === "running") {
+        sawPending = true;
+      } else if (normalized === "succeeded" || normalized === "approved" || normalized === "notapplicable") {
+        sawPassing = true;
+      }
+    }
+
+    if (sawFailure) {
+      return { status: "failing", failingChecks };
+    }
+    if (sawPending) {
+      return { status: "pending", failingChecks: [] };
+    }
+    if (sawPassing) {
+      return { status: "passing", failingChecks: [] };
+    }
+    return { status: "unknown", failingChecks: [] };
+  }
+
+  private evaluatePolicyEvaluations(payload: unknown): {
+    readonly status: "pending" | "passing" | "failing" | "unknown";
+    readonly failingChecks: readonly string[];
+  } {
+    const entries = isRecord(payload)
+      ? (readArray(payload, "value") ?? [])
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    let sawFailure = false;
+    let sawPending = false;
+    let sawPassing = false;
+    const failingChecks: string[] = [];
+
+    for (const entry of entries) {
+      if (!isRecord(entry)) {
+        continue;
+      }
+      const status = readString(entry, "status")?.toLowerCase();
+      const config = readRecord(entry, "configuration");
+      const policyType = config ? readRecord(config, "type") : undefined;
+      const name = policyType ? readString(policyType, "displayName") : undefined;
+      if (status === "rejected" || status === "broken") {
+        sawFailure = true;
+        if (name !== undefined && name.length > 0) {
+          failingChecks.push(name);
+        }
+      } else if (status === "queued" || status === "running") {
+        sawPending = true;
+      } else if (status === "approved") {
+        sawPassing = true;
+      }
+    }
+
+    if (sawFailure) {
+      return { status: "failing", failingChecks };
+    }
+    if (sawPending) {
+      return { status: "pending", failingChecks: [] };
+    }
+    if (sawPassing) {
+      return { status: "passing", failingChecks: [] };
+    }
+    return { status: "unknown", failingChecks: [] };
+  }
+
+  private mergeCheckDetails(
+    ...details: readonly {
+      readonly status: "pending" | "passing" | "failing" | "unknown";
+      readonly failingChecks: readonly string[];
+    }[]
+  ): {
+    readonly status: "pending" | "passing" | "failing" | "unknown";
+    readonly failingChecks: readonly string[];
+  } {
+    const failingChecks = details.flatMap((d) => d.failingChecks);
+    if (details.some((d) => d.status === "failing")) {
+      return { status: "failing", failingChecks };
+    }
+    if (details.some((d) => d.status === "pending")) {
+      return { status: "pending", failingChecks: [] };
+    }
+    if (details.some((d) => d.status === "passing")) {
+      return { status: "passing", failingChecks: [] };
+    }
+    return { status: "unknown", failingChecks: [] };
+  }
+
+  private async fetchPullRequestChecksStatus(
+    org: string,
+    project: string,
+    repoName: string,
+    prNumber: number,
+    headSha: string,
+    headers: Readonly<Record<string, string>>,
+    secrets: readonly (string | undefined)[],
+  ): Promise<"pending" | "passing" | "failing" | "unknown"> {
+    const prsBaseUrl = this.pullRequestsBaseUrl(org, project, repoName);
+    const prStatusesRaw = await this.tryRequestJson(
+      `${prsBaseUrl}/${prNumber}/statuses?api-version=${ADO_API_VERSION}`,
+      headers,
+      secrets,
+    );
+    const prDetail = this.evaluateStatusEntries(prStatusesRaw);
+    if (prDetail.status !== "unknown") {
+      return prDetail.status;
+    }
+    if (headSha.length > 0) {
+      const repoBase = this.repositoryBaseUrl(org, project, repoName);
+      const commitStatusesRaw = await this.tryRequestJson(
+        `${repoBase}/commits/${encodeURIComponent(headSha)}/statuses?api-version=${ADO_API_VERSION}`,
+        headers,
+        secrets,
+      );
+      const commitDetail = this.evaluateStatusEntries(commitStatusesRaw);
+      if (commitDetail.status !== "unknown") {
+        return commitDetail.status;
+      }
+    }
+    return "unknown";
+  }
+
+  private async fetchBranchStatusDetail(
+    org: string,
+    project: string,
+    repoName: string,
+    targetRef: string,
+    headSha: string,
+    headers: Readonly<Record<string, string>>,
+    secrets: readonly (string | undefined)[],
+  ): Promise<{
+    readonly status: "pending" | "passing" | "failing" | "unknown";
+    readonly failingChecks: readonly string[];
+  }> {
+    const repoBase = this.repositoryBaseUrl(org, project, repoName);
+    const commitDetail =
+      headSha.length > 0
+        ? this.evaluateStatusEntries(
+            await this.tryRequestJson(
+              `${repoBase}/commits/${encodeURIComponent(headSha)}/statuses?api-version=${ADO_API_VERSION}`,
+              headers,
+              secrets,
+            ),
+          )
+        : { status: "unknown" as const, failingChecks: [] as const };
+
+    const policyPayload = await this.tryRequestJson(
+      `${this.apiBaseUrl}/${encodeURIComponent(org)}/${encodeURIComponent(project)}` +
+        `/_apis/policy/evaluations?artifactId=${encodeURIComponent(targetRef)}&api-version=${ADO_API_VERSION}`,
+      headers,
+      secrets,
+    );
+    const policyDetail = this.evaluatePolicyEvaluations(policyPayload);
+
+    return this.mergeCheckDetails(commitDetail, policyDetail);
+  }
+
+  private async tryRequestJson(
+    url: string,
+    headers: Readonly<Record<string, string>>,
+    secrets: readonly (string | undefined)[],
+  ): Promise<unknown | undefined> {
+    try {
+      return await requestJson({
+        forge: this.forge,
+        fetchImpl: this.fetchImpl,
+        url,
+        method: "GET",
+        headers,
+        secrets,
+      });
+    } catch (error) {
+      if (
+        error instanceof ForgeError &&
+        (error.statusCode === 403 || error.statusCode === 404 || error.statusCode === 501)
+      ) {
+        return undefined;
+      }
+      if (error instanceof ForgeError && error.code === "INVALID_RESPONSE") {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   private parsePullRequest(

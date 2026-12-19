@@ -1,4 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   BlueprintEngine,
@@ -1418,5 +1421,465 @@ describe("DefaultFactoryApiServer", () => {
       answer: "merged",
       answeredBy: "forge-webhook",
     });
+  });
+
+  it("verifies gitlab, slack, linear, jira, and asana webhook signatures", async () => {
+    const nowMs = 1_700_000_000_000;
+    const tsSec = String(Math.floor(nowMs / 1000));
+    const rawBody = JSON.stringify({ event: "ping", ok: true });
+    const secret = "top-secret-webhook-key";
+
+    const factory = createTestFactory({
+      webhooks: {
+        gl: {
+          name: "gl",
+          authMode: "signature",
+          signatureScheme: "gitlab",
+          secretName: "S",
+          enabled: true,
+        },
+        slack: {
+          name: "slack",
+          authMode: "signature",
+          signatureScheme: "slack",
+          secretName: "S",
+          enabled: true,
+        },
+        linear: {
+          name: "linear",
+          authMode: "signature",
+          signatureScheme: "linear",
+          secretName: "S",
+          enabled: true,
+        },
+        jira: {
+          name: "jira",
+          authMode: "signature",
+          signatureScheme: "jira",
+          secretName: "S",
+          enabled: true,
+        },
+        asana: {
+          name: "asana",
+          authMode: "signature",
+          signatureScheme: "asana",
+          secretName: "S",
+          enabled: true,
+        },
+      },
+    });
+
+    const ingress = createWebhookIngress({
+      resolveSecret: () => secret,
+      now: () => nowMs,
+      maxTimestampSkewSeconds: 300,
+    });
+
+    const glOk = await ingress.verifyAndIngest({
+      factory,
+      webhookName: "gl",
+      method: "POST",
+      url: "/webhooks/gl",
+      headers: { "x-gitlab-token": secret },
+      rawBody,
+    });
+    expect(glOk.valid).toBe(true);
+    const glBad = await ingress.verifyAndIngest({
+      factory,
+      webhookName: "gl",
+      method: "POST",
+      url: "/webhooks/gl",
+      headers: { "x-gitlab-token": "wrong" },
+      rawBody,
+    });
+    expect(glBad.valid).toBe(false);
+
+    const slackSig = `v0=${createHmac("sha256", secret).update(`v0:${tsSec}:${rawBody}`).digest("hex")}`;
+    const slackOk = await ingress.verifyAndIngest({
+      factory,
+      webhookName: "slack",
+      method: "POST",
+      url: "/webhooks/slack",
+      headers: {
+        "x-slack-request-timestamp": tsSec,
+        "x-slack-signature": slackSig,
+      },
+      rawBody,
+    });
+    expect(slackOk.valid).toBe(true);
+
+    const staleTs = String(Math.floor(nowMs / 1000) - 600);
+    const staleSlackSig = `v0=${createHmac("sha256", secret).update(`v0:${staleTs}:${rawBody}`).digest("hex")}`;
+    const slackStale = await ingress.verifyAndIngest({
+      factory,
+      webhookName: "slack",
+      method: "POST",
+      url: "/webhooks/slack",
+      headers: {
+        "x-slack-request-timestamp": staleTs,
+        "x-slack-signature": staleSlackSig,
+      },
+      rawBody,
+    });
+    expect(slackStale.valid).toBe(false);
+
+    const hexSig = createHmac("sha256", secret).update(rawBody).digest("hex");
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "linear",
+          method: "POST",
+          url: "/webhooks/linear",
+          headers: { "linear-signature": hexSig },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "jira",
+          method: "POST",
+          url: "/webhooks/jira",
+          headers: { "x-hub-signature": `sha256=${hexSig}` },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "asana",
+          method: "POST",
+          url: "/webhooks/asana",
+          headers: { "x-hook-signature": hexSig },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "asana",
+          method: "POST",
+          url: "/webhooks/asana",
+          headers: { "x-hook-signature": "0000" },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(false);
+  });
+
+  it("waits until all PULL_REQUEST artifacts merge before resuming handoff and handles GitLab MR merge plus chat gate replies", async () => {
+    const store = new InMemoryTestStore();
+    const engine = new RecordingEngine(store);
+    const factory = createTestFactory();
+    const router = createAutomationRouter({ engine, store });
+
+    const multiPrItem = await store.createWorkItem({
+      id: "wi-multi-pr",
+      factoryName: factory.name,
+      title: "Two-repo change",
+      prompt: "Update frontend and backend",
+      status: "waiting_human",
+      entryType: "foreman",
+      entryTarget: factory.foremanWorker,
+      openGateId: "gate-multi-handoff",
+      context: {},
+      artifacts: [
+        {
+          id: "art-gh-1",
+          kind: "PULL_REQUEST",
+          title: "Backend PR #10",
+          uri: "https://github.com/acme/backend/pull/10",
+          metadata: { prNumber: 10, state: "open" },
+          createdAt: "2026-12-19T12:00:00Z",
+        },
+        {
+          id: "art-gl-20",
+          kind: "PULL_REQUEST",
+          title: "Frontend MR !20",
+          uri: "https://gitlab.com/acme/frontend/-/merge_requests/20",
+          metadata: { prNumber: 20, state: "open" },
+          createdAt: "2026-12-19T12:00:00Z",
+        },
+      ],
+    });
+    await store.saveGateCheckpoint({
+      id: "gate-multi-handoff",
+      workItemId: multiPrItem.id,
+      stageName: "work",
+      gateName: "handoff",
+      prompt: "Wait for both PRs",
+      expectedOutputs: "merged",
+      status: "open",
+      openedAt: "2026-12-19T12:00:00Z",
+    });
+
+    const afterFirst = await router.dispatch(factory, {
+      id: "evt-gh-10",
+      provider: "github",
+      event: "pull_request",
+      receivedAt: "2026-12-19T12:01:00Z",
+      payload: {
+        action: "closed",
+        pull_request: {
+          number: 10,
+          merged: true,
+          html_url: "https://github.com/acme/backend/pull/10",
+        },
+      },
+    });
+    expect(afterFirst).toHaveLength(0);
+    expect(engine.resumedCalls).toHaveLength(0);
+    const updatedAfterFirst = await store.getWorkItem(multiPrItem.id);
+    expect(updatedAfterFirst?.artifacts[0]?.metadata?.["state"]).toBe("merged");
+    expect(updatedAfterFirst?.artifacts[1]?.metadata?.["state"]).toBe("open");
+
+    const afterSecond = await router.dispatch(factory, {
+      id: "evt-gl-20",
+      provider: "gitlab",
+      event: "merge_request",
+      receivedAt: "2026-12-19T12:02:00Z",
+      payload: {
+        object_kind: "merge_request",
+        object_attributes: {
+          iid: 20,
+          action: "merge",
+          state: "merged",
+          url: "https://gitlab.com/acme/frontend/-/merge_requests/20",
+        },
+      },
+    });
+    expect(afterSecond).toHaveLength(1);
+    expect(engine.resumedCalls).toHaveLength(1);
+    expect(engine.resumedCalls[0]).toMatchObject({
+      workItemId: multiPrItem.id,
+      gateId: "gate-multi-handoff",
+      answer: "merged",
+      answeredBy: "forge-webhook",
+    });
+    const updatedAfterSecond = await store.getWorkItem(multiPrItem.id);
+    expect(updatedAfterSecond?.artifacts[1]?.metadata?.["state"]).toBe("merged");
+
+    const chatItem = await store.createWorkItem({
+      id: "wi-chat-gate",
+      factoryName: factory.name,
+      title: "Approval gate",
+      prompt: "Ship feature",
+      status: "waiting_human",
+      entryType: "foreman",
+      entryTarget: factory.foremanWorker,
+      openGateId: "gate-slack-1",
+      context: {},
+      artifacts: [],
+    });
+    await store.saveGateCheckpoint({
+      id: "gate-slack-1",
+      workItemId: chatItem.id,
+      stageName: "work",
+      gateName: "approve",
+      prompt: "Proceed?",
+      expectedOutputs: "approved or rejected",
+      status: "open",
+      openedAt: "2026-12-19T12:05:00Z",
+    });
+    const chatResumed = await router.dispatch(factory, {
+      id: "evt-slack-reply",
+      provider: "slack",
+      event: "message",
+      receivedAt: "2026-12-19T12:06:00Z",
+      payload: {
+        workItemId: chatItem.id,
+        gateId: "gate-slack-1",
+        answer: "approved",
+        user: "U12345",
+      },
+    });
+    expect(chatResumed).toHaveLength(1);
+    expect(engine.resumedCalls[1]).toMatchObject({
+      workItemId: chatItem.id,
+      gateId: "gate-slack-1",
+      answer: "approved",
+      answeredBy: "U12345",
+    });
+  });
+
+  it("dispatches matched automations concurrently", async () => {
+    const events: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let inFlight = 0;
+
+    const concurrentEngine: BlueprintEngine = {
+      async startWorkItem(params) {
+        events.push(`start:${params.automationName}`);
+        inFlight += 1;
+        if (inFlight === 2) {
+          release();
+        }
+        await gate;
+        return {
+          id: randomUUID(),
+          factoryName: params.factory.name,
+          title: params.title ?? "item",
+          prompt: params.prompt,
+          status: "completed",
+          entryType: "automation",
+          entryTarget: params.automationName ?? "a",
+          context: {},
+          artifacts: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+      },
+      async resumeGate() {
+        throw new Error("unused");
+      },
+      async sendFollowup() {
+        throw new Error("unused");
+      },
+      async cancelWorkItem() {
+        throw new Error("unused");
+      },
+    };
+
+    const factory = createTestFactory({
+      automations: {
+        a1: {
+          name: "a1",
+          enabled: true,
+          target: { kind: "worker", worker: "foreman" },
+          triggers: [{ provider: "github", event: "issues.opened", filter: {} }],
+          prompt: "Handle 1",
+        },
+        a2: {
+          name: "a2",
+          enabled: true,
+          target: { kind: "worker", worker: "qa" },
+          triggers: [{ provider: "github", event: "issues.opened", filter: {} }],
+          prompt: "Handle 2",
+        },
+      },
+    });
+    const router = createAutomationRouter({ engine: concurrentEngine });
+    const results = await router.dispatch(factory, {
+      id: "evt-conc",
+      provider: "github",
+      event: "issues.opened",
+      receivedAt: "2026-12-19T12:00:00Z",
+      payload: {},
+    });
+    expect(results).toHaveLength(2);
+    expect(events.sort()).toEqual(["start:a1", "start:a2"]);
+  });
+
+  it("persists webhook deliveries and cron slots across restarts on disk", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "turbo-triggers-persist-"));
+    try {
+      const deliveriesFile = join(tempDir, "webhooks", "deliveries.json");
+      const slotsFile = join(tempDir, "cron", "slots.json");
+      const nowMs = 1_700_000_000_000;
+      const factory = createTestFactory({
+        webhooks: {
+          gh: {
+            name: "gh",
+            authMode: "token",
+            secretName: "S",
+            deliveryIdHeader: "X-Delivery-Id",
+            enabled: true,
+          },
+        },
+        automations: {
+          nightly: {
+            name: "nightly",
+            enabled: true,
+            target: { kind: "worker", worker: "qa" },
+            triggers: [
+              {
+                provider: "schedule",
+                event: "cron_fired",
+                filter: {},
+                schedule: { name: "daily", cron: "0 2 * * *" },
+              },
+            ],
+            prompt: "Run nightly QA",
+          },
+        },
+      });
+
+      const ingress1 = createWebhookIngress({
+        resolveSecret: () => "tok",
+        now: () => nowMs,
+        stateFilePath: deliveriesFile,
+      });
+      const first = await ingress1.verifyAndIngest({
+        factory,
+        webhookName: "gh",
+        method: "POST",
+        url: "/webhooks/gh",
+        headers: {
+          authorization: "Bearer tok",
+          "x-delivery-id": "deliv-persist-1",
+        },
+        rawBody: JSON.stringify({ hello: "world" }),
+      });
+      expect(first.valid).toBe(true);
+
+      const ingress2 = createWebhookIngress({
+        resolveSecret: () => "tok",
+        now: () => nowMs + 1000,
+        stateFilePath: deliveriesFile,
+      });
+      const replay = await ingress2.verifyAndIngest({
+        factory,
+        webhookName: "gh",
+        method: "POST",
+        url: "/webhooks/gh",
+        headers: {
+          authorization: "Bearer tok",
+          "x-delivery-id": "deliv-persist-1",
+        },
+        rawBody: JSON.stringify({ hello: "world" }),
+      });
+      expect(replay.valid).toBe(false);
+      expect(replay.statusCode).toBe(409);
+      expect(replay.replay).toBe(true);
+
+      const store = new InMemoryTestStore();
+      const engine = new RecordingEngine(store);
+      const router = createAutomationRouter({ engine });
+      const runAt = new Date("2026-12-19T02:00:00Z");
+
+      const sched1 = createCronScheduler({
+        router,
+        pollIntervalMs: 0,
+        now: () => runAt,
+        stateFilePath: slotsFile,
+      });
+      await sched1.start(factory);
+      const firstTick = await sched1.tick(runAt);
+      expect(firstTick).toHaveLength(1);
+      await sched1.stop();
+
+      const sched2 = createCronScheduler({
+        router,
+        pollIntervalMs: 0,
+        now: () => runAt,
+        stateFilePath: slotsFile,
+      });
+      await sched2.start(factory);
+      const duplicateTick = await sched2.tick(runAt);
+      expect(duplicateTick).toHaveLength(0);
+      await sched2.stop();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
