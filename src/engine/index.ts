@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type {
   BlueprintEngine,
+  ChildSpawnDirective,
   CompiledAutomation,
   CompiledBlueprintScope,
   CompiledEdge,
   CompiledFactory,
   CompiledGate,
+  CompiledOutputField,
   CompiledRunner,
+  CompiledScopeStage,
   CompiledStage,
   CompiledWorker,
   GateCheckpoint,
@@ -15,6 +18,7 @@ import type {
   HarnessRegistry,
   HarnessTurnResult,
   HookEngine,
+  NotificationDispatcher,
   PreparedHookSession,
   RepoAttachment,
   RepoRef,
@@ -27,6 +31,7 @@ import type {
   TokenUsage,
   WorkerRunRecord,
   WorkItemRecord,
+  WorkItemStatus,
 } from "../contracts/index.js";
 
 const DEFAULT_MAX_STAGE_VISITS = 25;
@@ -36,6 +41,8 @@ const VALID_ARTIFACT_KINDS = new Set<RunArtifactKind>([
   "PULL_REQUEST",
   "SCREENSHOT",
   "FILE",
+  "TRANSCRIPT",
+  "DIFF",
 ]);
 
 /**
@@ -50,6 +57,12 @@ export interface BlueprintEngineDeps {
     names: readonly string[],
   ) => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>;
   readonly maxStageVisits?: number;
+  readonly notifications?: NotificationDispatcher;
+  readonly onWorkItemCompleted?: (params: {
+    readonly factory: CompiledFactory;
+    readonly workItem: WorkItemRecord;
+  }) => Promise<void>;
+  readonly enforceOutputValidation?: boolean;
 }
 
 interface ScopeFrameState {
@@ -71,6 +84,8 @@ interface WorkerSessionCheckpoint {
   readonly driver: HarnessDriver;
   readonly model: string;
   usage?: TokenUsage;
+  hasTranscriptArtifact?: boolean;
+  hasDiffArtifact?: boolean;
 }
 
 interface PendingGateState {
@@ -259,7 +274,10 @@ function resolveDriverAndModel(
 } {
   if (worker.harness !== undefined) {
     const harnessType = worker.harness.type;
-    if (harnessType !== "agy" && harnessType !== "claude-code") {
+    if (harnessType.trim().length === 0) {
+      throw new Error(`Worker "${worker.name}" has an empty harness driver`);
+    }
+    if (harnesses.has !== undefined && !harnesses.has(harnessType)) {
       throw new Error(
         `Worker "${worker.name}" uses unsupported harness driver "${harnessType}"`,
       );
@@ -522,7 +540,7 @@ function extractCheckpointFromContext(
       throw new Error(`Serialized worker session "${name}" is malformed`);
     }
     const driver = session["driver"];
-    if (driver !== "agy" && driver !== "claude-code") {
+    if (driver.trim().length === 0) {
       throw new Error(`Invalid serialized driver "${driver}"`);
     }
     workerSessions[name] = {
@@ -535,6 +553,8 @@ function extractCheckpointFromContext(
       usage: isRecord(session["usage"])
         ? (session["usage"] as unknown as TokenUsage)
         : undefined,
+      hasTranscriptArtifact: session["hasTranscriptArtifact"] === true,
+      hasDiffArtifact: session["hasDiffArtifact"] === true,
     };
   }
 
@@ -607,12 +627,83 @@ function formatEdgeOptions(edges: readonly CompiledEdge[]): string {
     .join("\n");
 }
 
+function collectOutputValidationErrors(params: {
+  readonly outputFields: readonly CompiledOutputField[] | undefined;
+  readonly outputs: Readonly<Record<string, unknown>> | undefined;
+  readonly enforceRequired: boolean;
+}): string[] {
+  const fields = params.outputFields;
+  if (fields === undefined || fields.length === 0) {
+    return [];
+  }
+  const errors: string[] = [];
+  const outputs = params.outputs;
+
+  for (const field of fields) {
+    const rawValue =
+      outputs !== undefined && Object.prototype.hasOwnProperty.call(outputs, field.name)
+        ? outputs[field.name]
+        : undefined;
+    const hasValue =
+      rawValue !== undefined &&
+      rawValue !== null &&
+      (typeof rawValue !== "string" || rawValue.trim().length > 0);
+
+    if (params.enforceRequired && field.required && !hasValue) {
+      errors.push(`Missing required output field "${field.name}"`);
+      continue;
+    }
+
+    if (
+      hasValue &&
+      field.allowedValues !== undefined &&
+      field.allowedValues.length > 0
+    ) {
+      const stringValue =
+        typeof rawValue === "string"
+          ? rawValue.trim()
+          : typeof rawValue === "boolean" || typeof rawValue === "number"
+            ? String(rawValue)
+            : undefined;
+      if (
+        stringValue === undefined ||
+        !field.allowedValues.includes(stringValue)
+      ) {
+        errors.push(
+          `Output field "${field.name}" value ${JSON.stringify(rawValue)} is not in allowed values [${field.allowedValues.join(", ")}]`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
+function formatStageOutputsSpec(
+  outputs: string | undefined,
+  outputFields: readonly CompiledOutputField[] | undefined,
+): string | undefined {
+  if (outputs !== undefined && outputs.length > 0) {
+    return outputs;
+  }
+  if (outputFields === undefined || outputFields.length === 0) {
+    return undefined;
+  }
+  return outputFields
+    .map((f) =>
+      f.allowedValues !== undefined && f.allowedValues.length > 0
+        ? `${f.name}: one of ${f.allowedValues.join(", ")} (${f.description})`
+        : `${f.name}: ${f.description}`,
+    )
+    .join("\n");
+}
+
 function formatStagePrompt(params: {
   readonly workItemPrompt: string;
   readonly stagePrompt: string;
   readonly stageName: string;
   readonly inputs?: string;
   readonly outputs?: string;
+  readonly outputFields?: readonly CompiledOutputField[];
   readonly gates: readonly CompiledGate[];
   readonly edges: readonly CompiledEdge[];
   readonly state: EngineCheckpointState;
@@ -624,8 +715,12 @@ function formatStagePrompt(params: {
   if (params.inputs !== undefined && params.inputs.length > 0) {
     sections.push(`Expected Stage Inputs:\n${params.inputs}`);
   }
-  if (params.outputs !== undefined && params.outputs.length > 0) {
-    sections.push(`Expected Stage Outputs:\n${params.outputs}`);
+  const effectiveOutputs = formatStageOutputsSpec(
+    params.outputs,
+    params.outputFields,
+  );
+  if (effectiveOutputs !== undefined && effectiveOutputs.length > 0) {
+    sections.push(`Expected Stage Outputs:\n${effectiveOutputs}`);
   }
   if (params.state.lastStageName !== undefined) {
     const handoffLines = [
@@ -707,6 +802,110 @@ function formatGateResumePrompt(params: {
   return sections.join("\n\n");
 }
 
+function formatForemanSynthesisPrompt(params: {
+  readonly workItem: WorkItemRecord;
+  readonly state: EngineCheckpointState;
+}): string {
+  const artifactSummaries = params.workItem.artifacts.map((a) => ({
+    kind: a.kind,
+    title: a.title,
+    ...(a.uri !== undefined ? { uri: a.uri } : {}),
+    ...(a.path !== undefined ? { path: a.path } : {}),
+  }));
+  const sections: string[] = [
+    `Work Item Prompt:\n${params.workItem.prompt}`,
+    `Synthesize the final delivery summary for completed work item "${params.workItem.title}" (${params.workItem.id}).`,
+    `Last Stage: ${params.state.lastStageName ?? "unknown"} (worker: ${params.state.lastWorkerName ?? "unknown"})`,
+  ];
+  if (params.state.lastSummary !== undefined) {
+    sections.push(`Last Summary:\n${params.state.lastSummary}`);
+  }
+  if (params.state.lastOutputs !== undefined) {
+    sections.push(`Last Outputs:\n${JSON.stringify(params.state.lastOutputs)}`);
+  }
+  if (artifactSummaries.length > 0) {
+    sections.push(`Delivered Artifacts:\n${JSON.stringify(artifactSummaries)}`);
+  }
+  sections.push(
+    "Respond with a concise final synthesis of what was delivered, verified, and any remaining follow-ups.",
+  );
+  return sections.join("\n\n");
+}
+
+function formatAskForemanPrompt(params: {
+  readonly workItem: WorkItemRecord;
+  readonly question: string;
+  readonly recentEvents: readonly {
+    readonly timestamp: string;
+    readonly type: string;
+    readonly stageName?: string;
+    readonly workerName?: string;
+  }[];
+  readonly runs: readonly WorkerRunRecord[];
+  readonly openGates: readonly GateCheckpoint[];
+}): string {
+  const sections: string[] = [
+    `Read-only Status Question:\n${params.question}`,
+    [
+      `Work Item: ${params.workItem.id} (${params.workItem.title})`,
+      `Status: ${params.workItem.status}`,
+      `Current Stage: ${params.workItem.currentStage ?? "none"}`,
+      `Active Worker: ${params.workItem.activeWorker ?? "none"}`,
+      `Original Prompt: ${params.workItem.prompt}`,
+    ].join("\n"),
+  ];
+  if (params.workItem.artifacts.length > 0) {
+    sections.push(
+      `Artifacts:\n${JSON.stringify(
+        params.workItem.artifacts.map((a) => ({
+          kind: a.kind,
+          title: a.title,
+          uri: a.uri,
+          path: a.path,
+        })),
+      )}`,
+    );
+  }
+  if (params.openGates.length > 0) {
+    sections.push(
+      `Open Gates:\n${JSON.stringify(
+        params.openGates.map((g) => ({
+          id: g.id,
+          gateName: g.gateName,
+          stageName: g.stageName,
+          prompt: g.prompt,
+        })),
+      )}`,
+    );
+  }
+  if (params.runs.length > 0) {
+    sections.push(
+      `Worker Runs:\n${JSON.stringify(
+        params.runs.map((r) => ({
+          workerName: r.workerName,
+          stageName: r.stageName,
+          status: r.status,
+          model: r.model,
+        })),
+      )}`,
+    );
+  }
+  if (params.recentEvents.length > 0) {
+    sections.push(
+      `Recent Events:\n${params.recentEvents
+        .map(
+          (e) =>
+            `- [${e.timestamp}] ${e.type}${e.stageName ? ` stage=${e.stageName}` : ""}${e.workerName ? ` worker=${e.workerName}` : ""}`,
+        )
+        .join("\n")}`,
+    );
+  }
+  sections.push(
+    "Answer the question concisely using only the observed work item state. Do not modify files or emit transition/gate directives.",
+  );
+  return sections.join("\n\n");
+}
+
 function formatFollowupPrompt(params: {
   readonly prompt: string;
   readonly author?: string;
@@ -733,6 +932,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
   private readonly deps: BlueprintEngineDeps;
   private readonly maxStageVisits: number;
   private readonly cancelledWorkItems = new Set<string>();
+  private readonly transcriptLinesByRunId = new Map<string, string[]>();
 
   constructor(deps: BlueprintEngineDeps) {
     this.deps = deps;
@@ -911,6 +1111,134 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     return runtime;
   }
 
+  private async captureRunTraces(params: {
+    readonly workItemId: string;
+    readonly stageName?: string;
+    readonly prompt: string;
+    readonly runtime: ActiveWorkerRuntime;
+    readonly result: HarnessTurnResult;
+  }): Promise<{
+    readonly transcriptPath?: string;
+    readonly diffPath?: string;
+  }> {
+    const runId = params.runtime.checkpoint.runId;
+    let transcriptPath: string | undefined;
+    let diffPath: string | undefined;
+
+    if (this.deps.store.saveRunTranscript !== undefined) {
+      let lines = this.transcriptLinesByRunId.get(runId);
+      if (lines === undefined) {
+        lines = [];
+        if (this.deps.store.getRunTranscript !== undefined) {
+          try {
+            const existing = await this.deps.store.getRunTranscript(
+              params.workItemId,
+              runId,
+            );
+            if (existing !== undefined && existing.trim().length > 0) {
+              lines.push(...existing.trimEnd().split(/\r?\n/));
+            }
+          } catch {
+          }
+        }
+        this.transcriptLinesByRunId.set(runId, lines);
+      }
+
+      lines.push(
+        JSON.stringify({
+          type: "turn",
+          timestamp: new Date().toISOString(),
+          stageName: params.stageName,
+          workerName: params.runtime.worker.name,
+          turnCount: params.runtime.checkpoint.turnCount,
+          prompt: params.prompt,
+          outputText: params.result.outputText,
+          usage: params.result.usage,
+          success: params.result.success,
+          durationMs: params.result.durationMs,
+        }),
+      );
+      for (const rawEvent of params.result.rawEvents ?? []) {
+        lines.push(JSON.stringify(rawEvent));
+      }
+
+      transcriptPath = await this.deps.store.saveRunTranscript(
+        params.workItemId,
+        runId,
+        `${lines.join("\n")}\n`,
+      );
+
+      if (!params.runtime.checkpoint.hasTranscriptArtifact) {
+        params.runtime.checkpoint.hasTranscriptArtifact = true;
+        await this.deps.store.addArtifact(params.workItemId, {
+          id: `transcript-${runId}`,
+          kind: "TRANSCRIPT",
+          title: `Transcript (${params.runtime.worker.name})`,
+          path: transcriptPath,
+          mimeType: "application/x-ndjson",
+          metadata: {
+            runId,
+            workerName: params.runtime.worker.name,
+          },
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    if (
+      params.runtime.lease.repos.length > 0 &&
+      this.deps.store.saveRunDiff !== undefined
+    ) {
+      const diffChunks: string[] = [];
+      for (const repo of params.runtime.lease.repos) {
+        try {
+          let diffRes = await params.runtime.lease.exec(
+            "git diff HEAD~1..HEAD",
+            { cwd: repo.checkoutPath },
+          );
+          if (diffRes.exitCode !== 0 || diffRes.stdout.trim().length === 0) {
+            diffRes = await params.runtime.lease.exec("git diff", {
+              cwd: repo.checkoutPath,
+            });
+          }
+          if (diffRes.exitCode === 0 && diffRes.stdout.trim().length > 0) {
+            diffChunks.push(
+              params.runtime.lease.repos.length > 1
+                ? `=== ${repo.attachment.owner}/${repo.attachment.name} ===\n${diffRes.stdout}`
+                : diffRes.stdout,
+            );
+          }
+        } catch {
+        }
+      }
+
+      if (diffChunks.length > 0) {
+        diffPath = await this.deps.store.saveRunDiff(
+          params.workItemId,
+          runId,
+          diffChunks.join("\n"),
+        );
+        if (!params.runtime.checkpoint.hasDiffArtifact) {
+          params.runtime.checkpoint.hasDiffArtifact = true;
+          await this.deps.store.addArtifact(params.workItemId, {
+            id: `diff-${runId}`,
+            kind: "DIFF",
+            title: `Git Diff (${params.runtime.worker.name})`,
+            path: diffPath,
+            mimeType: "text/x-diff",
+            metadata: {
+              runId,
+              workerName: params.runtime.worker.name,
+            },
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    return { transcriptPath, diffPath };
+  }
+
   private async runWorkerTurn(params: {
     readonly factory: CompiledFactory;
     readonly workItemId: string;
@@ -920,6 +1248,8 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     readonly runtimes: Map<string, ActiveWorkerRuntime>;
     readonly stageName?: string;
     readonly parentRunId?: string;
+    readonly modelOverride?: string;
+    readonly reasoningLevelOverride?: string;
   }): Promise<{
     readonly runtime: ActiveWorkerRuntime;
     readonly result: HarnessTurnResult;
@@ -935,6 +1265,10 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     });
 
     const resumeSession = runtime.checkpoint.turnCount > 0;
+    const effectiveModel = params.modelOverride ?? runtime.checkpoint.model;
+    const effectiveReasoningLevel =
+      params.reasoningLevelOverride ?? runtime.worker.harness?.reasoningLevel;
+
     const result = await runtime.adapter.runTurn({
       sessionId: runtime.checkpoint.sessionId,
       workItemId: params.workItemId,
@@ -944,8 +1278,8 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       systemPrompt: runtime.worker.prompt,
       lease: runtime.lease,
       hooks: runtime.hooks,
-      model: runtime.checkpoint.model,
-      reasoningLevel: runtime.worker.harness?.reasoningLevel,
+      model: effectiveModel,
+      reasoningLevel: effectiveReasoningLevel,
       env: runtime.env,
       resumeSession,
     });
@@ -955,8 +1289,21 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       runtime.checkpoint.usage,
       result.usage,
     );
+
+    const traces = await this.captureRunTraces({
+      workItemId: params.workItemId,
+      stageName: params.stageName,
+      prompt: params.prompt,
+      runtime,
+      result,
+    });
+
     await this.deps.store.updateWorkerRun(runtime.checkpoint.runId, {
       usage: runtime.checkpoint.usage,
+      ...(traces.transcriptPath !== undefined
+        ? { transcriptPath: traces.transcriptPath }
+        : {}),
+      ...(traces.diffPath !== undefined ? { diffPath: traces.diffPath } : {}),
     });
 
     const report = runtime.hooks.getReport();
@@ -992,6 +1339,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         turnCount: runtime.checkpoint.turnCount,
         success: result.success,
         durationMs: result.durationMs,
+        model: effectiveModel,
       },
     });
 
@@ -1044,7 +1392,392 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     }
   }
 
+  private async validateAndRetryStageOutputs(params: {
+    readonly factory: CompiledFactory;
+    readonly workItemId: string;
+    readonly stage: CompiledStage;
+    readonly worker: CompiledWorker;
+    readonly state: EngineCheckpointState;
+    readonly runtimes: Map<string, ActiveWorkerRuntime>;
+    readonly parentRunId?: string;
+    readonly initialRuntime: ActiveWorkerRuntime;
+    readonly initialResult: HarnessTurnResult;
+  }): Promise<{
+    readonly runtime: ActiveWorkerRuntime;
+    readonly result: HarnessTurnResult;
+  }> {
+    if (
+      !params.initialResult.success ||
+      params.initialResult.gateOpen !== undefined ||
+      params.stage.outputFields === undefined ||
+      params.stage.outputFields.length === 0
+    ) {
+      return {
+        runtime: params.initialRuntime,
+        result: params.initialResult,
+      };
+    }
+
+    const enforceRequired =
+      params.stage.kind === "leaf" &&
+      (this.deps.enforceOutputValidation === true ||
+        params.factory.extensions?.["x-turbo-strictOutputs"] === true);
+
+    const errors = collectOutputValidationErrors({
+      outputFields: params.stage.outputFields,
+      outputs: params.initialResult.transition?.outputs,
+      enforceRequired,
+    });
+    if (errors.length === 0) {
+      return {
+        runtime: params.initialRuntime,
+        result: params.initialResult,
+      };
+    }
+
+    await this.emitEvent({
+      workItemId: params.workItemId,
+      runId: params.initialRuntime.checkpoint.runId,
+      type: "output_validation_retry",
+      stageName: params.stage.name,
+      workerName: params.worker.name,
+      payload: { errors },
+    });
+
+    const outputsSpec = formatStageOutputsSpec(
+      params.stage.outputs,
+      params.stage.outputFields,
+    );
+    const correctivePrompt = [
+      `Stage "${params.stage.name}" output validation failed:`,
+      ...errors.map((err) => `- ${err}`),
+      outputsSpec !== undefined
+        ? `Expected Stage Outputs:\n${outputsSpec}`
+        : undefined,
+      "Please emit a valid <factory-transition> JSON payload with conforming outputs.",
+    ]
+      .filter((part): part is string => part !== undefined)
+      .join("\n\n");
+
+    const retry = await this.runWorkerTurn({
+      factory: params.factory,
+      workItemId: params.workItemId,
+      worker: params.worker,
+      prompt: correctivePrompt,
+      state: params.state,
+      runtimes: params.runtimes,
+      stageName: params.stage.name,
+      parentRunId: params.parentRunId,
+      modelOverride: params.stage.roleOverride?.model,
+      reasoningLevelOverride: params.stage.roleOverride?.reasoningLevel,
+    });
+
+    if (!retry.result.success) {
+      throw new Error(
+        retry.result.error ??
+          `Worker "${params.worker.name}" failed during output validation retry on stage "${params.stage.name}"`,
+      );
+    }
+
+    if (retry.result.gateOpen === undefined) {
+      const retryErrors = collectOutputValidationErrors({
+        outputFields: params.stage.outputFields,
+        outputs: retry.result.transition?.outputs,
+        enforceRequired,
+      });
+      if (retryErrors.length > 0) {
+        throw new Error(
+          `Output validation failed on stage "${params.stage.name}": ${retryErrors.join("; ")}`,
+        );
+      }
+    }
+
+    return retry;
+  }
+
+  private async evaluateConditionalScopeGate(params: {
+    readonly factory: CompiledFactory;
+    readonly workItem: WorkItemRecord;
+    readonly scopeStage: CompiledScopeStage;
+    readonly scopeFrame: ScopeFrameState;
+    readonly gate: CompiledGate;
+    readonly state: EngineCheckpointState;
+    readonly runtimes: Map<string, ActiveWorkerRuntime>;
+  }): Promise<{
+    readonly shouldOpen: boolean;
+    readonly promptOverride?: string;
+    readonly outputsOverride?: string;
+    readonly transition?: StageTransitionCall;
+    readonly runtimeRunId?: string;
+  }> {
+    const lastOutputs = params.state.lastOutputs;
+    const explicitTrigger =
+      lastOutputs?.["gateOpen"] === true ||
+      lastOutputs?.["gateOpen"] === params.gate.name ||
+      lastOutputs?.["openGate"] === true ||
+      lastOutputs?.["openGate"] === params.gate.name ||
+      lastOutputs?.["result"] === "pr_delivered" ||
+      lastOutputs?.["prDelivered"] === true;
+
+    if (explicitTrigger) {
+      return { shouldOpen: true };
+    }
+
+    const explicitDecline =
+      lastOutputs?.["gateOpen"] === false ||
+      lastOutputs?.["skipGate"] === true ||
+      lastOutputs?.["skipGate"] === params.gate.name ||
+      lastOutputs?.["result"] === "answered" ||
+      lastOutputs?.["result"] === "declined" ||
+      lastOutputs?.["goal"] === "answer";
+
+    if (explicitDecline) {
+      return { shouldOpen: false };
+    }
+
+    const scopeWorker = params.factory.workers[params.scopeStage.worker];
+    if (scopeWorker === undefined) {
+      throw new Error(
+        `Stage "${params.scopeStage.name}" references unknown worker "${params.scopeStage.worker}"`,
+      );
+    }
+
+    const decisionPrompt = [
+      `Work Item Prompt:\n${params.workItem.prompt}`,
+      `Evaluate conditional gate "${params.gate.name}" on scope stage "${params.scopeStage.name}".`,
+      `Gate Condition (when): ${params.gate.when ?? ""}`,
+      `Gate Prompt: ${params.gate.prompt}`,
+      `Expected Gate Outputs: ${params.gate.outputs}`,
+      params.state.lastStageName !== undefined
+        ? `Inner Scope Final Stage: ${params.state.lastStageName} (worker: ${params.state.lastWorkerName ?? "unknown"})`
+        : undefined,
+      params.state.lastSummary !== undefined
+        ? `Inner Scope Summary: ${params.state.lastSummary}`
+        : undefined,
+      params.state.lastOutputs !== undefined
+        ? `Inner Scope Outputs: ${JSON.stringify(params.state.lastOutputs)}`
+        : undefined,
+      `If the gate condition applies, emit <factory-gate>{"gateName":"${params.gate.name}","prompt":"${params.gate.prompt}","outputs":"${params.gate.outputs}"}</factory-gate>. Otherwise respond without opening the gate.`,
+    ]
+      .filter((s): s is string => s !== undefined)
+      .join("\n\n");
+
+    const parentRunId =
+      params.scopeStage.worker === params.scopeFrame.scopeWorker
+        ? params.scopeFrame.parentDriverRunId
+        : params.scopeFrame.driverRunId;
+
+    const { runtime, result } = await this.runWorkerTurn({
+      factory: params.factory,
+      workItemId: params.workItem.id,
+      worker: scopeWorker,
+      prompt: decisionPrompt,
+      state: params.state,
+      runtimes: params.runtimes,
+      stageName: params.scopeStage.name,
+      parentRunId,
+      modelOverride: params.scopeStage.roleOverride?.model,
+      reasoningLevelOverride: params.scopeStage.roleOverride?.reasoningLevel,
+    });
+
+    if (!result.success) {
+      throw new Error(
+        result.error ??
+          `Worker "${scopeWorker.name}" failed evaluating conditional gate "${params.gate.name}" on stage "${params.scopeStage.name}"`,
+      );
+    }
+
+    await this.recordArtifactsFromOutputs(
+      params.workItem.id,
+      result.transition?.outputs,
+    );
+    await this.recordArtifactsFromOutputs(
+      params.workItem.id,
+      result.gateOpen?.context,
+    );
+
+    if (result.gateOpen !== undefined && result.gateOpen.gateName === params.gate.name) {
+      return {
+        shouldOpen: true,
+        promptOverride: result.gateOpen.prompt,
+        outputsOverride: result.gateOpen.outputs,
+        runtimeRunId: runtime.checkpoint.runId,
+      };
+    }
+
+    const turnOutputs = result.transition?.outputs;
+    if (
+      turnOutputs?.["gateOpen"] === true ||
+      turnOutputs?.["gateOpen"] === params.gate.name ||
+      turnOutputs?.["openGate"] === params.gate.name
+    ) {
+      return {
+        shouldOpen: true,
+        runtimeRunId: runtime.checkpoint.runId,
+      };
+    }
+
+    return {
+      shouldOpen: false,
+      transition: result.transition,
+      runtimeRunId: runtime.checkpoint.runId,
+    };
+  }
+
+  private async spawnChildWorkItemsIfRequested(params: {
+    readonly factory: CompiledFactory;
+    readonly parentWorkItemId: string;
+    readonly parentRunId?: string;
+    readonly stageName?: string;
+    readonly workerName?: string;
+    readonly spawns: readonly ChildSpawnDirective[] | undefined;
+  }): Promise<WorkItemRecord | undefined> {
+    if (params.spawns === undefined || params.spawns.length === 0) {
+      return this.deps.store.getWorkItem(params.parentWorkItemId);
+    }
+    const children = await Promise.all(
+      params.spawns.map((spawn) =>
+        this.startWorkItem({
+          factory: params.factory,
+          title: spawn.title,
+          prompt: spawn.prompt,
+          entryStage: spawn.entryStage,
+          entryWorker: spawn.entryWorker,
+          context: spawn.context,
+          parentWorkItemId: params.parentWorkItemId,
+        }),
+      ),
+    );
+    const parent = await this.deps.store.getWorkItem(params.parentWorkItemId);
+    const existingIds = parent?.childWorkItemIds ?? [];
+    const mergedIds = [...existingIds];
+    for (const child of children) {
+      if (!mergedIds.includes(child.id)) {
+        mergedIds.push(child.id);
+      }
+    }
+    const updated = await this.deps.store.updateWorkItem(
+      params.parentWorkItemId,
+      {
+        childWorkItemIds: mergedIds,
+      },
+    );
+    await this.emitEvent({
+      workItemId: params.parentWorkItemId,
+      runId: params.parentRunId,
+      type: "child_work_items_spawned",
+      stageName: params.stageName,
+      workerName: params.workerName,
+      payload: {
+        childWorkItemIds: children.map((c) => c.id),
+        count: children.length,
+      },
+    });
+    return updated;
+  }
+
+  private async synthesizeForemanSummary(params: {
+    readonly factory: CompiledFactory;
+    readonly workItem: WorkItemRecord;
+    readonly state: EngineCheckpointState;
+    readonly runtimes: Map<string, ActiveWorkerRuntime>;
+  }): Promise<string | undefined> {
+    if (
+      params.workItem.entryType !== "foreman" ||
+      params.state.lastWorkerName === undefined ||
+      params.state.lastWorkerName === params.factory.foremanWorker
+    ) {
+      return undefined;
+    }
+    const foremanWorker = params.factory.workers[params.factory.foremanWorker];
+    const foremanSession = params.state.workerSessions[params.factory.foremanWorker];
+    if (foremanWorker === undefined || foremanSession === undefined) {
+      return undefined;
+    }
+
+    try {
+      const { runtime, result } = await this.runWorkerTurn({
+        factory: params.factory,
+        workItemId: params.workItem.id,
+        worker: foremanWorker,
+        prompt: formatForemanSynthesisPrompt({
+          workItem: params.workItem,
+          state: params.state,
+        }),
+        state: params.state,
+        runtimes: params.runtimes,
+      });
+
+      if (!result.success) {
+        await this.emitEvent({
+          workItemId: params.workItem.id,
+          runId: runtime.checkpoint.runId,
+          type: "foreman_summary_failed",
+          workerName: foremanWorker.name,
+          payload: {
+            error: result.error ?? "Foreman synthesis turn failed",
+          },
+        });
+        return params.state.lastSummary;
+      }
+
+      const summary =
+        result.transition?.summary?.trim() ||
+        result.outputText.trim() ||
+        params.state.lastSummary;
+
+      await this.recordArtifactsFromOutputs(
+        params.workItem.id,
+        result.transition?.outputs,
+      );
+
+      await this.emitEvent({
+        workItemId: params.workItem.id,
+        runId: runtime.checkpoint.runId,
+        type: "foreman_summary_completed",
+        workerName: foremanWorker.name,
+        payload: {
+          summaryLength: summary?.length ?? 0,
+        },
+      });
+
+      return summary;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await this.emitEvent({
+        workItemId: params.workItem.id,
+        runId: foremanSession.runId,
+        type: "foreman_summary_failed",
+        workerName: foremanWorker.name,
+        payload: { error: message },
+      });
+      return params.state.lastSummary;
+    }
+  }
+
+  private async notifyWorkItemCompleted(
+    factory: CompiledFactory,
+    workItem: WorkItemRecord,
+  ): Promise<void> {
+    if (this.deps.onWorkItemCompleted === undefined) {
+      return;
+    }
+    try {
+      await this.deps.onWorkItemCompleted({ factory, workItem });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await this.emitEvent({
+        workItemId: workItem.id,
+        type: "work_item_completed_hook_failed",
+        stageName: workItem.currentStage,
+        workerName: workItem.activeWorker,
+        payload: { error: message },
+      });
+    }
+  }
+
   private async openGateAndPause(params: {
+    readonly factory: CompiledFactory;
     readonly workItem: WorkItemRecord;
     readonly baseContext: Readonly<Record<string, unknown>>;
     readonly state: EngineCheckpointState;
@@ -1108,6 +1841,31 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         expectedOutputs: checkpoint.expectedOutputs,
       },
     });
+
+    if (this.deps.notifications !== undefined) {
+      try {
+        await this.deps.notifications.notifyGateOpened({
+          factory: params.factory,
+          workItem: updated,
+          gate: checkpoint,
+          stageName: params.stageName,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.emitEvent({
+          workItemId: params.workItem.id,
+          runId: workerSession?.runId,
+          type: "gate_notification_failed",
+          stageName: params.stageName,
+          workerName: params.workerName,
+          payload: {
+            gateId,
+            gateName: params.gate.name,
+            error: message,
+          },
+        });
+      }
+    }
 
     await this.disposeRuntimes(params.runtimes, false);
     return updated;
@@ -1356,7 +2114,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
               ? topFrame.parentDriverRunId
               : topFrame.driverRunId;
 
-          const { runtime, result } = await this.runWorkerTurn({
+          const turn = await this.runWorkerTurn({
             factory: params.factory,
             workItemId: currentWorkItem.id,
             worker,
@@ -1366,6 +2124,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
               stageName: stage.name,
               inputs: stage.inputs,
               outputs: stage.outputs,
+              outputFields: stage.outputFields,
               gates: stage.gates,
               edges: stage.to,
               state: params.state,
@@ -1374,7 +2133,24 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
             runtimes: params.runtimes,
             stageName: stage.name,
             parentRunId,
+            modelOverride: stage.roleOverride?.model,
+            reasoningLevelOverride: stage.roleOverride?.reasoningLevel,
           });
+          lastActiveRunId = turn.runtime.checkpoint.runId;
+
+          const validated = await this.validateAndRetryStageOutputs({
+            factory: params.factory,
+            workItemId: currentWorkItem.id,
+            stage,
+            worker,
+            state: params.state,
+            runtimes: params.runtimes,
+            parentRunId,
+            initialRuntime: turn.runtime,
+            initialResult: turn.result,
+          });
+          const runtime = validated.runtime;
+          const result = validated.result;
           lastActiveRunId = runtime.checkpoint.runId;
 
           if (stage.worker === topFrame.scopeWorker) {
@@ -1409,6 +2185,18 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
             );
           }
 
+          if (result.spawns !== undefined && result.spawns.length > 0) {
+            currentWorkItem =
+              (await this.spawnChildWorkItemsIfRequested({
+                factory: params.factory,
+                parentWorkItemId: currentWorkItem.id,
+                parentRunId: runtime.checkpoint.runId,
+                stageName: stage.name,
+                workerName: stage.worker,
+                spawns: result.spawns,
+              })) ?? currentWorkItem;
+          }
+
           if (result.gateOpen !== undefined) {
             const gateName = result.gateOpen.gateName;
             const gateIndex = stage.gates.findIndex((g) => g.name === gateName);
@@ -1424,6 +2212,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
             topFrame.pendingPhase = "check_gates";
             topFrame.nextGateIndex = gateIndex + 1;
             return this.openGateAndPause({
+              factory: params.factory,
               workItem: currentWorkItem,
               baseContext: params.baseContext,
               state: params.state,
@@ -1447,10 +2236,14 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
           let paused = false;
           for (let i = topFrame.nextGateIndex; i < stage.gates.length; i += 1) {
             const gate = stage.gates[i];
-            if (gate !== undefined && gate.when === undefined) {
+            if (gate === undefined) {
+              continue;
+            }
+            if (gate.when === undefined) {
               topFrame.nextGateIndex = i + 1;
               paused = true;
               return this.openGateAndPause({
+                factory: params.factory,
                 workItem: currentWorkItem,
                 baseContext: params.baseContext,
                 state: params.state,
@@ -1460,6 +2253,46 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
                 workerName: stage.worker,
                 runtimes: params.runtimes,
               });
+            }
+            if (stage.kind === "scope") {
+              const decision = await this.evaluateConditionalScopeGate({
+                factory: params.factory,
+                workItem: currentWorkItem,
+                scopeStage: stage,
+                scopeFrame: topFrame,
+                gate,
+                state: params.state,
+                runtimes: params.runtimes,
+              });
+              if (decision.runtimeRunId !== undefined) {
+                lastActiveRunId = decision.runtimeRunId;
+              }
+              if (
+                decision.transition !== undefined &&
+                pendingTransition === undefined
+              ) {
+                pendingTransition = decision.transition;
+              }
+              currentWorkItem =
+                (await this.deps.store.getWorkItem(currentWorkItem.id)) ??
+                currentWorkItem;
+              if (decision.shouldOpen) {
+                topFrame.nextGateIndex = i + 1;
+                paused = true;
+                return this.openGateAndPause({
+                  factory: params.factory,
+                  workItem: currentWorkItem,
+                  baseContext: params.baseContext,
+                  state: params.state,
+                  stageName: stage.name,
+                  gate,
+                  gateIndex: i,
+                  workerName: stage.worker,
+                  promptOverride: decision.promptOverride,
+                  outputsOverride: decision.outputsOverride,
+                  runtimes: params.runtimes,
+                });
+              }
             }
           }
           if (!paused) {
@@ -1516,6 +2349,13 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         return latest ?? currentWorkItem;
       }
 
+      const foremanSummary = await this.synthesizeForemanSummary({
+        factory: params.factory,
+        workItem: currentWorkItem,
+        state: params.state,
+        runtimes: params.runtimes,
+      });
+
       await this.finalizeWorkerRuns({
         state: params.state,
         status: "completed",
@@ -1526,6 +2366,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         {
           status: "completed",
           openGateId: undefined,
+          ...(foremanSummary !== undefined ? { foremanSummary } : {}),
           completedAt: new Date().toISOString(),
           context: buildContextWithCheckpoint(params.baseContext, params.state),
         },
@@ -1542,6 +2383,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       });
 
       await this.disposeRuntimes(params.runtimes, true);
+      await this.notifyWorkItemCompleted(params.factory, completed);
       return completed;
     } catch (error) {
       const message =
@@ -1599,6 +2441,16 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         result.gateOpen?.context,
       );
 
+      if (result.spawns !== undefined && result.spawns.length > 0) {
+        await this.spawnChildWorkItemsIfRequested({
+          factory: params.factory,
+          parentWorkItemId: params.workItem.id,
+          parentRunId: runId,
+          workerName: params.worker.name,
+          spawns: result.spawns,
+        });
+      }
+
       await this.finalizeWorkerRuns({
         state: params.state,
         status: "completed",
@@ -1624,6 +2476,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       });
 
       await this.disposeRuntimes(runtimes, true);
+      await this.notifyWorkItemCompleted(params.factory, completed);
       return completed;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1645,6 +2498,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     readonly entryStage?: string;
     readonly entryWorker?: string;
     readonly automationName?: string;
+    readonly parentWorkItemId?: string;
     readonly context?: Readonly<Record<string, unknown>>;
     readonly baseRefs?: Readonly<Record<string, string>>;
   }): Promise<WorkItemRecord> {
@@ -1800,6 +2654,9 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       status: "running",
       entryType,
       entryTarget,
+      ...(params.parentWorkItemId !== undefined
+        ? { parentWorkItemId: params.parentWorkItemId }
+        : {}),
       currentStage:
         scopeStack[scopeStack.length - 1]?.currentStageName ?? undefined,
       activeWorker: singleWorker?.name,
@@ -1816,6 +2673,9 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         entryType,
         entryTarget,
         branchName,
+        ...(params.parentWorkItemId !== undefined
+          ? { parentWorkItemId: params.parentWorkItemId }
+          : {}),
       },
     });
 
@@ -1962,7 +2822,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
           ? topFrame.parentDriverRunId
           : topFrame.driverRunId;
 
-      const { runtime, result } = await this.runWorkerTurn({
+      const turn = await this.runWorkerTurn({
         factory: params.factory,
         workItemId: runningItem.id,
         worker,
@@ -1976,7 +2836,24 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         runtimes,
         stageName: stage.name,
         parentRunId,
+        modelOverride: stage.roleOverride?.model,
+        reasoningLevelOverride: stage.roleOverride?.reasoningLevel,
       });
+      resumeRunId = turn.runtime.checkpoint.runId;
+
+      const validated = await this.validateAndRetryStageOutputs({
+        factory: params.factory,
+        workItemId: runningItem.id,
+        stage,
+        worker,
+        state,
+        runtimes,
+        parentRunId,
+        initialRuntime: turn.runtime,
+        initialResult: turn.result,
+      });
+      const runtime = validated.runtime;
+      const result = validated.result;
       resumeRunId = runtime.checkpoint.runId;
 
       if (workerName === topFrame.scopeWorker && topFrame.driverRunId === undefined) {
@@ -2010,6 +2887,18 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         );
       }
 
+      if (result.spawns !== undefined && result.spawns.length > 0) {
+        runningItem =
+          (await this.spawnChildWorkItemsIfRequested({
+            factory: params.factory,
+            parentWorkItemId: runningItem.id,
+            parentRunId: runtime.checkpoint.runId,
+            stageName: stage.name,
+            workerName,
+            spawns: result.spawns,
+          })) ?? runningItem;
+      }
+
       if (result.gateOpen !== undefined) {
         const nextGateName = result.gateOpen.gateName;
         const gateIndex = stage.gates.findIndex((g) => g.name === nextGateName);
@@ -2025,6 +2914,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         topFrame.pendingPhase = "check_gates";
         topFrame.nextGateIndex = gateIndex + 1;
         return this.openGateAndPause({
+          factory: params.factory,
           workItem: runningItem,
           baseContext,
           state,
@@ -2182,6 +3072,8 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         runtimes,
         stageName: currentStage?.name ?? runningItem.currentStage,
         parentRunId,
+        modelOverride: currentStage?.roleOverride?.model,
+        reasoningLevelOverride: currentStage?.roleOverride?.reasoningLevel,
       });
       followupRunId = runtime.checkpoint.runId;
 
@@ -2207,6 +3099,18 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         throw new Error(
           result.error ?? `Worker "${workerName}" failed during follow-up`,
         );
+      }
+
+      if (result.spawns !== undefined && result.spawns.length > 0) {
+        runningItem =
+          (await this.spawnChildWorkItemsIfRequested({
+            factory: params.factory,
+            parentWorkItemId: runningItem.id,
+            parentRunId: runtime.checkpoint.runId,
+            stageName: currentStage?.name ?? runningItem.currentStage,
+            workerName,
+            spawns: result.spawns,
+          })) ?? runningItem;
       }
 
       if (result.gateOpen !== undefined) {
@@ -2246,6 +3150,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
             topFrame.nextGateIndex = gateIndex + 1;
           }
           return this.openGateAndPause({
+            factory: params.factory,
             workItem: runningItem,
             baseContext,
             state,
@@ -2265,6 +3170,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
           outputs: result.gateOpen.outputs,
         };
         return this.openGateAndPause({
+          factory: params.factory,
           workItem: runningItem,
           baseContext,
           state,
@@ -2377,6 +3283,7 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       });
 
       await this.disposeRuntimes(runtimes, true);
+      await this.notifyWorkItemCompleted(params.factory, completed);
       return completed;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -2388,6 +3295,116 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         failingRunId: followupRunId,
         runtimes,
       });
+    }
+  }
+
+  async askForeman(params: {
+    readonly factory: CompiledFactory;
+    readonly workItemId: string;
+    readonly question: string;
+  }): Promise<{
+    readonly answer: string;
+    readonly status: WorkItemStatus;
+    readonly currentStage?: string;
+    readonly activeWorker?: string;
+  }> {
+    if (params.question.trim().length === 0) {
+      throw new Error("Question for foreman must not be empty");
+    }
+    const workItem = await this.deps.store.getWorkItem(params.workItemId);
+    if (workItem === undefined) {
+      throw new Error(`Work item "${params.workItemId}" not found`);
+    }
+    const foreman = params.factory.workers[params.factory.foremanWorker];
+    if (foreman === undefined) {
+      throw new Error(
+        `Foreman worker "${params.factory.foremanWorker}" not found in factory`,
+      );
+    }
+
+    const [events, runs, openGates] = await Promise.all([
+      this.deps.store.listEvents(workItem.id),
+      this.deps.store.listWorkerRuns(workItem.id),
+      this.deps.store.listOpenGates(workItem.id),
+    ]);
+    const recentEvents = events.slice(-25);
+
+    const driverInfo = resolveDriverAndModel(this.deps.harnesses, foreman);
+    const runner = resolveWorkerRunner(params.factory, foreman);
+    const requiredRepos = resolveWorkerRequiredRepos(params.factory, foreman);
+    const secrets = await this.resolveScopedSecrets(foreman);
+
+    const qaId = randomUUID();
+    const qaSessionId = `foreman-qa-${qaId}`;
+    const lease = await this.deps.runners.acquire({
+      factory: params.factory,
+      runner,
+      workItemId: workItem.id,
+      requiredRepos,
+      secrets,
+      branchName: qaSessionId,
+    });
+
+    let hooks: PreparedHookSession | undefined;
+    try {
+      hooks = await this.deps.hooks.prepare({
+        factory: params.factory,
+        worker: foreman,
+        workItemId: workItem.id,
+        sessionId: qaSessionId,
+        workspaceDir: lease.workDir,
+        preparedRepos: lease.repos,
+      });
+
+      const result = await driverInfo.adapter.runTurn({
+        sessionId: qaSessionId,
+        workItemId: workItem.id,
+        worker: foreman,
+        prompt: formatAskForemanPrompt({
+          workItem,
+          question: params.question,
+          recentEvents,
+          runs,
+          openGates,
+        }),
+        systemPrompt: foreman.prompt,
+        lease,
+        hooks,
+        model: driverInfo.model,
+        reasoningLevel: driverInfo.reasoningLevel,
+        env: secrets,
+        resumeSession: false,
+      });
+
+      if (!result.success) {
+        throw new Error(result.error ?? "Foreman Q&A turn failed");
+      }
+
+      const latest = await this.deps.store.getWorkItem(workItem.id);
+      const current = latest ?? workItem;
+      return {
+        answer: result.outputText,
+        status: current.status,
+        currentStage: current.currentStage,
+        activeWorker: current.activeWorker,
+      };
+    } finally {
+      if (driverInfo.adapter.closeSession !== undefined) {
+        try {
+          await driverInfo.adapter.closeSession(qaSessionId);
+        } catch {
+        }
+      }
+      if (hooks !== undefined) {
+        try {
+          await hooks.dispose();
+        } catch {
+        }
+      }
+      try {
+        await lease.dispose();
+      } catch {
+      }
     }
   }
 

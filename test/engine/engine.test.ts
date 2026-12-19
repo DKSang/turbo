@@ -66,6 +66,8 @@ interface RecordedTurn {
   readonly leaseId: string;
   readonly resumeSession: boolean;
   readonly prompt: string;
+  readonly model?: string;
+  readonly reasoningLevel?: string;
   readonly env?: Readonly<Record<string, string>>;
 }
 
@@ -172,6 +174,8 @@ function createTestRuntime(
         leaseId: input.lease.leaseId,
         resumeSession: input.resumeSession ?? false,
         prompt: input.prompt,
+        model: input.model,
+        reasoningLevel: input.reasoningLevel,
         env: input.env,
       });
       return onTurn(input, turnSeq);
@@ -545,7 +549,7 @@ describe("FileRunStore", () => {
     expect(passedScores).toHaveLength(1);
 
     const summary = await coldStore.getMetricsSummary();
-    expect(summary).toEqual({
+    expect(summary).toMatchObject({
       totalWorkItems: 2,
       byStatus: {
         queued: 0,
@@ -840,8 +844,9 @@ describe("DefaultBlueprintEngine", () => {
     });
 
     expect(result.status).toBe("completed");
-    expect(runtime.leases).toHaveLength(3);
-    expect(runtime.hookSessions).toHaveLength(3);
+    expect(result.foremanSummary).toBeDefined();
+    expect(runtime.leases).toHaveLength(4);
+    expect(runtime.hookSessions).toHaveLength(4);
     for (const lease of runtime.leases) {
       expect(lease.branchName).toBe(`factory/${result.id}`);
       expect(lease.disposed).toBe(true);
@@ -1476,8 +1481,11 @@ describe("DefaultBlueprintEngine", () => {
     expect(afterTransitionFollowup.status).toBe("waiting_human");
     expect(afterTransitionFollowup.openGateId).toBeDefined();
     expect(afterTransitionFollowup.openGateId).not.toBe(paused.openGateId);
-    expect(afterTransitionFollowup.artifacts).toHaveLength(1);
-    expect(afterTransitionFollowup.artifacts[0]?.kind).toBe("PULL_REQUEST");
+    const followupPrArtifacts = afterTransitionFollowup.artifacts.filter(
+      (a) => a.kind === "PULL_REQUEST",
+    );
+    expect(followupPrArtifacts).toHaveLength(1);
+    expect(followupPrArtifacts[0]?.kind).toBe("PULL_REQUEST");
 
     const completed = await engine.resumeGate({
       factory,
@@ -1506,6 +1514,794 @@ describe("DefaultBlueprintEngine", () => {
     expect(runtime.turns[beforeSingleFollowup]?.resumeSession).toBe(true);
     expect(runtime.turns[beforeSingleFollowup]?.sessionId).toBe(
       singleWorkerItem.activeSessionId,
+    );
+  });
+
+  it("validates stage.outputFields enums with warm corrective retry and enforces required fields when configured", async () => {
+    const stateDir = await makeTempDir("open-factory-outputs-");
+    const store = createRunStore(stateDir);
+
+    const blueprint: CompiledBlueprintScope = {
+      worker: "foreman",
+      start: [{ stage: "triage", unconditional: true }],
+      stageOrder: ["triage", "implement"],
+      stages: {
+        triage: {
+          kind: "leaf",
+          name: "triage",
+          worker: "task-worker",
+          outputs: "goal: one of answer or change.\nreason: Why.",
+          outputFields: [
+            {
+              name: "goal",
+              description: "one of answer or change.",
+              allowedValues: ["answer", "change"],
+              required: true,
+            },
+            {
+              name: "reason",
+              description: "Why.",
+              required: true,
+            },
+          ],
+          prompt: "Triage task",
+          gates: [],
+          to: [
+            { stage: "implement", when: "goal is change", unconditional: false },
+            { stage: "end", when: "goal is answer", unconditional: false },
+          ],
+        },
+        implement: {
+          kind: "leaf",
+          name: "implement",
+          worker: "task-worker",
+          prompt: "Implement task",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+
+    let triageAttempts = 0;
+    const retryRuntime = createTestRuntime((input) => {
+      if (input.stageName === "triage") {
+        triageAttempts += 1;
+        if (triageAttempts === 1) {
+          return {
+            sessionId: input.sessionId,
+            success: true,
+            outputText: "Bad enum",
+            transition: {
+              toStage: "implement",
+              outputs: { goal: "invalid_choice" },
+            },
+            durationMs: 2,
+          };
+        }
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Fixed enum",
+          transition: {
+            toStage: "implement",
+            outputs: { goal: "change" },
+          },
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "Implemented",
+        durationMs: 2,
+      };
+    });
+
+    const permissiveEngine = createBlueprintEngine({
+      store,
+      runners: retryRuntime.runners,
+      harnesses: retryRuntime.harnesses,
+      hooks: retryRuntime.hooks,
+    });
+    const retried = await permissiveEngine.startWorkItem({
+      factory: makeFactory({ blueprint }),
+      prompt: "Retry invalid enum",
+    });
+    expect(retried.status).toBe("completed");
+    expect(triageAttempts).toBe(2);
+    expect(retryRuntime.turns[1]?.resumeSession).toBe(true);
+    expect(retryRuntime.turns[1]?.prompt).toContain("invalid_choice");
+
+    const retryEvents = await store.listEvents(retried.id);
+    expect(retryEvents.some((e) => e.type === "output_validation_retry")).toBe(
+      true,
+    );
+
+    const strictRuntime = createTestRuntime((input) => {
+      if (input.stageName === "triage") {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Missing required reason",
+          transition: {
+            toStage: "implement",
+            outputs: { goal: "change" },
+          },
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "Implemented",
+        durationMs: 2,
+      };
+    });
+
+    const strictEngine = createBlueprintEngine({
+      store,
+      runners: strictRuntime.runners,
+      harnesses: strictRuntime.harnesses,
+      hooks: strictRuntime.hooks,
+      enforceOutputValidation: true,
+    });
+    const failed = await strictEngine.startWorkItem({
+      factory: makeFactory({ blueprint }),
+      prompt: "Fail strict outputs",
+    });
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toContain("Output validation failed on stage \"triage\"");
+    expect(failed.error).toContain('Missing required output field "reason"');
+    expect(strictRuntime.turns).toHaveLength(2);
+  });
+
+  it("evaluates conditional when: gates on scope stages from outputs and decision turns", async () => {
+    const stateDir = await makeTempDir("open-factory-cond-scope-");
+    const store = createRunStore(stateDir);
+
+    const innerScope: CompiledBlueprintScope = {
+      worker: "task-worker",
+      start: [{ stage: "review", unconditional: true }],
+      stageOrder: ["review"],
+      stages: {
+        review: {
+          kind: "leaf",
+          name: "review",
+          worker: "task-worker",
+          prompt: "Finish inner scope",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+
+    const blueprint: CompiledBlueprintScope = {
+      worker: "foreman",
+      start: [{ stage: "work", unconditional: true }],
+      stageOrder: ["work"],
+      stages: {
+        work: {
+          kind: "scope",
+          name: "work",
+          worker: "task-worker",
+          scope: innerScope,
+          gates: [
+            {
+              name: "handoff",
+              when: "result is pr_delivered or PR awaits human merge",
+              prompt: "Review delivered PR",
+              outputs: "merged or declined",
+            },
+          ],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+    const factory = makeFactory({ blueprint });
+
+    const prRuntime = createTestRuntime((input) => {
+      if (input.stageName === "review") {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "PR ready",
+          transition: {
+            toStage: "end",
+            outputs: { result: "pr_delivered" },
+          },
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "Merged",
+        durationMs: 2,
+      };
+    });
+    const prEngine = createBlueprintEngine({
+      store,
+      runners: prRuntime.runners,
+      harnesses: prRuntime.harnesses,
+      hooks: prRuntime.hooks,
+    });
+    const paused = await prEngine.startWorkItem({
+      factory,
+      prompt: "Deliver PR",
+    });
+    expect(paused.status).toBe("waiting_human");
+    expect(paused.currentStage).toBe("work");
+    const resumed = await prEngine.resumeGate({
+      factory,
+      workItemId: paused.id,
+      gateId: paused.openGateId!,
+      answer: "merged",
+    });
+    expect(resumed.status).toBe("completed");
+
+    const answeredRuntime = createTestRuntime((input) => ({
+      sessionId: input.sessionId,
+      success: true,
+      outputText: "Answered question",
+      transition: {
+        toStage: "end",
+        outputs: { result: "answered" },
+      },
+      durationMs: 2,
+    }));
+    const answeredEngine = createBlueprintEngine({
+      store,
+      runners: answeredRuntime.runners,
+      harnesses: answeredRuntime.harnesses,
+      hooks: answeredRuntime.hooks,
+    });
+    const answeredItem = await answeredEngine.startWorkItem({
+      factory,
+      prompt: "Question only",
+    });
+    expect(answeredItem.status).toBe("completed");
+    expect(answeredRuntime.turns).toHaveLength(1);
+
+    const decisionRuntime = createTestRuntime((input) => {
+      if (input.prompt.includes('Evaluate conditional gate "handoff"')) {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Need human signoff",
+          gateOpen: {
+            gateName: "handoff",
+            prompt: "Confirm merge of PR #404",
+            outputs: "merged",
+          },
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "Review done",
+        transition: {
+          toStage: "end",
+          outputs: { verdict: "accepted" },
+        },
+        durationMs: 2,
+      };
+    });
+    const decisionEngine = createBlueprintEngine({
+      store,
+      runners: decisionRuntime.runners,
+      harnesses: decisionRuntime.harnesses,
+      hooks: decisionRuntime.hooks,
+    });
+    const decisionPaused = await decisionEngine.startWorkItem({
+      factory,
+      prompt: "Ambiguous scope exit",
+    });
+    expect(decisionPaused.status).toBe("waiting_human");
+    expect(decisionPaused.currentStage).toBe("work");
+    const gate = await store.getGateCheckpoint(decisionPaused.openGateId!);
+    expect(gate?.prompt).toBe("Confirm merge of PR #404");
+  });
+
+  it("applies per-stage roleOverride and captures run transcripts and git diffs", async () => {
+    const stateDir = await makeTempDir("open-factory-traces-");
+    const baseStore = createRunStore(stateDir);
+    const savedTranscripts = new Map<string, string>();
+    const savedDiffs = new Map<string, string>();
+
+    const traceStore = {
+      ...baseStore,
+      createWorkItem: baseStore.createWorkItem.bind(baseStore),
+      getWorkItem: baseStore.getWorkItem.bind(baseStore),
+      listWorkItems: baseStore.listWorkItems.bind(baseStore),
+      updateWorkItem: baseStore.updateWorkItem.bind(baseStore),
+      recordWorkerRun: baseStore.recordWorkerRun.bind(baseStore),
+      updateWorkerRun: baseStore.updateWorkerRun.bind(baseStore),
+      listWorkerRuns: baseStore.listWorkerRuns.bind(baseStore),
+      saveGateCheckpoint: baseStore.saveGateCheckpoint.bind(baseStore),
+      getGateCheckpoint: baseStore.getGateCheckpoint.bind(baseStore),
+      listOpenGates: baseStore.listOpenGates.bind(baseStore),
+      appendEvent: baseStore.appendEvent.bind(baseStore),
+      listEvents: baseStore.listEvents.bind(baseStore),
+      addArtifact: baseStore.addArtifact.bind(baseStore),
+      recordScore: baseStore.recordScore.bind(baseStore),
+      listScores: baseStore.listScores.bind(baseStore),
+      getMetricsSummary: baseStore.getMetricsSummary.bind(baseStore),
+      async saveRunTranscript(workItemId: string, runId: string, content: string) {
+        const key = `${workItemId}/${runId}`;
+        savedTranscripts.set(key, content);
+        return `/tmp/transcripts/${runId}.transcript.jsonl`;
+      },
+      async getRunTranscript(workItemId: string, runId: string) {
+        return savedTranscripts.get(`${workItemId}/${runId}`);
+      },
+      async saveRunDiff(workItemId: string, runId: string, diff: string) {
+        const key = `${workItemId}/${runId}`;
+        savedDiffs.set(key, diff);
+        return `/tmp/diffs/${runId}.diff`;
+      },
+      async getRunDiff(workItemId: string, runId: string) {
+        return savedDiffs.get(`${workItemId}/${runId}`);
+      },
+    };
+
+    const turns: RecordedTurn[] = [];
+    const execCommands: string[] = [];
+    const runners: RunnerManager = {
+      async acquire(params) {
+        const leaseId = "lease-trace-1";
+        return {
+          leaseId,
+          runner: params.runner,
+          workDir: `/tmp/${leaseId}`,
+          repos: params.requiredRepos.map((attachment) => ({
+            attachment,
+            checkoutPath: `/tmp/${leaseId}/${attachment.name}`,
+            branch: params.branchName ?? "main",
+            commitSha: "0123456789abcdef0123456789abcdef01234567",
+          })),
+          async exec(command) {
+            execCommands.push(command);
+            if (command === "git diff HEAD~1..HEAD") {
+              return {
+                exitCode: 128,
+                stdout: "",
+                stderr: "fatal: ambiguous argument 'HEAD~1..HEAD'",
+                durationMs: 1,
+                timedOut: false,
+              };
+            }
+            if (command === "git diff") {
+              return {
+                exitCode: 0,
+                stdout: "diff --git a/app.ts b/app.ts\n+export const ok = true;\n",
+                stderr: "",
+                durationMs: 1,
+                timedOut: false,
+              };
+            }
+            return { exitCode: 0, stdout: "", stderr: "", durationMs: 1, timedOut: false };
+          },
+          async dispose() {},
+        };
+      },
+      async cleanupStale() {
+        return 0;
+      },
+    };
+
+    const runtime = createTestRuntime((input) => {
+      turns.push({
+        workerName: input.worker.name,
+        stageName: input.stageName,
+        sessionId: input.sessionId,
+        leaseId: input.lease.leaseId,
+        resumeSession: input.resumeSession ?? false,
+        prompt: input.prompt,
+        model: input.model,
+        reasoningLevel: input.reasoningLevel,
+        env: input.env,
+      });
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: `Completed ${input.stageName}`,
+        rawEvents: [{ type: "assistant", stage: input.stageName }],
+        usage: { inputTokens: 15, outputTokens: 5, totalCostUsd: 0.01 },
+        durationMs: 3,
+      };
+    });
+
+    const blueprint: CompiledBlueprintScope = {
+      worker: "foreman",
+      start: [{ stage: "triage", unconditional: true }],
+      stageOrder: ["triage", "implement"],
+      stages: {
+        triage: {
+          kind: "leaf",
+          name: "triage",
+          worker: "task-worker",
+          prompt: "Fast triage",
+          gates: [],
+          to: [{ stage: "implement", unconditional: true }],
+        },
+        implement: {
+          kind: "leaf",
+          name: "implement",
+          worker: "task-worker",
+          roleOverride: {
+            model: "claude-opus-4-6",
+            reasoningLevel: "high",
+          },
+          prompt: "Deep implement",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+
+    const engine = createBlueprintEngine({
+      store: traceStore,
+      runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+    });
+
+    const completed = await engine.startWorkItem({
+      factory: makeFactory({ blueprint }),
+      prompt: "Override role and capture traces",
+    });
+    expect(completed.status).toBe("completed");
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.model).toBe("claude-sonnet-4-5");
+    expect(turns[0]?.reasoningLevel).toBeUndefined();
+    expect(turns[1]?.model).toBe("claude-opus-4-6");
+    expect(turns[1]?.reasoningLevel).toBe("high");
+    expect(turns[1]?.sessionId).toBe(turns[0]?.sessionId);
+    expect(turns[1]?.resumeSession).toBe(true);
+
+    expect(execCommands).toContain("git diff HEAD~1..HEAD");
+    expect(execCommands).toContain("git diff");
+
+    const runs = await traceStore.listWorkerRuns(completed.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.transcriptPath).toBe(`/tmp/transcripts/${runs[0]?.runId}.transcript.jsonl`);
+    expect(runs[0]?.diffPath).toBe(`/tmp/diffs/${runs[0]?.runId}.diff`);
+
+    const transcriptContent = savedTranscripts.get(`${completed.id}/${runs[0]?.runId}`);
+    expect(transcriptContent).toContain('"stageName":"triage"');
+    expect(transcriptContent).toContain('"stageName":"implement"');
+    expect(savedDiffs.get(`${completed.id}/${runs[0]?.runId}`)).toContain("+export const ok = true;");
+
+    const transcriptArtifacts = completed.artifacts.filter((a) => a.kind === "TRANSCRIPT");
+    const diffArtifacts = completed.artifacts.filter((a) => a.kind === "DIFF");
+    expect(transcriptArtifacts).toHaveLength(1);
+    expect(diffArtifacts).toHaveLength(1);
+  });
+
+  it("fans out parallel child work items from <factory-spawn> directives with parentWorkItemId", async () => {
+    const stateDir = await makeTempDir("open-factory-spawn-");
+    const store = createRunStore(stateDir);
+
+    const blueprint: CompiledBlueprintScope = {
+      worker: "foreman",
+      start: [{ stage: "spec", unconditional: true }],
+      stageOrder: ["spec", "implement"],
+      stages: {
+        spec: {
+          kind: "leaf",
+          name: "spec",
+          worker: "task-worker",
+          prompt: "Split epic into parallel tasks",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+        implement: {
+          kind: "leaf",
+          name: "implement",
+          worker: "task-worker",
+          prompt: "Implement single sub-task",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+
+    const runtime = createTestRuntime((input) => {
+      if (input.stageName === "spec") {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Spawned 3 child tasks",
+          spawns: [
+            {
+              title: "Sub-task 1",
+              prompt: "Build split pane",
+              entryStage: "implement",
+              context: { ticket: "SUB-1" },
+            },
+            {
+              title: "Sub-task 2",
+              prompt: "Build outline tree",
+              entryStage: "implement",
+              context: { ticket: "SUB-2" },
+            },
+            {
+              title: "Sub-task 3",
+              prompt: "Build PDF export",
+              entryWorker: "researcher",
+              context: { ticket: "SUB-3" },
+            },
+          ],
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: `Finished ${input.prompt.slice(0, 40)}`,
+        durationMs: 2,
+      };
+    });
+
+    const engine = createBlueprintEngine({
+      store,
+      runners: runtime.runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+    });
+
+    const parent = await engine.startWorkItem({
+      factory: makeFactory({ blueprint }),
+      prompt: "Ship markdown suite epic",
+    });
+
+    expect(parent.status).toBe("completed");
+    expect(parent.childWorkItemIds).toHaveLength(3);
+
+    for (const childId of parent.childWorkItemIds ?? []) {
+      const child = await store.getWorkItem(childId);
+      expect(child?.status).toBe("completed");
+      expect(child?.parentWorkItemId).toBe(parent.id);
+    }
+
+    const parentEvents = await store.listEvents(parent.id);
+    const spawnEvent = parentEvents.find((e) => e.type === "child_work_items_spawned");
+    expect(spawnEvent).toBeDefined();
+    expect(spawnEvent?.payload["count"]).toBe(3);
+  });
+
+  it("synthesizes foremanSummary at blueprint end and answers askForeman without interrupting in-flight task-worker", async () => {
+    const stateDir = await makeTempDir("open-factory-foreman-");
+    const store = createRunStore(stateDir);
+
+    let releaseImplement: (() => void) | undefined;
+    let signalImplementStarted: (() => void) | undefined;
+    const implementStarted = new Promise<void>((resolve) => {
+      signalImplementStarted = resolve;
+    });
+    const implementGate = new Promise<void>((resolve) => {
+      releaseImplement = resolve;
+    });
+
+    const blueprint: CompiledBlueprintScope = {
+      worker: "foreman",
+      start: [
+        { stage: "research", when: "needs context", unconditional: false },
+        { stage: "implement", when: "ready to build", unconditional: false },
+      ],
+      stageOrder: ["research", "implement"],
+      stages: {
+        research: {
+          kind: "leaf",
+          name: "research",
+          worker: "researcher",
+          prompt: "Research",
+          gates: [],
+          to: [{ stage: "implement", unconditional: true }],
+        },
+        implement: {
+          kind: "leaf",
+          name: "implement",
+          worker: "task-worker",
+          prompt: "Implement",
+          gates: [],
+          to: [{ stage: "end", unconditional: true }],
+        },
+      },
+    };
+
+    const runtime = createTestRuntime(async (input) => {
+      if (input.prompt.includes("Read-only Status Question:")) {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Task-worker is currently executing implement stage.",
+          durationMs: 1,
+        };
+      }
+      if (input.prompt.includes("Synthesize the final delivery summary")) {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Foreman final synthesis: PR #99 delivered and verified.",
+          durationMs: 1,
+        };
+      }
+      if (input.prompt.includes("Select next stage for blueprint start")) {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Routing to implement",
+          transition: { toStage: "implement" },
+          durationMs: 1,
+        };
+      }
+      if (input.stageName === "implement") {
+        signalImplementStarted?.();
+        await implementGate;
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Implemented PR #99",
+          transition: {
+            toStage: "end",
+            summary: "PR #99 implemented",
+          },
+          durationMs: 5,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "ok",
+        durationMs: 1,
+      };
+    });
+
+    const engine = createBlueprintEngine({
+      store,
+      runners: runtime.runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+    });
+    const factory = makeFactory({ blueprint });
+
+    const runPromise = engine.startWorkItem({
+      factory,
+      prompt: "Build feature with foreman synthesis",
+    });
+
+    await implementStarted;
+
+    const runningItems = await store.listWorkItems({ status: "running" });
+    expect(runningItems).toHaveLength(1);
+    const activeId = runningItems[0]!.id;
+
+    const qaResult = await engine.askForeman!({
+      factory,
+      workItemId: activeId,
+      question: "How is it going?",
+    });
+    expect(qaResult.answer).toBe(
+      "Task-worker is currently executing implement stage.",
+    );
+    expect(qaResult.status).toBe("running");
+    expect(qaResult.currentStage).toBe("implement");
+    expect(qaResult.activeWorker).toBe("task-worker");
+
+    const stillRunning = await store.getWorkItem(activeId);
+    expect(stillRunning?.status).toBe("running");
+    expect(stillRunning?.activeWorker).toBe("task-worker");
+
+    const qaTurn = runtime.turns.find((t) =>
+      t.prompt.includes("Read-only Status Question:"),
+    );
+    expect(qaTurn?.sessionId.startsWith("foreman-qa-")).toBe(true);
+    expect(qaTurn?.resumeSession).toBe(false);
+
+    releaseImplement?.();
+    const completed = await runPromise;
+
+    expect(completed.status).toBe("completed");
+    expect(completed.foremanSummary).toBe(
+      "Foreman final synthesis: PR #99 delivered and verified.",
+    );
+
+    const runs = await store.listWorkerRuns(completed.id);
+    expect(runs).toHaveLength(2);
+    const events = await store.listEvents(completed.id);
+    expect(events.filter((e) => e.type === "stage_entered")).toHaveLength(1);
+    expect(
+      events.some((e) => e.type === "foreman_summary_completed"),
+    ).toBe(true);
+  });
+
+  it("dispatches NotificationDispatcher on gate pause (surviving delivery errors) and calls onWorkItemCompleted", async () => {
+    const stateDir = await makeTempDir("open-factory-notify-");
+    const store = createRunStore(stateDir);
+    const notifiedGates: string[] = [];
+    const completedIds: string[] = [];
+
+    const runtime = createTestRuntime((input) => ({
+      sessionId: input.sessionId,
+      success: true,
+      outputText: "Done",
+      transition:
+        input.stageName === "review" || input.prompt.includes("Human Answer: merged")
+          ? { toStage: "end" }
+          : undefined,
+      durationMs: 2,
+    }));
+
+    let failNotification = false;
+    const engine = createBlueprintEngine({
+      store,
+      runners: runtime.runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+      notifications: {
+        async notifyGateOpened(payload) {
+          if (failNotification) {
+            throw new Error("Webhook timeout");
+          }
+          notifiedGates.push(`${payload.stageName}:${payload.gate.gateName}`);
+          return [
+            {
+              channel: "microsoft-teams",
+              delivered: true,
+              messageId: "msg-1",
+            },
+          ];
+        },
+      },
+      async onWorkItemCompleted({ workItem }) {
+        completedIds.push(workItem.id);
+      },
+    });
+
+    const factory = makeFactory({
+      blueprint: makeWarpCoreBlueprint({ withHandoffGate: true }),
+    });
+
+    const paused = await engine.startWorkItem({
+      factory,
+      prompt: "Notify on handoff",
+    });
+    expect(paused.status).toBe("waiting_human");
+    expect(notifiedGates).toEqual(["work:handoff"]);
+    expect(completedIds).toEqual([]);
+
+    const waitingQa = await engine.askForeman!({
+      factory,
+      workItemId: paused.id,
+      question: "What gate is blocking?",
+    });
+    expect(waitingQa.status).toBe("waiting_human");
+    expect(waitingQa.currentStage).toBe("work");
+    const stillPaused = await store.getWorkItem(paused.id);
+    expect(stillPaused?.status).toBe("waiting_human");
+    expect(stillPaused?.openGateId).toBe(paused.openGateId);
+
+    const completed = await engine.resumeGate({
+      factory,
+      workItemId: paused.id,
+      gateId: paused.openGateId!,
+      answer: "merged",
+    });
+    expect(completed.status).toBe("completed");
+    expect(completedIds).toEqual([paused.id]);
+
+    failNotification = true;
+    const pausedWithFailure = await engine.startWorkItem({
+      factory,
+      prompt: "Notification error still pauses cleanly",
+    });
+    expect(pausedWithFailure.status).toBe("waiting_human");
+    expect(pausedWithFailure.openGateId).toBeDefined();
+    const events = await store.listEvents(pausedWithFailure.id);
+    expect(events.some((e) => e.type === "gate_notification_failed")).toBe(
+      true,
     );
   });
 });
