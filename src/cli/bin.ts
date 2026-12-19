@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { basename } from "node:path";
 import {
   closeSentryTelemetry,
   initSentryTelemetryFromEnv,
@@ -9,6 +10,7 @@ const { runCli } = await import("./index.js");
 
 try {
   const result = await runCli(process.argv.slice(2), {
+    binaryName: basename(process.argv[1] ?? "turbo"),
     telemetry,
     writeStdout: (text) => {
       process.stdout.write(text);

@@ -1,0 +1,20 @@
+name: "Web Dashboard A/B Effectiveness"
+description: "Deferred P02 benchmark suite comparing WITH Turbo multi-stage orchestration vs WITHOUT Turbo single-shot execution when building the Web Dashboard and Interactive SVG Blueprint Visualizer."
+worker: "task-worker"
+correctnessScorer:
+  runner: "local-worktree"
+configurations:
+  - name: "with-turbo-orchestration"
+    workers:
+      - worker: "task-worker"
+        harness:
+          type: "claude-code"
+          model: "claude-opus-4-6"
+  - name: "without-turbo-baseline"
+    workers:
+      - worker: "task-worker"
+        harness:
+          type: "claude-code"
+          model: "claude-sonnet-4-5"
+tasks:
+  - "build-web-dashboard"

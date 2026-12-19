@@ -1,0 +1,13 @@
+title: "Build Web Dashboard and Interactive SVG Blueprint Visualizer"
+prompt: "Implement src/api/ui.ts and serve an interactive HTML/SVG Blueprint Visualizer dashboard at GET / on DefaultFactoryApiServer using existing /api/v1/blueprint, /api/v1/work-items, /api/v1/metrics/timeseries, /api/v1/work-items/:id/runs/:runId/{transcript,diff}, and ask-foreman endpoints without introducing any external frontend build toolchain or violating strict TypeScript, zero-comment, and disjoint slice rules."
+successCriteria: "GET / returns an interactive HTML dashboard with live work-item inspection, gate resume controls, metrics charts, and interactive SVG Blueprint graph rendering; npm run typecheck, npm test, and test/contracts.test.ts zero-comment AST checks all exit 0."
+tags:
+  - "p02-deferred"
+  - "web-dashboard"
+  - "ab-benchmark"
+  - "svg-blueprint"
+startingRepoRefs:
+  - codeForge: "github"
+    owner: "open-factory"
+    repo: "turbo"
+    ref: "79a146bc8328d9d9c7c8e27e04d6489f29b62b87"

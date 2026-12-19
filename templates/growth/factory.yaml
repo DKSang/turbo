@@ -1,0 +1,86 @@
+schemaVersion: "0.2.0"
+name: "growth-factory"
+description: "Growth & GTM content factory orchestrating audience research, campaign drafting, review gates, and Teams notifications."
+codeForges:
+  - "github"
+repositories:
+  - owner: "acme"
+    name: "growth-hub"
+    codeForge: "github"
+secrets:
+  - "GITHUB_TOKEN"
+  - "GITHUB_WEBHOOK_SECRET"
+  - "TEAMS_WEBHOOK_URL"
+  - "TEAMS_OUTGOING_SECRET"
+integrations:
+  - type: "microsoft-teams"
+workerDefaults:
+  harness:
+    type: "claude-code"
+    model: "claude-opus-4-6"
+    reasoningLevel: "high"
+    auth:
+      source: "environment"
+  runner: "local-worktree"
+  secrets:
+    - "GITHUB_TOKEN"
+scorerDefaults:
+  model: "claude-sonnet-4-5"
+  runner: "local-worktree"
+blueprint:
+  worker: "foreman"
+  start:
+    to:
+      - stage: "research"
+        when: "Gather evidence, product facts, and audience positioning before drafting."
+  stages:
+    research:
+      description: "Analyze product capabilities, customer signals, and competitive context."
+      worker: "researcher"
+      outputs: |-
+        angle: Clear positioning angle and target persona.
+        evidence: Cited repository facts and metrics.
+      prompt:
+        file: "stages/research.md"
+      to:
+        - stage: "draft"
+          when: "Positioning and cited evidence are ready."
+    draft:
+      description: "Author campaign copy, release notes, or documentation updates."
+      worker: "growth-writer"
+      outputs: |-
+        deliverable_path: Repository path of the drafted campaign asset.
+        summary: Key messaging and call to action.
+      prompt:
+        file: "stages/draft.md"
+      to:
+        - stage: "review"
+          when: "Draft artifact is committed and ready for editorial review."
+    review:
+      description: "Verify factual accuracy, brand voice, and compliance before publication."
+      worker: "growth-writer"
+      outputs: |-
+        verdict: one of approved or revision_needed.
+        notes: Editorial verification notes.
+      prompt:
+        file: "stages/review.md"
+      gates:
+        approval:
+          when: "verdict is approved; request human sign-off before publishing."
+          prompt: "Approve the campaign draft for publication?"
+          outputs: "approved, changes requested with feedback, or declined."
+      to:
+        - stage: "draft"
+          when: "verdict is revision_needed or approval is changes requested."
+        - stage: "end"
+          when: "approval is declined."
+        - stage: "publish"
+          when: "approval is approved."
+    publish:
+      description: "Finalize and open a pull request with the approved growth assets."
+      worker: "growth-writer"
+      outputs: |-
+        pr_ref: Pull request URL or branch reference.
+      prompt:
+        file: "stages/publish.md"
+      to: "end"

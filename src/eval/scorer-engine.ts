@@ -480,11 +480,28 @@ export class DefaultScorerEngine implements ScorerEngine {
       );
     }
 
+    const requiredHookRepos =
+      this.hooks !== undefined
+        ? input.factory.repositories.filter(
+            (repo) =>
+              !repo.deferred &&
+              input.factory.hooks.some(
+                (h) =>
+                  !h.allowDeferred &&
+                  h.repository !== undefined &&
+                  h.repository.owner === repo.owner &&
+                  h.repository.name === repo.name &&
+                  (h.repository.codeForge === undefined ||
+                    h.repository.codeForge === repo.codeForge),
+              ),
+          )
+        : [];
+
     const lease = await this.runners.acquire({
       factory: input.factory,
       runner,
       workItemId: `score-${input.workItem.id}-${input.scorer.slug}`,
-      requiredRepos: [],
+      requiredRepos: requiredHookRepos,
     });
 
     let hookSession: PreparedHookSession | undefined;

@@ -2,21 +2,46 @@
   "name": "open-factory",
   "version": "0.2.0",
   "description": "Clean-slate TypeScript ESM Software Factory runtime implementing Open Factory Spec v0.2.0",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js"
+    }
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "bin": {
+    "turbo": "./dist/cli/bin.js",
     "factory": "./dist/cli/bin.js"
   },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "!dist/**/*.map",
+    "schemas/v0.2.0/**",
+    "components/core/**",
+    "templates/**",
+    "README.md",
+    "GLOSSARY.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:scenarios": "vitest run test/scenarios",
-    "prove:scenarios": "node scripts/prove-factory-scenarios.mjs"
+    "prove:scenarios": "node scripts/prove-factory-scenarios.mjs",
+    "prove:packaging": "node scripts/prove-turbo-packaging.mjs"
   },
   "dependencies": {
     "@sentry/node": "^11.28.0",

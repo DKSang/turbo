@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -628,7 +629,7 @@ describe("S5: 3-Worker Context Economics & Docker/Worktree Sandbox Isolation", (
     }
   }, 45_000);
 
-  it("enforces --network none, --cpus, --memory, scoped -e secrets, and container cleanup in DockerRunner", async () => {
+  it("enforces --network none, --cpus, --memory, scoped --env-file secrets, and container cleanup in DockerRunner", async () => {
     const { repoDir } = await initTempGitRepo("of-s5-docker-repo-");
     const scratchDir = await makeTempDir("of-s5-docker-rt-");
     const factoryDir = join(scratchDir, "factory");
@@ -751,12 +752,24 @@ describe("S5: 3-Worker Context Economics & Docker/Worktree Sandbox Isolation", (
 
     const dockerCalls: SpawnCommandRequest[] = [];
     const containerId = "ctr-s5-isolated-9001";
+    let capturedStartupEnvFile: string | undefined;
+    let capturedStartupEnvContent = "";
     const dockerRunner = new DockerRunner({
       dockerBinary: "docker",
       stateRoots: [scratchDir],
       spawner: async (request): Promise<ExecResult> => {
         dockerCalls.push(request);
         if (request.args[0] === "run") {
+          const envIdx = request.args.indexOf("--env-file");
+          if (envIdx >= 0) {
+            capturedStartupEnvFile = request.args[envIdx + 1];
+            if (capturedStartupEnvFile !== undefined) {
+              capturedStartupEnvContent = await readFile(
+                capturedStartupEnvFile,
+                "utf8",
+              );
+            }
+          }
           return {
             exitCode: 0,
             stdout: `${containerId}\n`,
@@ -793,8 +806,14 @@ describe("S5: 3-Worker Context Economics & Docker/Worktree Sandbox Isolation", (
       expect(args[args.indexOf("--network") + 1]).toBe("none");
       expect(args[args.indexOf("--cpus") + 1]).toBe("2");
       expect(args[args.indexOf("--memory") + 1]).toBe("4g");
-      expect(args).toContain("-e");
-      expect(args).toContain("GITHUB_TOKEN=ghp_scoped_ok");
+      expect(args).toContain("--env-file");
+      expect(args).not.toContain("-e");
+      expect(args.join(" ")).not.toContain("GITHUB_TOKEN=ghp_scoped_ok");
+      expect(capturedStartupEnvFile).toBeDefined();
+      expect(existsSync(capturedStartupEnvFile!)).toBe(false);
+      expect(capturedStartupEnvContent).toContain("GITHUB_TOKEN=ghp_scoped_ok");
+      expect(capturedStartupEnvContent).not.toContain("AWS_SECRET_ACCESS_KEY");
+      expect(capturedStartupEnvContent).not.toContain("UNDECLARED_PAT");
       expect(args.join(" ")).not.toContain("AWS_SECRET_ACCESS_KEY");
       expect(args.join(" ")).not.toContain("UNDECLARED_PAT");
       expect(args).toContain("node:22-bookworm-slim");

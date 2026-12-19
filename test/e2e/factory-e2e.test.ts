@@ -412,9 +412,9 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
       runners: 2,
       hooks: 6,
       automations: 4,
-      webhooks: 3,
+      webhooks: 4,
       scorers: 2,
-      benchmarks: 1,
+      benchmarks: 2,
     });
     expect(parsed.diagnostics).toHaveLength(0);
   });

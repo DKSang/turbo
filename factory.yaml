@@ -18,6 +18,10 @@ secrets:
   - "GITHUB_WEBHOOK_SECRET"
   - "ADO_WEBHOOK_SECRET"
   - "SENTRY_WEBHOOK_SECRET"
+  - "TEAMS_WEBHOOK_URL"
+  - "TEAMS_OUTGOING_SECRET"
+integrations:
+  - type: "microsoft-teams"
 hooks:
   - format: "cursor"
     path: ".cursor/hooks"

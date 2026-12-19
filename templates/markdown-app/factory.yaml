@@ -1,0 +1,87 @@
+schemaVersion: "0.2.0"
+name: "markdown-app-factory"
+description: "Starter Node.js Markdown Notes application factory with triage, implementation, and review stages."
+codeForges:
+  - "github"
+repositories:
+  - owner: "acme"
+    name: "markdown-notes-app"
+    codeForge: "github"
+secrets:
+  - "GITHUB_TOKEN"
+  - "GITHUB_WEBHOOK_SECRET"
+  - "TEAMS_WEBHOOK_URL"
+  - "TEAMS_OUTGOING_SECRET"
+integrations:
+  - type: "microsoft-teams"
+x-turbo-mergeGate:
+  enabled: true
+  sensitiveGlobs:
+    - "package.json"
+  maxChangedLines: 300
+  requirePassingChecks: true
+  requireBaseBranchHealthy: true
+  autoRebase: true
+  verifyCommand: "npm test"
+  mergeMethod: "squash"
+workerDefaults:
+  harness:
+    type: "claude-code"
+    model: "claude-opus-4-6"
+    reasoningLevel: "high"
+    auth:
+      source: "environment"
+  runner: "local-worktree"
+  secrets:
+    - "GITHUB_TOKEN"
+scorerDefaults:
+  model: "claude-sonnet-4-5"
+  runner: "local-worktree"
+blueprint:
+  worker: "foreman"
+  start:
+    to:
+      - stage: "triage"
+        when: "Inspect the requested Markdown app change and plan implementation."
+  stages:
+    triage:
+      description: "Scope the requested Markdown app change."
+      worker: "task-worker"
+      outputs: |-
+        next: one of implement or answer.
+        plan: Concise implementation plan.
+      prompt:
+        file: "stages/triage.md"
+      to:
+        - stage: "end"
+          when: "next is answer; no code change required."
+        - stage: "implement"
+          when: "next is implement; build and verify the change."
+    implement:
+      description: "Implement the Markdown app change and run node --test."
+      worker: "task-worker"
+      outputs: |-
+        test_status: one of pass or fail.
+        summary: Files changed and test output.
+      prompt:
+        file: "stages/implement.md"
+      to:
+        - stage: "review"
+          when: "test_status is pass; review the change."
+    review:
+      description: "Review Markdown rendering correctness, escaping, and tests."
+      worker: "task-worker"
+      outputs: |-
+        verdict: one of accepted or revision_needed.
+      prompt:
+        file: "stages/review.md"
+      gates:
+        handoff:
+          when: "verdict is accepted; request human sign-off or PR merge."
+          prompt: "Approve and merge the Markdown Notes app pull request?"
+          outputs: "merged, closed without merge, or revision feedback."
+      to:
+        - stage: "implement"
+          when: "verdict is revision_needed or feedback requests changes."
+        - stage: "end"
+          when: "verdict is accepted and handoff completed."

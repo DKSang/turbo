@@ -1,0 +1,4 @@
+authMode: "signature"
+signatureScheme: "microsoft-teams"
+secretName: "TEAMS_OUTGOING_SECRET"
+enabled: true

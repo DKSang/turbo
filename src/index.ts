@@ -54,14 +54,31 @@ export {
 export {
   AgyAdapter,
   ClaudeCodeAdapter,
+  CodexAdapter,
+  CustomHarnessAdapter,
   DefaultHarnessRegistry,
   createHarnessRegistry,
   type AgyAdapterOptions,
   type ClaudeCodeAdapterOptions,
+  type CodexAdapterOptions,
+  type CustomHarnessAdapterOptions,
   type HarnessRegistryOptions,
 } from "./harnesses/index.js";
 
 export { FileRunStore, createRunStore } from "./store/index.js";
+
+export {
+  FactoryMcpServer,
+  createFactoryMcpServer,
+  type FactoryMcpServerDeps,
+  type JsonRpcErrorObject,
+  type JsonRpcId,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpToolCallResult,
+  type McpToolDefinition,
+  type McpToolTextContent,
+} from "./mcp/index.js";
 
 export {
   DefaultBlueprintEngine,
@@ -85,31 +102,61 @@ export {
 
 export {
   DefaultFactoryApiServer,
+  buildBlueprintGraph,
   createFactoryApiServer,
+  renderBlueprintDot,
+  renderBlueprintMermaid,
   type FactoryApiServerOptions,
 } from "./api/index.js";
 
 export {
   AzureDevOpsForgeAdapter,
   DefaultForgeRegistry,
+  DefaultMergeGateEvaluator,
   ForgeError,
   GitHubForgeAdapter,
   createForgeRegistry,
+  createMergeGateEvaluator,
+  matchesSensitiveGlob,
   type AzureDevOpsAuthMode,
   type AzureDevOpsForgeAdapterOptions,
   type CreateForgeRegistryOptions,
+  type DiffSummary,
   type FetchLike,
   type GitCommandResult,
   type GitCommandRunner,
   type GitHubForgeAdapterOptions,
+  type MergeGateEvaluatorOptions,
+  type ShellCommandRunner,
 } from "./forges/index.js";
 
 export {
+  AzureDevOpsIssueTrackerAdapter,
+  DefaultIssueTrackerRegistry,
+  DefaultNotificationDispatcher,
+  GitHubIssueTrackerAdapter,
+  IntegrationError,
+  JiraIssueTrackerAdapter,
+  LinearIssueTrackerAdapter,
+  createIssueTrackerRegistry,
+  createNotificationDispatcher,
+  type AzureDevOpsIssueTrackerAdapterOptions,
+  type CreateIssueTrackerRegistryOptions,
+  type GitHubIssueTrackerAdapterOptions,
+  type IntegrationFetchLike,
+  type JiraIssueTrackerAdapterOptions,
+  type LinearIssueTrackerAdapterOptions,
+  type NotificationDispatcherOptions,
+} from "./integrations/index.js";
+
+export {
+  DefaultBenchmarkCurator,
   DefaultBenchmarkRunner,
   DefaultScorerEngine,
   DefaultSelfImprovementLoop,
   applyBenchmarkConfiguration,
   computeDeterministicSampleBucket,
+  createBenchmarkCurator,
   createBenchmarkRunner,
   createScorerEngine,
   createSelfImprovementLoop,
@@ -118,6 +165,7 @@ export {
   isScorerEligible,
   parseScorerVerdict,
   shouldSampleScorer,
+  type DefaultBenchmarkCuratorOptions,
   type DefaultBenchmarkRunnerOptions,
   type DefaultScorerEngineOptions,
   type DefaultSelfImprovementLoopOptions,

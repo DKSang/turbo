@@ -1,0 +1,56 @@
+schemaVersion: "0.2.0"
+name: "engineering-factory"
+description: "Multi-stage software engineering factory built on warp/core with Microsoft Teams gate notifications and forge PR automation."
+codeForges:
+  - "github"
+repositories:
+  - owner: "acme"
+    name: "app"
+    codeForge: "github"
+secrets:
+  - "GITHUB_TOKEN"
+  - "GITHUB_WEBHOOK_SECRET"
+  - "TEAMS_WEBHOOK_URL"
+  - "TEAMS_OUTGOING_SECRET"
+integrations:
+  - type: "microsoft-teams"
+x-turbo-mergeGate:
+  enabled: true
+  sensitiveGlobs:
+    - "src/contracts/**"
+    - ".github/**"
+    - "infra/**"
+  maxChangedLines: 500
+  requirePassingChecks: true
+  requireBaseBranchHealthy: true
+  autoRebase: true
+  verifyCommand: "npm test"
+  mergeMethod: "squash"
+workerDefaults:
+  harness:
+    type: "claude-code"
+    model: "claude-opus-4-6"
+    reasoningLevel: "high"
+    auth:
+      source: "environment"
+  runner: "local-worktree"
+  secrets:
+    - "GITHUB_TOKEN"
+scorerDefaults:
+  model: "claude-sonnet-4-5"
+  runner: "local-worktree"
+blueprint:
+  extends: "warp/core@^1"
+  staffing:
+    foreman: "foreman"
+    research: "researcher"
+    triage: "task-worker"
+    spec: "task-worker"
+    implement: "task-worker"
+    security-check: "task-worker"
+    review: "task-worker"
+    work: "task-worker"
+  params:
+    implement:
+      verification_instructions:
+        text: "Run typecheck and unit tests before opening or updating the pull request."
