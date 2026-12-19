@@ -56,6 +56,7 @@ export interface ImportedSourceBundle {
 
 export interface ComponentResolver {
   readonly warpCoreRoot?: string;
+  readonly warpCoreSkills: readonly SkillEntry[];
   readonly imports: ReadonlyMap<string, ImportedSourceBundle>;
   readonly importedSkills: readonly SkillEntry[];
   resolveBlueprint(
@@ -780,6 +781,53 @@ export function createComponentResolver(params: {
   readonly diagnostics: Diagnostic[];
 }): ComponentResolver {
   const warpCoreRoot = findWarpCoreRoot(params.factoryRoot, params.options);
+  const warpCoreSkills: SkillEntry[] = [];
+  if (warpCoreRoot) {
+    const warpExportsPath = join(warpCoreRoot, "warp-factory-component-exports.yaml");
+    if (existsSync(warpExportsPath)) {
+      const exportsRead = readSafeRelativeFile(
+        warpCoreRoot,
+        "warp-factory-component-exports.yaml",
+        warpExportsPath,
+      );
+      if (!exportsRead.ok || exportsRead.content === undefined) {
+        params.diagnostics.push(...exportsRead.diagnostics);
+      } else {
+        const exportsYaml = parseYamlMapping(exportsRead.content, warpExportsPath);
+        if (!exportsYaml.ok || !exportsYaml.value) {
+          params.diagnostics.push(...exportsYaml.diagnostics);
+        } else {
+          const expDiags = params.schemaValidator.validate(
+            "component-exports",
+            exportsYaml.value,
+            {
+              filePath: warpExportsPath,
+              resourceKind: "component-exports",
+              resourceId: "warp/core",
+            },
+          );
+          if (expDiags.length > 0) {
+            params.diagnostics.push(...expDiags);
+          } else {
+            const exportsDoc = exportsYaml.value as unknown as RawComponentExportsDoc;
+            const coreSkillSelectors = exportsDoc.bundles?.["core"]?.skills ?? [];
+            if (coreSkillSelectors.length > 0) {
+              const allWarpSkills = collectSkillsFromDir(
+                join(warpCoreRoot, "skills"),
+                "",
+              );
+              for (const skill of allWarpSkills) {
+                if (coreSkillSelectors.some((pat) => matchSkillSelector(skill, pat))) {
+                  warpCoreSkills.push(skill);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   const imports = new Map<string, ImportedSourceBundle>();
   const importedSkills: SkillEntry[] = [];
   const warpWorkerConstraints = new Map<
@@ -1904,6 +1952,7 @@ export function createComponentResolver(params: {
 
   return {
     warpCoreRoot,
+    warpCoreSkills,
     imports,
     importedSkills,
     resolveBlueprint,

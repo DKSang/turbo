@@ -295,16 +295,40 @@ export function expandPromptTemplate(params: {
 
   const declaredParams = new Set<string>();
   const slotNames = new Set<string>();
+  const choiceNames = new Set<string>();
   for (const node of parsed.nodes) {
     declaredParams.add(node.name);
     if (node.kind === "slot") {
       slotNames.add(node.name);
+    } else {
+      choiceNames.add(node.name);
     }
   }
 
   const effectiveValues: Record<string, RawPromptParamValue> = {
     ...(params.values ?? {}),
   };
+
+  if (
+    effectiveValues["computer_use"] !== undefined &&
+    !choiceNames.has("computer_use") &&
+    choiceNames.has("visual_verification")
+  ) {
+    if (effectiveValues["visual_verification"] === undefined) {
+      effectiveValues["visual_verification"] = effectiveValues["computer_use"];
+    }
+    delete effectiveValues["computer_use"];
+  }
+  if (
+    effectiveValues["visual_verification"] !== undefined &&
+    !choiceNames.has("visual_verification") &&
+    choiceNames.has("computer_use")
+  ) {
+    if (effectiveValues["computer_use"] === undefined) {
+      effectiveValues["computer_use"] = effectiveValues["visual_verification"];
+    }
+    delete effectiveValues["visual_verification"];
+  }
 
   if (
     params.localBodyOverride !== undefined &&

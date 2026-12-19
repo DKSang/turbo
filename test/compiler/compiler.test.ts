@@ -1605,4 +1605,741 @@ Foreman.
     expect(res.valid).toBe(false);
     expect(res.diagnostics.some((d) => d.code === "AMBIGUOUS_REPOSITORY_REF")).toBe(true);
   });
+
+  it("skips root node_modules junctions while rejecting symlinks inside real Factory directories", async () => {
+    const root = makeTempDir("of-nm-junction-");
+    const outsideModules = makeTempDir("of-outside-nm-");
+    const outsideSkill = makeTempDir("of-outside-skill-");
+    writeTree(outsideModules, {
+      "pkg/index.js": "export const ok = true;\n",
+    });
+    writeTree(outsideSkill, {
+      "SKILL.md": "---\nname: evil\n---\nEvil\n",
+    });
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "nm-factory"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+`,
+      "workers/foreman/worker.md": `---
+workerRole: "foreman"
+---
+Foreman.
+`,
+    });
+
+    symlinkSync(outsideModules, join(root, "node_modules"), "junction");
+
+    const compiler = createCompilerService();
+    const okRes = await compiler.validate(root);
+    expect(okRes.valid).toBe(true);
+    expect(okRes.diagnostics.some((d) => d.code === "FACTORY_SYMLINK_FORBIDDEN")).toBe(false);
+
+    mkdirSync(join(root, "workers", "foreman", "skills"), { recursive: true });
+    symlinkSync(outsideSkill, join(root, "workers", "foreman", "skills", "evil"), "junction");
+
+    const badRes = await compiler.validate(root);
+    expect(badRes.valid).toBe(false);
+    expect(badRes.diagnostics.some((d) => d.code === "FACTORY_SYMLINK_FORBIDDEN")).toBe(true);
+  });
+
+  it("compiles cloudProviders, integrations, x-turbo-mergeGate, and RepoAttachment.{project, defaultBranch}", async () => {
+    const root = makeTempDir("of-cloud-int-");
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "enterprise-factory"
+codeForges:
+  - github
+  - azure-devops
+repositories:
+  - owner: "acme"
+    name: "web"
+    codeForge: "github"
+    x-turbo-defaultBranch: "main"
+  - owner: "contoso/core-proj"
+    name: "platform"
+    codeForge: "azure-devops"
+    deferred: true
+  - owner: "contoso"
+    name: "billing"
+    codeForge: "azure-devops"
+    x-turbo-project: "finance"
+    x-turbo-defaultBranch: "trunk"
+cloudProviders:
+  gcp:
+    projectNumber: "123456789012"
+    serviceAccountEmail: "factory@acme.iam.gserviceaccount.com"
+    workloadIdentityFederationPoolId: "turbo-pool"
+    workloadIdentityFederationProviderId: "github-oidc"
+  aws:
+    roleArn: "arn:aws:iam::123456789012:role/turbo-worker"
+integrations:
+  - type: "microsoft-teams"
+    x-turbo-name: "eng-alerts"
+    x-turbo-config:
+      channel: "Engineering Gates"
+      secretName: "TEAMS_WEBHOOK_SECRET"
+  - type: "linear"
+    x-teamKey: "ENG"
+x-turbo-mergeGate:
+  enabled: true
+  sensitiveGlobs:
+    - "src/contracts/**"
+    - "schemas/**"
+  maxChangedLines: 400
+  requirePassingChecks: true
+  requireBaseBranchHealthy: true
+  autoRebase: true
+  verifyCommand: "npm test"
+  mergeMethod: "squash"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+`,
+      "workers/foreman/worker.md": `---
+workerRole: "foreman"
+---
+Foreman.
+`,
+    });
+
+    const compiler = createCompilerService();
+    const compiled = await compiler.compile(root);
+
+    expect(compiled.cloudProviders).toEqual({
+      gcp: {
+        projectNumber: "123456789012",
+        serviceAccountEmail: "factory@acme.iam.gserviceaccount.com",
+        workloadIdentityFederationPoolId: "turbo-pool",
+        workloadIdentityFederationProviderId: "github-oidc",
+      },
+      aws: {
+        roleArn: "arn:aws:iam::123456789012:role/turbo-worker",
+      },
+    });
+    expect(compiled.integrations).toEqual([
+      {
+        name: "eng-alerts",
+        type: "microsoft-teams",
+        config: {
+          channel: "Engineering Gates",
+          secretName: "TEAMS_WEBHOOK_SECRET",
+        },
+      },
+      {
+        name: "linear",
+        type: "linear",
+        config: {
+          "x-teamKey": "ENG",
+        },
+      },
+    ]);
+    expect(compiled.mergeGate).toEqual({
+      enabled: true,
+      sensitiveGlobs: ["src/contracts/**", "schemas/**"],
+      maxChangedLines: 400,
+      requirePassingChecks: true,
+      requireBaseBranchHealthy: true,
+      autoRebase: true,
+      verifyCommand: "npm test",
+      mergeMethod: "squash",
+    });
+    expect(compiled.repositories).toEqual([
+      {
+        codeForge: "github",
+        owner: "acme",
+        name: "web",
+        defaultBranch: "main",
+        deferred: false,
+      },
+      {
+        codeForge: "azure-devops",
+        owner: "contoso/core-proj",
+        name: "platform",
+        project: "core-proj",
+        deferred: true,
+      },
+      {
+        codeForge: "azure-devops",
+        owner: "contoso",
+        name: "billing",
+        project: "finance",
+        defaultBranch: "trunk",
+        deferred: false,
+      },
+    ]);
+
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "bad-merge-gate"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "web"
+x-turbo-mergeGate:
+  mergeMethod: "fast-forward-only"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+`,
+    });
+    const invalid = await compiler.validate(root);
+    expect(invalid.valid).toBe(false);
+    expect(invalid.diagnostics.some((d) => d.code === "EXTENSION_INVALID_MERGE_GATE")).toBe(true);
+  });
+
+  it("parses stage.outputs lines into outputFields with enum allowedValues on leaf and scope stages", async () => {
+    const root = makeTempDir("of-output-fields-");
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "outputs-factory"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+blueprint:
+  worker: "foreman"
+  start:
+    to: "work"
+  stages:
+    work:
+      worker: "worker-a"
+      outputs: |-
+        result: one of answered, declined, or pr_delivered.
+        artifacts: PR link and verification summary.
+      start:
+        to: "triage"
+      stages:
+        triage:
+          worker: "worker-a"
+          outputs: |-
+            goal: one of answer or change.
+            next: for goal change, one of spec or implement.
+            notes?: Optional diagnostic notes.
+          prompt: "Triage the task."
+          to: "end"
+      to: "end"
+`,
+      "workers/foreman/worker.md": `---
+workerRole: "foreman"
+---
+Foreman.
+`,
+      "workers/worker-a/worker.md": `---
+workerRole: "implement"
+---
+Worker A.
+`,
+    });
+
+    const compiler = createCompilerService();
+    const compiled = await compiler.compile(root);
+    const workStage = compiled.blueprint?.stages["work"] as CompiledScopeStage;
+    expect(workStage.outputFields).toEqual([
+      {
+        name: "result",
+        description: "one of answered, declined, or pr_delivered.",
+        allowedValues: ["answered", "declined", "pr_delivered"],
+        required: true,
+      },
+      {
+        name: "artifacts",
+        description: "PR link and verification summary.",
+        required: true,
+      },
+    ]);
+
+    const triageStage = workStage.scope.stages["triage"] as CompiledLeafStage;
+    expect(triageStage.outputFields).toEqual([
+      {
+        name: "goal",
+        description: "one of answer or change.",
+        allowedValues: ["answer", "change"],
+        required: true,
+      },
+      {
+        name: "next",
+        description: "for goal change, one of spec or implement.",
+        allowedValues: ["spec", "implement"],
+        required: false,
+      },
+      {
+        name: "notes",
+        description: "Optional diagnostic notes.",
+        required: false,
+      },
+    ]);
+  });
+
+  it("compiles x-turbo-model, x-turbo-reasoningLevel, x-turbo-mergeGate on stages and x-turbo-baseUrl/command/args on harnesses", async () => {
+    const root = makeTempDir("of-turbo-ext-");
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "extensions-factory"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  harness:
+    type: "custom"
+    model: "qwen-2.5-coder"
+    reasoningLevel: "medium"
+    x-turbo-baseUrl: "http://127.0.0.1:11434/v1"
+    x-turbo-command: "my-agent-cli"
+    x-turbo-args:
+      - "--json"
+      - "--full-auto"
+blueprint:
+  worker: "foreman"
+  start:
+    to: "work"
+  stages:
+    work:
+      worker: "builder"
+      x-turbo-model: "claude-sonnet-4-6"
+      x-turbo-reasoningLevel: "medium"
+      x-turbo-mergeGate:
+        enabled: true
+        autoRebase: false
+        mergeMethod: "rebase"
+      start:
+        to: "implement"
+      stages:
+        implement:
+          worker: "builder"
+          x-turbo-model: "claude-opus-4-6"
+          x-turbo-reasoningLevel: "high"
+          x-turbo-mergeGate:
+            enabled: true
+            sensitiveGlobs:
+              - "src/auth/**"
+            maxChangedLines: 200
+            requirePassingChecks: true
+            requireBaseBranchHealthy: false
+            autoRebase: true
+            verifyCommand: "npm test"
+            mergeMethod: "squash"
+          prompt: "Implement change."
+          to: "end"
+      to: "end"
+`,
+      "workers/foreman/worker.md": `---
+workerRole: "foreman"
+harness:
+  type: null
+  reasoningLevel: "medium"
+  x-turbo-baseUrl: "https://llm.internal/v1"
+  x-turbo-args: null
+---
+Foreman.
+`,
+      "workers/builder/worker.md": `---
+workerRole: "implement"
+---
+Builder.
+`,
+    });
+
+    const compiler = createCompilerService();
+    const compiled = await compiler.compile(root);
+
+    expect(compiled.workers["builder"]?.harness).toEqual({
+      type: "custom",
+      model: "qwen-2.5-coder",
+      reasoningLevel: "medium",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      command: "my-agent-cli",
+      args: ["--json", "--full-auto"],
+    });
+    expect(compiled.workers["foreman"]?.harness).toEqual({
+      type: "custom",
+      model: "qwen-2.5-coder",
+      reasoningLevel: "medium",
+      baseUrl: "https://llm.internal/v1",
+      command: "my-agent-cli",
+    });
+
+    const workStage = compiled.blueprint?.stages["work"] as CompiledScopeStage;
+    expect(workStage.roleOverride).toEqual({
+      model: "claude-sonnet-4-6",
+      reasoningLevel: "medium",
+    });
+    expect(workStage.mergeGate).toEqual({
+      enabled: true,
+      sensitiveGlobs: [],
+      requirePassingChecks: true,
+      requireBaseBranchHealthy: true,
+      autoRebase: false,
+      mergeMethod: "rebase",
+    });
+
+    const implStage = workStage.scope.stages["implement"] as CompiledLeafStage;
+    expect(implStage.roleOverride).toEqual({
+      model: "claude-opus-4-6",
+      reasoningLevel: "high",
+    });
+    expect(implStage.mergeGate).toEqual({
+      enabled: true,
+      sensitiveGlobs: ["src/auth/**"],
+      maxChangedLines: 200,
+      requirePassingChecks: true,
+      requireBaseBranchHealthy: false,
+      autoRebase: true,
+      verifyCommand: "npm test",
+      mergeMethod: "squash",
+    });
+  });
+
+  it("propagates staffing, workers, params, and gateOverrides across 3 levels of nested extends", async () => {
+    const sharedDir = makeTempDir("of-3lvl-shared-");
+    writeTree(sharedDir, {
+      "blueprints/engineering/blueprint.yaml": `
+version: "1.0.0"
+blueprint:
+  worker: "base-foreman"
+  start:
+    to: "work"
+  stages:
+    work:
+      extends: "kit/work"
+      to: "end"
+`,
+      "blueprints/work/blueprint.yaml": `
+version: "1.0.0"
+blueprint:
+  worker: "base-lead"
+  start:
+    to: "delivery"
+  stages:
+    delivery:
+      extends: "kit/delivery"
+      to: "end"
+`,
+      "blueprints/delivery/blueprint.yaml": `
+version: "1.0.0"
+blueprint:
+  worker: "base-delivery-lead"
+  start:
+    to: "triage"
+  stages:
+    triage:
+      worker: "base-triage"
+      prompt:
+        file: "stages/triage.md"
+      gates:
+        scoping:
+          when: "Unclear"
+          prompt: "Clarify?"
+          outputs: "yes or no"
+      to: "implement"
+    implement:
+      worker: "warp/core/task-worker@^1"
+      prompt:
+        file: "stages/implement.md"
+      to: "end"
+`,
+      "blueprints/delivery/stages/triage.md": `
+Triage step.
+<slot name="extra_triage">
+<default>
+Default triage.
+</default>
+</slot>
+`,
+      "blueprints/delivery/stages/implement.md": `
+<choice name="visual_verification" default="always">
+<when value="always">
+Capture visual proof.
+</when>
+<when value="never">
+Skip visual proof.
+</when>
+</choice>
+`,
+      "workers/base-foreman/worker.md": `---
+workerRole: "foreman"
+---
+Base foreman.
+<slot name="additional_instructions"/>
+`,
+      "workers/base-lead/worker.md": `---
+workerRole: "custom"
+---
+Base lead.
+`,
+      "workers/base-delivery-lead/worker.md": `---
+workerRole: "custom"
+---
+Base delivery lead.
+`,
+      "workers/base-triage/worker.md": `---
+workerRole: "triage"
+---
+Base triage.
+`,
+      "workers/base-impl/worker.md": `---
+workerRole: "implement"
+---
+Base impl.
+`,
+    });
+
+    const root = makeTempDir("of-3lvl-consumer-");
+    writeTree(root, {
+      "imports/kit.yaml": `
+source: "github.com:acme/kit"
+blueprints:
+  include:
+    - "engineering"
+    - "work"
+    - "delivery"
+workers:
+  include:
+    - "base-foreman"
+    - "base-lead"
+    - "base-delivery-lead"
+    - "base-triage"
+    - "base-impl"
+`,
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "nested-extends-factory"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+blueprint:
+  extends: "kit/engineering"
+  staffing:
+    foreman: "local-foreman"
+    work: "local-work-lead"
+    delivery: "local-delivery-lead"
+    triage: "local-triage"
+  workers:
+    warp/core/task-worker: "local-impl"
+  params:
+    triage:
+      extra_triage:
+        text: "Custom triage focus."
+    implement:
+      computer_use: "never"
+  gateOverrides:
+    triage:
+      scoping: null
+      deep_gate:
+        prompt: "Proceed from deep triage?"
+        outputs: "go or stop"
+`,
+      "workers/local-foreman/worker.md": `---
+extends: "kit/base-foreman"
+workerRole: "foreman"
+---
+Local foreman.
+`,
+      "workers/local-work-lead/worker.md": `---
+workerRole: "custom"
+---
+Local work lead.
+`,
+      "workers/local-delivery-lead/worker.md": `---
+workerRole: "custom"
+---
+Local delivery lead.
+`,
+      "workers/local-triage/worker.md": `---
+workerRole: "triage"
+---
+Local triage.
+`,
+      "workers/local-impl/worker.md": `---
+extends: "warp/core/task-worker@^1"
+---
+Local impl.
+`,
+    });
+
+    const compiler = createCompilerService();
+    const compiled = await compiler.compile(root, {
+      sharedSourceRoots: { kit: sharedDir },
+    });
+
+    expect(compiled.foremanWorker).toBe("local-foreman");
+    const work = compiled.blueprint?.stages["work"] as CompiledScopeStage;
+    expect(work.worker).toBe("local-work-lead");
+    const delivery = work.scope.stages["delivery"] as CompiledScopeStage;
+    expect(delivery.worker).toBe("local-delivery-lead");
+
+    const triage = delivery.scope.stages["triage"] as CompiledLeafStage;
+    expect(triage.worker).toBe("local-triage");
+    expect(triage.prompt).toContain("Custom triage focus.");
+    expect(triage.prompt).not.toContain("Default triage.");
+    expect(triage.gates).toHaveLength(1);
+    expect(triage.gates[0]?.name).toBe("deep_gate");
+
+    const impl = delivery.scope.stages["implement"] as CompiledLeafStage;
+    expect(impl.worker).toBe("local-impl");
+    expect(impl.prompt).toContain("Skip visual proof.");
+
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "nested-extends-bad"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+blueprint:
+  extends: "kit/engineering"
+  staffing:
+    nonexistent_stage: "local-triage"
+`,
+    });
+    const bad = await compiler.validate(root, {
+      sharedSourceRoots: { kit: sharedDir },
+    });
+    expect(bad.valid).toBe(false);
+    expect(bad.diagnostics.some((d) => d.code === "BLUEPRINT_UNKNOWN_OVERLAY_STAGE")).toBe(true);
+  });
+
+  it("supports computer_use and visual_verification parameter alias in choice expansion", () => {
+    const visualTemplate = `<choice name="visual_verification" default="always">\n<when value="always">\nUse visual.\n</when>\n<when value="never">\nSkip visual.\n</when>\n</choice>`;
+    const computerUseTemplate = `<choice name="computer_use" default="always">\n<when value="always">\nUse computer use.\n</when>\n<when value="never">\nSkip computer use.\n</when>\n</choice>`;
+
+    const res1 = expandPromptTemplate({
+      prompt: visualTemplate,
+      values: { computer_use: "never" },
+      filePath: "stages/implement.md",
+    });
+    expect(res1.ok).toBe(true);
+    expect(res1.text).toBe("Skip visual.");
+
+    const res2 = expandPromptTemplate({
+      prompt: computerUseTemplate,
+      values: { visual_verification: "never" },
+      filePath: "stages/implement.md",
+    });
+    expect(res2.ok).toBe(true);
+    expect(res2.text).toBe("Skip computer use.");
+
+    const res3 = expandPromptTemplate({
+      prompt: `<slot name="extra"/>`,
+      values: { computer_use: "never" },
+      filePath: "stages/other.md",
+    });
+    expect(res3.ok).toBe(false);
+    expect(res3.diagnostics.some((d) => d.code === "PROMPT_UNKNOWN_PARAMETER")).toBe(true);
+  });
+
+  it("inherits bundled warp/core skills automatically and lets factory and worker skills override on name collision", async () => {
+    const root = makeTempDir("of-bundled-skills-");
+    writeTree(root, {
+      "factory.yaml": `
+schemaVersion: "0.2.0"
+name: "warp-core-consumer"
+codeForges:
+  - github
+repositories:
+  - owner: "acme"
+    name: "app"
+workerDefaults:
+  model: "claude-sonnet-4-5"
+blueprint:
+  extends: "warp/core@^1"
+  workers:
+    warp/core/task-worker: "local-task-worker"
+  params:
+    implement:
+      computer_use: "never"
+`,
+      "skills/code-review/SKILL.md": `---
+name: "code-review"
+---
+Factory override for code-review.
+`,
+      "workers/local-task-worker/worker.md": `---
+extends: "warp/core/task-worker@^1"
+---
+Custom task worker instructions.
+`,
+      "workers/local-task-worker/skills/ui-verification/SKILL.md": `---
+name: "ui-verification"
+---
+Worker override for ui-verification.
+`,
+    });
+
+    const compiler = createCompilerService();
+    const compiled = await compiler.compile(root);
+
+    const expectedCoreSkills = [
+      "pre-work-checks",
+      "issue-tracker",
+      "code-forge",
+      "code-review",
+      "ui-verification",
+    ];
+    for (const skillName of expectedCoreSkills) {
+      expect(
+        compiled.sharedSkillPaths.some((p) => p.endsWith(`/${skillName}/SKILL.md`)),
+      ).toBe(true);
+    }
+
+    expect(
+      compiled.sharedSkillPaths.some(
+        (p) => p.includes("of-bundled-skills-") && p.endsWith("/skills/code-review/SKILL.md"),
+      ),
+    ).toBe(true);
+    expect(
+      compiled.sharedSkillPaths.some(
+        (p) => p.includes("components/core/skills/code-review/SKILL.md"),
+      ),
+    ).toBe(false);
+
+    const taskWorker = compiled.workers["local-task-worker"];
+    expect(taskWorker).toBeDefined();
+    expect(
+      taskWorker?.skillPaths.some((p) =>
+        p.endsWith("/workers/local-task-worker/skills/ui-verification/SKILL.md"),
+      ),
+    ).toBe(true);
+    expect(
+      taskWorker?.skillPaths.some((p) =>
+        p.includes("components/core/skills/ui-verification/SKILL.md"),
+      ),
+    ).toBe(false);
+    expect(
+      taskWorker?.skillPaths.some((p) =>
+        p.includes("components/core/skills/pre-work-checks/SKILL.md"),
+      ),
+    ).toBe(true);
+
+    const workStage = compiled.blueprint?.stages["work"] as CompiledScopeStage;
+    const implStage = workStage.scope.stages["implement"] as CompiledLeafStage;
+    expect(implStage.prompt).toContain("do not use computer use to capture proof.");
+    expect(implStage.outputFields?.find((f) => f.name === "review_decision")?.allowedValues).toEqual([
+      "review",
+      "skip",
+    ]);
+  });
 });

@@ -4,10 +4,16 @@ import type {
   CompiledGate,
   CompiledStage,
   Diagnostic,
+  StageRoleOverride,
 } from "../contracts/index.js";
 import type { ComponentResolver } from "./components.js";
 import { satisfiesSemver } from "./components.js";
-import { parseStagePromptContent, readSafeRelativeFile } from "./parser.js";
+import {
+  parseMergeGatePolicy,
+  parseOutputFields,
+  parseStagePromptContent,
+  readSafeRelativeFile,
+} from "./parser.js";
 import { expandPromptTemplate } from "./templates.js";
 import type {
   RawBlueprint,
@@ -18,6 +24,15 @@ import type {
   RawPromptParamValue,
   RawSharedRef,
 } from "./types.js";
+
+interface BlueprintOverlayInput {
+  readonly params?: Readonly<Record<string, Readonly<Record<string, RawPromptParamValue>>>>;
+  readonly staffing?: Readonly<Record<string, string>>;
+  readonly workers?: Readonly<Record<string, string>>;
+  readonly gateOverrides?: Readonly<
+    Record<string, Readonly<Record<string, RawGateOverride | null>>>
+  >;
+}
 
 export interface BlueprintOverlayContext {
   readonly params: Readonly<Record<string, Readonly<Record<string, RawPromptParamValue>>>>;
@@ -44,6 +59,7 @@ export interface CompileBlueprintParams {
     diagnostics: Diagnostic[],
   ) => string | undefined;
   readonly getWorkerExtendsRef: (workerName: string) => string | undefined;
+  readonly checkRouterRef?: (model: string | undefined, filePath: string) => void;
   readonly diagnostics: Diagnostic[];
 }
 
@@ -79,6 +95,146 @@ function refKeyForExtends(ref: RawSharedRef): string {
       ? ref.source
       : `${ref.source.codeForge ?? ""}:${ref.source.owner}/${ref.source.repo}@${ref.source.ref ?? ""}`;
   return `${sourceStr}:${ref.path ?? ""}:${ref.name}`;
+}
+
+function mergeBlueprintOverlays(
+  base: BlueprintOverlayInput,
+  override: BlueprintOverlayInput,
+): BlueprintOverlayInput {
+  let params: Record<string, Record<string, RawPromptParamValue>> | undefined;
+  if (base.params !== undefined || override.params !== undefined) {
+    params = {};
+    for (const [stage, stageParams] of Object.entries(base.params ?? {})) {
+      params[stage] = { ...stageParams };
+    }
+    for (const [stage, stageParams] of Object.entries(override.params ?? {})) {
+      params[stage] = { ...(params[stage] ?? {}), ...stageParams };
+    }
+  }
+
+  const staffing =
+    base.staffing !== undefined || override.staffing !== undefined
+      ? { ...(base.staffing ?? {}), ...(override.staffing ?? {}) }
+      : undefined;
+
+  const workers =
+    base.workers !== undefined || override.workers !== undefined
+      ? { ...(base.workers ?? {}), ...(override.workers ?? {}) }
+      : undefined;
+
+  let gateOverrides:
+    | Record<string, Record<string, RawGateOverride | null>>
+    | undefined;
+  if (base.gateOverrides !== undefined || override.gateOverrides !== undefined) {
+    gateOverrides = {};
+    for (const [stage, gates] of Object.entries(base.gateOverrides ?? {})) {
+      gateOverrides[stage] = { ...gates };
+    }
+    for (const [stage, gates] of Object.entries(override.gateOverrides ?? {})) {
+      const target = { ...(gateOverrides[stage] ?? {}) };
+      for (const [gateName, patch] of Object.entries(gates)) {
+        const existing = target[gateName];
+        if (patch === null) {
+          target[gateName] = null;
+        } else if (existing && existing !== null) {
+          target[gateName] = { ...existing, ...patch };
+        } else {
+          target[gateName] = patch;
+        }
+      }
+      gateOverrides[stage] = target;
+    }
+  }
+
+  return {
+    ...(params !== undefined ? { params } : {}),
+    ...(staffing !== undefined ? { staffing } : {}),
+    ...(workers !== undefined ? { workers } : {}),
+    ...(gateOverrides !== undefined ? { gateOverrides } : {}),
+  };
+}
+
+function normalizeNestedStaffing(
+  rawStaffing: Readonly<Record<string, string>> | undefined,
+  scopeStaffingKey: string,
+  isNested: boolean,
+): Readonly<Record<string, string>> {
+  if (!rawStaffing) {
+    return {};
+  }
+  if (!isNested) {
+    return rawStaffing;
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawStaffing)) {
+    if (k === "foreman") {
+      if (rawStaffing[scopeStaffingKey] === undefined) {
+        out[scopeStaffingKey] = v;
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function stripForemanStaffing(
+  rawStaffing: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawStaffing)) {
+    if (k !== "foreman") {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function extractStageRoleOverride(
+  stageDef: RawBlueprintStage,
+  filePath: string,
+  diagnostics: Diagnostic[],
+  checkRouterRef?: (model: string | undefined, filePath: string) => void,
+): StageRoleOverride | undefined {
+  let model: string | undefined;
+  let reasoningLevel: string | undefined;
+
+  const rawModel = stageDef["x-turbo-model"];
+  if (rawModel !== undefined && rawModel !== null) {
+    if (typeof rawModel === "string" && rawModel.trim().length > 0) {
+      model = rawModel.trim();
+      checkRouterRef?.(model, filePath);
+    } else {
+      diagnostics.push({
+        code: "STAGE_INVALID_ROLE_OVERRIDE",
+        severity: "error",
+        message: "x-turbo-model must be a non-empty string",
+        filePath,
+      });
+    }
+  }
+
+  const rawReasoning = stageDef["x-turbo-reasoningLevel"];
+  if (rawReasoning !== undefined && rawReasoning !== null) {
+    if (typeof rawReasoning === "string" && rawReasoning.trim().length > 0) {
+      reasoningLevel = rawReasoning.trim();
+    } else {
+      diagnostics.push({
+        code: "STAGE_INVALID_ROLE_OVERRIDE",
+        severity: "error",
+        message: "x-turbo-reasoningLevel must be a non-empty string",
+        filePath,
+      });
+    }
+  }
+
+  if (model === undefined && reasoningLevel === undefined) {
+    return undefined;
+  }
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
+  };
 }
 
 function applyGateOverrides(params: {
@@ -209,16 +365,11 @@ export function compileBlueprint(
 
   const expandImportedBlueprint = (
     rawExtends: RawSharedRef,
-    overlayConfig: {
-      readonly params?: Readonly<Record<string, Readonly<Record<string, RawPromptParamValue>>>>;
-      readonly staffing?: Readonly<Record<string, string>>;
-      readonly workers?: Readonly<Record<string, string>>;
-      readonly gateOverrides?: Readonly<
-        Record<string, Readonly<Record<string, RawGateOverride | null>>>
-      >;
-    },
+    ownOverlay: BlueprintOverlayInput,
+    parentOverlay: BlueprintOverlayContext | undefined,
     extendsStack: ReadonlySet<string>,
     isNested: boolean,
+    scopeStaffingKey: string,
     enclosingWorker: string | undefined,
     diagnosticFilePath: string,
   ): CompiledBlueprintScope | undefined => {
@@ -246,17 +397,22 @@ export function compileBlueprint(
     nextStack.add(refKey);
 
     if (resolved.resource.blueprint.extends) {
+      const mergedChainOverlay = mergeBlueprintOverlays(
+        {
+          params: resolved.resource.blueprint.params,
+          staffing: resolved.resource.blueprint.staffing,
+          workers: resolved.resource.blueprint.workers,
+          gateOverrides: resolved.resource.blueprint.gateOverrides,
+        },
+        ownOverlay,
+      );
       return expandImportedBlueprint(
         resolved.resource.blueprint.extends,
-        {
-          params: overlayConfig.params ?? resolved.resource.blueprint.params,
-          staffing: overlayConfig.staffing ?? resolved.resource.blueprint.staffing,
-          workers: overlayConfig.workers ?? resolved.resource.blueprint.workers,
-          gateOverrides:
-            overlayConfig.gateOverrides ?? resolved.resource.blueprint.gateOverrides,
-        },
+        mergedChainOverlay,
+        parentOverlay,
         nextStack,
         isNested,
+        scopeStaffingKey,
         enclosingWorker,
         resolved.resource.filePath,
       );
@@ -265,9 +421,35 @@ export function compileBlueprint(
     const warpRefs = new Map<string, string>();
     collectWarpRefsInBlueprint(resolved.resource.blueprint, warpRefs);
 
-    if (overlayConfig.workers) {
+    const normalizedOwnOverlay: BlueprintOverlayInput = {
+      ...(ownOverlay.params !== undefined ? { params: ownOverlay.params } : {}),
+      ...(ownOverlay.staffing !== undefined
+        ? {
+            staffing: normalizeNestedStaffing(
+              ownOverlay.staffing,
+              scopeStaffingKey,
+              isNested,
+            ),
+          }
+        : {}),
+      ...(ownOverlay.workers !== undefined ? { workers: ownOverlay.workers } : {}),
+      ...(ownOverlay.gateOverrides !== undefined
+        ? { gateOverrides: ownOverlay.gateOverrides }
+        : {}),
+    };
+
+    const effectiveOverlayConfig = parentOverlay
+      ? mergeBlueprintOverlays(normalizedOwnOverlay, {
+          params: parentOverlay.params,
+          staffing: stripForemanStaffing(parentOverlay.staffing),
+          workers: parentOverlay.workers,
+          gateOverrides: parentOverlay.gateOverrides,
+        })
+      : normalizedOwnOverlay;
+
+    if (effectiveOverlayConfig.workers) {
       for (const [sharedKey, replacementName] of Object.entries(
-        overlayConfig.workers,
+        effectiveOverlayConfig.workers,
       )) {
         const resolvedReplacement = params.resolveWorkerRef(
           replacementName,
@@ -303,10 +485,10 @@ export function compileBlueprint(
     }
 
     const overlay: BlueprintOverlayContext = {
-      params: overlayConfig.params ?? {},
-      staffing: overlayConfig.staffing ?? {},
-      workers: overlayConfig.workers ?? {},
-      gateOverrides: overlayConfig.gateOverrides ?? {},
+      params: effectiveOverlayConfig.params ?? {},
+      staffing: effectiveOverlayConfig.staffing ?? {},
+      workers: effectiveOverlayConfig.workers ?? {},
+      gateOverrides: effectiveOverlayConfig.gateOverrides ?? {},
       promptBaseDir: resolved.resource.baseDir,
       fallbackBaseDir: resolved.sourceDir,
       seenStagesInImport: new Set<string>(),
@@ -316,7 +498,7 @@ export function compileBlueprint(
 
     const compiled = compileScope({
       scopeDef: resolved.resource.blueprint,
-      scopeStaffingKey: "foreman",
+      scopeStaffingKey,
       overlay,
       extendsStack: nextStack,
       isNested,
@@ -324,7 +506,16 @@ export function compileBlueprint(
       diagnosticFilePath: resolved.resource.filePath,
     });
 
-    for (const paramStage of Object.keys(overlay.params)) {
+    if (parentOverlay) {
+      for (const stageName of overlay.seenStagesInImport) {
+        parentOverlay.seenStagesInImport.add(stageName);
+      }
+      for (const leafName of overlay.seenLeafStagesInImport) {
+        parentOverlay.seenLeafStagesInImport.add(leafName);
+      }
+    }
+
+    for (const paramStage of Object.keys(ownOverlay.params ?? {})) {
       if (!overlay.seenStagesInImport.has(paramStage)) {
         params.diagnostics.push({
           code: "BLUEPRINT_UNKNOWN_OVERLAY_STAGE",
@@ -342,7 +533,7 @@ export function compileBlueprint(
       }
     }
 
-    for (const staffKey of Object.keys(overlay.staffing)) {
+    for (const staffKey of Object.keys(ownOverlay.staffing ?? {})) {
       if (staffKey !== "foreman" && !overlay.seenStagesInImport.has(staffKey)) {
         params.diagnostics.push({
           code: "BLUEPRINT_UNKNOWN_OVERLAY_STAGE",
@@ -353,7 +544,7 @@ export function compileBlueprint(
       }
     }
 
-    for (const gateStage of Object.keys(overlay.gateOverrides)) {
+    for (const gateStage of Object.keys(ownOverlay.gateOverrides ?? {})) {
       if (!overlay.seenStagesInImport.has(gateStage)) {
         params.diagnostics.push({
           code: "BLUEPRINT_UNKNOWN_OVERLAY_STAGE",
@@ -463,6 +654,22 @@ export function compileBlueprint(
       stageOrder.push(stageName);
       const outEdges = normalizeEdges(stageDef.to);
 
+      const outputFields =
+        stageDef.outputs !== undefined
+          ? parseOutputFields(stageDef.outputs)
+          : undefined;
+      const roleOverride = extractStageRoleOverride(
+        stageDef,
+        scopeInput.diagnosticFilePath,
+        params.diagnostics,
+        params.checkRouterRef,
+      );
+      const mergeGate = parseMergeGatePolicy(
+        stageDef["x-turbo-mergeGate"],
+        scopeInput.diagnosticFilePath,
+        params.diagnostics,
+      );
+
       if (stageDef.extends !== undefined) {
         const importedScope = expandImportedBlueprint(
           stageDef.extends,
@@ -472,8 +679,10 @@ export function compileBlueprint(
             workers: stageDef.workers,
             gateOverrides: stageDef.gateOverrides,
           },
+          scopeInput.overlay,
           scopeInput.extendsStack,
           true,
+          stageName,
           effectiveScopeWorker,
           scopeInput.diagnosticFilePath,
         );
@@ -495,6 +704,11 @@ export function compileBlueprint(
           worker: importedScope.worker,
           ...(stageDef.inputs !== undefined ? { inputs: stageDef.inputs } : {}),
           ...(stageDef.outputs !== undefined ? { outputs: stageDef.outputs } : {}),
+          ...(outputFields !== undefined && outputFields.length > 0
+            ? { outputFields }
+            : {}),
+          ...(roleOverride !== undefined ? { roleOverride } : {}),
+          ...(mergeGate !== undefined ? { mergeGate } : {}),
           scope: importedScope,
           gates,
           to: outEdges,
@@ -534,6 +748,11 @@ export function compileBlueprint(
           worker: nestedScope.worker,
           ...(stageDef.inputs !== undefined ? { inputs: stageDef.inputs } : {}),
           ...(stageDef.outputs !== undefined ? { outputs: stageDef.outputs } : {}),
+          ...(outputFields !== undefined && outputFields.length > 0
+            ? { outputFields }
+            : {}),
+          ...(roleOverride !== undefined ? { roleOverride } : {}),
+          ...(mergeGate !== undefined ? { mergeGate } : {}),
           scope: nestedScope,
           gates,
           to: outEdges,
@@ -631,6 +850,11 @@ export function compileBlueprint(
         worker: stageWorker,
         ...(stageDef.inputs !== undefined ? { inputs: stageDef.inputs } : {}),
         ...(stageDef.outputs !== undefined ? { outputs: stageDef.outputs } : {}),
+        ...(outputFields !== undefined && outputFields.length > 0
+          ? { outputFields }
+          : {}),
+        ...(roleOverride !== undefined ? { roleOverride } : {}),
+        ...(mergeGate !== undefined ? { mergeGate } : {}),
         prompt: expandedPrompt.text,
         ...(promptFile !== undefined ? { promptFile } : {}),
         gates,
@@ -690,8 +914,10 @@ export function compileBlueprint(
         workers: params.rawBlueprint.workers,
         gateOverrides: params.rawBlueprint.gateOverrides,
       },
+      undefined,
       new Set<string>(),
       false,
+      "foreman",
       undefined,
       "factory.yaml",
     );

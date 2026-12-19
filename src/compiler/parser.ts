@@ -1,7 +1,11 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseDocument } from "yaml";
-import type { Diagnostic } from "../contracts/index.js";
+import type {
+  CompiledOutputField,
+  Diagnostic,
+  MergeGatePolicy,
+} from "../contracts/index.js";
 
 export interface ParseYamlResult {
   readonly ok: boolean;
@@ -214,7 +218,7 @@ export function scanTreeRejectingSymlinks(
   const diagnostics: Diagnostic[] = [];
   const files: string[] = [];
   const directories: string[] = [];
-  const skipDirs = options?.skipDirs ?? new Set([".git", ".factory-state"]);
+  const skipDirs = options?.skipDirs ?? new Set([".git", ".factory-state", "node_modules"]);
 
   let rootStat;
   try {
@@ -270,6 +274,9 @@ export function scanTreeRejectingSymlinks(
       const entryRel = currentRel ? `${currentRel}/${entryName}` : entryName;
       const entryAbs = join(currentAbs, entryName);
       if (skipDirs.has(entryName) && currentRel === "") {
+        if (entryName === "node_modules") {
+          continue;
+        }
         let skippedStat;
         try {
           skippedStat = lstatSync(entryAbs);
@@ -471,4 +478,242 @@ export function readSafeRelativeFile(
       ],
     };
   }
+}
+
+function extractEnumAllowedValues(description: string): readonly string[] | undefined {
+  const match = /\bone of\s+([^.;(\n]+)/i.exec(description);
+  if (!match || !match[1]) {
+    return undefined;
+  }
+  const rawList = match[1].trim();
+  if (rawList.length === 0) {
+    return undefined;
+  }
+  const tokens = rawList
+    .split(/\s*,\s*(?:or\s+)?|\s+or\s+/i)
+    .map((part) => part.trim().replace(/^[`'"]+|[`'"]+$/g, ""))
+    .filter((part) => part.length > 0);
+  if (tokens.length < 2) {
+    return undefined;
+  }
+  if (!tokens.every((token) => /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(token))) {
+    return undefined;
+  }
+  return Array.from(new Set(tokens));
+}
+
+function isOptionalOutputField(hasOptionalMarker: boolean, description: string): boolean {
+  if (hasOptionalMarker) {
+    return true;
+  }
+  return /\(optional\)|^optional\b|\bif applicable\b|^for\s+[^,]+,\s*/i.test(
+    description.trim(),
+  );
+}
+
+/**
+ * Parses structured `<key>: <description>` lines from a stage `outputs` block,
+ * extracting `one of a, b, or c` / `one of a or b` enum patterns into `allowedValues`.
+ */
+export function parseOutputFields(outputs: string): readonly CompiledOutputField[] {
+  const normalized = normalizeLineEndings(outputs);
+  const lines = normalized.split("\n");
+  const fields: {
+    readonly name: string;
+    description: string;
+    readonly optionalMarker: boolean;
+  }[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const keyMatch = /^(?:[-*]\s+)?([A-Za-z_][A-Za-z0-9_-]*)(\?)?\s*:(?:\s+(.*)|$)/.exec(
+      trimmed,
+    );
+    if (keyMatch && keyMatch[1]) {
+      fields.push({
+        name: keyMatch[1],
+        description: (keyMatch[3] ?? "").trim(),
+        optionalMarker: keyMatch[2] === "?",
+      });
+    } else if (fields.length > 0) {
+      const current = fields[fields.length - 1];
+      if (current) {
+        current.description =
+          current.description.length > 0
+            ? `${current.description} ${trimmed}`
+            : trimmed;
+      }
+    }
+  }
+
+  return fields.map((field) => {
+    const allowedValues = extractEnumAllowedValues(field.description);
+    const required = !isOptionalOutputField(field.optionalMarker, field.description);
+    return {
+      name: field.name,
+      description: field.description,
+      ...(allowedValues !== undefined ? { allowedValues } : {}),
+      required,
+    };
+  });
+}
+
+/**
+ * Parses and validates an `x-turbo-mergeGate` object into a `MergeGatePolicy`.
+ */
+export function parseMergeGatePolicy(
+  raw: unknown,
+  filePath: string,
+  diagnostics: Diagnostic[],
+): MergeGatePolicy | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    diagnostics.push({
+      code: "EXTENSION_INVALID_MERGE_GATE",
+      severity: "error",
+      message: "x-turbo-mergeGate must be a mapping object",
+      filePath,
+    });
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  let enabled = true;
+  if (obj["enabled"] !== undefined) {
+    if (typeof obj["enabled"] !== "boolean") {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.enabled must be a boolean",
+        filePath,
+      });
+      return undefined;
+    }
+    enabled = obj["enabled"];
+  }
+
+  let sensitiveGlobs: readonly string[] = [];
+  if (obj["sensitiveGlobs"] !== undefined) {
+    if (
+      !Array.isArray(obj["sensitiveGlobs"]) ||
+      !obj["sensitiveGlobs"].every((item): item is string => typeof item === "string")
+    ) {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.sensitiveGlobs must be an array of strings",
+        filePath,
+      });
+      return undefined;
+    }
+    sensitiveGlobs = [...obj["sensitiveGlobs"]];
+  }
+
+  let maxChangedLines: number | undefined;
+  if (obj["maxChangedLines"] !== undefined) {
+    if (
+      typeof obj["maxChangedLines"] !== "number" ||
+      !Number.isFinite(obj["maxChangedLines"]) ||
+      obj["maxChangedLines"] < 0
+    ) {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.maxChangedLines must be a non-negative number",
+        filePath,
+      });
+      return undefined;
+    }
+    maxChangedLines = obj["maxChangedLines"];
+  }
+
+  let requirePassingChecks = true;
+  if (obj["requirePassingChecks"] !== undefined) {
+    if (typeof obj["requirePassingChecks"] !== "boolean") {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.requirePassingChecks must be a boolean",
+        filePath,
+      });
+      return undefined;
+    }
+    requirePassingChecks = obj["requirePassingChecks"];
+  }
+
+  let requireBaseBranchHealthy = true;
+  if (obj["requireBaseBranchHealthy"] !== undefined) {
+    if (typeof obj["requireBaseBranchHealthy"] !== "boolean") {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.requireBaseBranchHealthy must be a boolean",
+        filePath,
+      });
+      return undefined;
+    }
+    requireBaseBranchHealthy = obj["requireBaseBranchHealthy"];
+  }
+
+  let autoRebase = false;
+  if (obj["autoRebase"] !== undefined) {
+    if (typeof obj["autoRebase"] !== "boolean") {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.autoRebase must be a boolean",
+        filePath,
+      });
+      return undefined;
+    }
+    autoRebase = obj["autoRebase"];
+  }
+
+  let verifyCommand: string | undefined;
+  if (obj["verifyCommand"] !== undefined) {
+    if (typeof obj["verifyCommand"] !== "string" || obj["verifyCommand"].trim().length === 0) {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: "x-turbo-mergeGate.verifyCommand must be a non-empty string",
+        filePath,
+      });
+      return undefined;
+    }
+    verifyCommand = obj["verifyCommand"];
+  }
+
+  let mergeMethod: "merge" | "squash" | "rebase" | undefined;
+  if (obj["mergeMethod"] !== undefined) {
+    if (
+      obj["mergeMethod"] !== "merge" &&
+      obj["mergeMethod"] !== "squash" &&
+      obj["mergeMethod"] !== "rebase"
+    ) {
+      diagnostics.push({
+        code: "EXTENSION_INVALID_MERGE_GATE",
+        severity: "error",
+        message: 'x-turbo-mergeGate.mergeMethod must be "merge", "squash", or "rebase"',
+        filePath,
+      });
+      return undefined;
+    }
+    mergeMethod = obj["mergeMethod"];
+  }
+
+  return {
+    enabled,
+    sensitiveGlobs,
+    ...(maxChangedLines !== undefined ? { maxChangedLines } : {}),
+    requirePassingChecks,
+    requireBaseBranchHealthy,
+    autoRebase,
+    ...(verifyCommand !== undefined ? { verifyCommand } : {}),
+    ...(mergeMethod !== undefined ? { mergeMethod } : {}),
+  };
 }

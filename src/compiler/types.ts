@@ -27,6 +27,9 @@ export interface RawHarnessConfig {
         readonly source: "environment";
       }
     | null;
+  readonly "x-turbo-baseUrl"?: string | null;
+  readonly "x-turbo-command"?: string | null;
+  readonly "x-turbo-args"?: readonly string[] | null;
 }
 
 export interface RawNetworkPolicy {
@@ -84,6 +87,9 @@ export interface RawBlueprintStage {
   >;
   readonly inputs?: string;
   readonly outputs?: string;
+  readonly "x-turbo-model"?: unknown;
+  readonly "x-turbo-reasoningLevel"?: unknown;
+  readonly "x-turbo-mergeGate"?: unknown;
   readonly prompt?: string | { readonly file: string };
   readonly gates?: Readonly<Record<string, RawGate>>;
   readonly to: RawEdgeSpec;
@@ -130,6 +136,7 @@ export interface RawSettingsDoc {
   readonly networkPolicy?: RawNetworkPolicy | null;
   readonly cloudProviders?: Record<string, unknown>;
   readonly integrations?: readonly Record<string, unknown>[];
+  readonly "x-turbo-mergeGate"?: unknown;
   readonly workerDefaults?: RawWorkerDefaults;
   readonly agentDefaults?: RawWorkerDefaults;
   readonly scorerDefaults?: RawScorerDefaults;
@@ -140,6 +147,9 @@ export interface RawRepositoryEntry {
   readonly name: string;
   readonly codeForge?: RepoForgeKind;
   readonly deferred?: boolean;
+  readonly "x-turbo-project"?: unknown;
+  readonly "x-turbo-defaultBranch"?: unknown;
+  readonly [key: string]: unknown;
 }
 
 export interface RawFactoryDoc {
@@ -269,7 +279,11 @@ export interface RawBenchmarkConfiguration {
     readonly harness?: {
       readonly type: string;
       readonly model: string;
+      readonly reasoningLevel?: string | null;
       readonly auth?: RawHarnessConfig["auth"];
+      readonly "x-turbo-baseUrl"?: string | null;
+      readonly "x-turbo-command"?: string | null;
+      readonly "x-turbo-args"?: readonly string[] | null;
     };
   }[];
 }

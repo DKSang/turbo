@@ -3,11 +3,15 @@ import type {
   AutomationTarget,
   BenchmarkTarget,
   CompiledAutomation,
+  CompiledAwsProvider,
   CompiledBenchmarkSuite,
   CompiledBenchmarkTask,
+  CompiledCloudProviders,
   CompiledFactory,
+  CompiledGcpProvider,
   CompiledHarnessConfig,
   CompiledHookSource,
+  CompiledIntegration,
   CompiledRunner,
   CompiledScorer,
   CompiledTrigger,
@@ -17,6 +21,7 @@ import type {
   CompilerService,
   Diagnostic,
   McpServerConfig,
+  MergeGatePolicy,
   NetworkPolicy,
   RepoAttachment,
   RepoForgeKind,
@@ -32,6 +37,7 @@ import { compileBlueprint } from "./blueprint.js";
 import { createComponentResolver, type ComponentResolver } from "./components.js";
 import {
   parseFrontmatterMarkdown,
+  parseMergeGatePolicy,
   parseYamlMapping,
   readSafeRelativeFile,
   scanTreeRejectingSymlinks,
@@ -50,6 +56,7 @@ import {
   type RawAutomationFrontmatter,
   type RawBenchmarkSuiteDoc,
   type RawBenchmarkTaskDoc,
+  type RawBlueprint,
   type RawFactoryDoc,
   type RawHarnessConfig,
   type RawHookSource,
@@ -150,6 +157,60 @@ function applyHarnessOverride(
       resolvedAuth = incomingHarness.auth;
     }
 
+    let resolvedBaseUrl = baseForType?.baseUrl;
+    const rawBaseUrl = incomingHarness["x-turbo-baseUrl"];
+    if (rawBaseUrl !== undefined) {
+      if (rawBaseUrl === null || rawBaseUrl === "") {
+        resolvedBaseUrl = undefined;
+      } else if (typeof rawBaseUrl === "string") {
+        resolvedBaseUrl = rawBaseUrl;
+      } else {
+        diagnostics.push({
+          code: "HARNESS_INVALID_EXTENSION",
+          severity: "error",
+          message: "harness.x-turbo-baseUrl must be a string",
+          filePath,
+        });
+      }
+    }
+
+    let resolvedCommand = baseForType?.command;
+    const rawCommand = incomingHarness["x-turbo-command"];
+    if (rawCommand !== undefined) {
+      if (rawCommand === null || rawCommand === "") {
+        resolvedCommand = undefined;
+      } else if (typeof rawCommand === "string" && rawCommand.trim().length > 0) {
+        resolvedCommand = rawCommand;
+      } else {
+        diagnostics.push({
+          code: "HARNESS_INVALID_EXTENSION",
+          severity: "error",
+          message: "harness.x-turbo-command must be a non-empty string",
+          filePath,
+        });
+      }
+    }
+
+    let resolvedArgs = baseForType?.args;
+    const rawArgs = incomingHarness["x-turbo-args"];
+    if (rawArgs !== undefined) {
+      if (rawArgs === null) {
+        resolvedArgs = undefined;
+      } else if (
+        Array.isArray(rawArgs) &&
+        rawArgs.every((item): item is string => typeof item === "string")
+      ) {
+        resolvedArgs = [...rawArgs];
+      } else {
+        diagnostics.push({
+          code: "HARNESS_INVALID_EXTENSION",
+          severity: "error",
+          message: "harness.x-turbo-args must be an array of strings",
+          filePath,
+        });
+      }
+    }
+
     if (!incomingType || resolvedModel === undefined) {
       diagnostics.push({
         code: "HARNESS_INCOMPLETE_CONFIG",
@@ -169,6 +230,9 @@ function applyHarnessOverride(
           ? { reasoningLevel: resolvedReasoning }
           : {}),
         ...(resolvedAuth !== undefined ? { auth: resolvedAuth } : {}),
+        ...(resolvedBaseUrl !== undefined ? { baseUrl: resolvedBaseUrl } : {}),
+        ...(resolvedCommand !== undefined ? { command: resolvedCommand } : {}),
+        ...(resolvedArgs !== undefined ? { args: resolvedArgs } : {}),
       },
     };
   }
@@ -553,14 +617,6 @@ export class FactoryCompiler implements CompilerService {
       }
     }
 
-    const effectiveFactorySkillsMap = new Map<string, SkillEntry>();
-    for (const impSkill of resolver.importedSkills) {
-      effectiveFactorySkillsMap.set(impSkill.name, impSkill);
-    }
-    for (const localSkill of localSharedSkills) {
-      effectiveFactorySkillsMap.set(localSkill.name, localSkill);
-    }
-
     const localRunners = this.scanRunners(resolvedRoot, treeScan.files, resolver, diagnostics);
     const localWorkers = this.scanWorkers(resolvedRoot, treeScan.files, resolver, diagnostics);
     const localAutomations = this.scanAutomations(resolvedRoot, treeScan.files, resolver, diagnostics);
@@ -582,6 +638,26 @@ export class FactoryCompiler implements CompilerService {
       localScorers,
       localSuites,
     });
+
+    const usesWarpCore =
+      directRefs.warpWorkers.size > 0 ||
+      Array.from(localWorkers.values()).some(
+        (w) => typeof w.frontmatter.extends === "string" && w.frontmatter.extends.startsWith("warp/"),
+      ) ||
+      blueprintUsesWarpCore(rawFactory.blueprint, resolver, new Set<string>());
+
+    const effectiveFactorySkillsMap = new Map<string, SkillEntry>();
+    if (usesWarpCore) {
+      for (const warpSkill of resolver.warpCoreSkills) {
+        effectiveFactorySkillsMap.set(warpSkill.name, warpSkill);
+      }
+    }
+    for (const impSkill of resolver.importedSkills) {
+      effectiveFactorySkillsMap.set(impSkill.name, impSkill);
+    }
+    for (const localSkill of localSharedSkills) {
+      effectiveFactorySkillsMap.set(localSkill.name, localSkill);
+    }
 
     const compiledRunners = this.compileAllRunners({
       localRunners,
@@ -645,20 +721,46 @@ export class FactoryCompiler implements CompilerService {
     };
 
     if (rawFactory.blueprint?.extends !== undefined) {
-      const rootBpRes = resolver.resolveBlueprint(
-        rawFactory.blueprint.extends,
-        "factory.yaml",
-        [],
-      );
-      if (rootBpRes) {
+      let currentExtends: RawSharedRef | undefined = rawFactory.blueprint.extends;
+      let mergedForemanStaffing = rawFactory.blueprint.staffing?.["foreman"];
+      let mergedWorkers: Record<string, string> = {
+        ...(rawFactory.blueprint.workers ?? {}),
+      };
+      let terminalBlueprint: RawBlueprint | undefined;
+      const visitedExtends = new Set<string>();
+
+      while (currentExtends !== undefined) {
+        const key = refToStringKey(currentExtends);
+        if (visitedExtends.has(key)) {
+          break;
+        }
+        visitedExtends.add(key);
+        const bpRes = resolver.resolveBlueprint(currentExtends, "factory.yaml", []);
+        if (!bpRes) {
+          break;
+        }
+        const bp = bpRes.resource.blueprint;
+        if (mergedForemanStaffing === undefined && bp.staffing?.["foreman"] !== undefined) {
+          mergedForemanStaffing = bp.staffing["foreman"];
+        }
+        if (bp.workers) {
+          mergedWorkers = { ...bp.workers, ...mergedWorkers };
+        }
+        if (bp.extends !== undefined) {
+          currentExtends = bp.extends;
+        } else {
+          terminalBlueprint = bp;
+          currentExtends = undefined;
+        }
+      }
+
+      if (terminalBlueprint) {
         let rootWorkerCandidate =
-          rawFactory.blueprint.staffing?.["foreman"] ??
-          rootBpRes.resource.blueprint.worker;
+          mergedForemanStaffing ?? terminalBlueprint.worker;
         if (rootWorkerCandidate) {
           const warpBare = rootWorkerCandidate.replace(/@[^@\s][^@\r\n]*$/, "");
           const replaced =
-            rawFactory.blueprint.workers?.[warpBare] ??
-            rawFactory.blueprint.workers?.[rootWorkerCandidate];
+            mergedWorkers[warpBare] ?? mergedWorkers[rootWorkerCandidate];
           if (replaced) {
             rootWorkerCandidate = replaced;
           }
@@ -801,6 +903,7 @@ export class FactoryCompiler implements CompilerService {
             diagnostics: diags,
           }),
         getWorkerExtendsRef: (wName) => compiledWorkersMap.get(wName)?.extendsRef,
+        checkRouterRef,
         diagnostics,
       });
       compiledBlueprint = bpRes.blueprint;
@@ -852,6 +955,14 @@ export class FactoryCompiler implements CompilerService {
       }
     }
 
+    const cloudProviders = compileCloudProviders(effectiveFactorySettings.cloudProviders);
+    const integrations = compileIntegrations(effectiveFactorySettings.integrations);
+    const mergeGate = parseMergeGatePolicy(
+      effectiveFactorySettings.mergeGate,
+      "factory.yaml",
+      diagnostics,
+    );
+
     const hasErrors = diagnostics.some((d) => d.severity === "error");
     if (hasErrors) {
       return { valid: false, diagnostics };
@@ -898,6 +1009,9 @@ export class FactoryCompiler implements CompilerService {
       ...(factoryNetworkPolicy !== undefined
         ? { networkPolicy: factoryNetworkPolicy }
         : {}),
+      ...(cloudProviders !== undefined ? { cloudProviders } : {}),
+      ...(integrations !== undefined ? { integrations } : {}),
+      ...(mergeGate !== undefined ? { mergeGate } : {}),
       foremanWorker,
       ...(compiledBlueprint !== undefined
         ? { blueprint: compiledBlueprint }
@@ -931,6 +1045,9 @@ export class FactoryCompiler implements CompilerService {
     readonly mcpServers?: Readonly<Record<string, Record<string, unknown>>>;
     readonly hooks?: readonly RawHookSource[];
     readonly networkPolicy?: RawNetworkPolicy | null;
+    readonly cloudProviders?: Record<string, unknown>;
+    readonly integrations?: readonly Record<string, unknown>[];
+    readonly mergeGate?: unknown;
     readonly workerDefaults?: RawWorkerDefaults;
     readonly scorerDefaults?: RawScorerDefaults;
   } {
@@ -1016,6 +1133,15 @@ export class FactoryCompiler implements CompilerService {
       ...(params.rawFactory.networkPolicy !== undefined
         ? { networkPolicy: params.rawFactory.networkPolicy }
         : {}),
+      ...(params.rawFactory.cloudProviders !== undefined
+        ? { cloudProviders: params.rawFactory.cloudProviders }
+        : {}),
+      ...(params.rawFactory.integrations !== undefined
+        ? { integrations: params.rawFactory.integrations }
+        : {}),
+      ...(params.rawFactory["x-turbo-mergeGate"] !== undefined
+        ? { "x-turbo-mergeGate": params.rawFactory["x-turbo-mergeGate"] }
+        : {}),
       ...(params.rawFactory.workerDefaults !== undefined
         ? { workerDefaults: params.rawFactory.workerDefaults }
         : {}),
@@ -1033,6 +1159,9 @@ export class FactoryCompiler implements CompilerService {
       mcpServers: merged.mcpServers,
       hooks: merged.hooks,
       networkPolicy: merged.networkPolicy,
+      cloudProviders: merged.cloudProviders,
+      integrations: merged.integrations,
+      mergeGate: merged["x-turbo-mergeGate"],
       workerDefaults: merged.workerDefaults ?? merged.agentDefaults,
       scorerDefaults: merged.scorerDefaults,
     };
@@ -1083,10 +1212,53 @@ export class FactoryCompiler implements CompilerService {
       }
       seen.add(key);
 
+      let project: string | undefined;
+      const rawProject = repo["x-turbo-project"];
+      if (rawProject !== undefined && rawProject !== null) {
+        if (typeof rawProject === "string" && rawProject.trim().length > 0) {
+          project = rawProject.trim();
+        } else {
+          diagnostics.push({
+            code: "REPOSITORY_INVALID_EXTENSION",
+            severity: "error",
+            message: `Repository "${repo.owner}/${repo.name}" x-turbo-project must be a non-empty string`,
+            filePath: "factory.yaml",
+          });
+        }
+      } else if (codeForge === "azure-devops") {
+        const segments = repo.owner
+          .split("/")
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0);
+        if (segments.length === 2 && segments[1]) {
+          project = segments[1];
+        }
+      }
+
+      let defaultBranch: string | undefined;
+      const rawDefaultBranch = repo["x-turbo-defaultBranch"];
+      if (rawDefaultBranch !== undefined && rawDefaultBranch !== null) {
+        if (
+          typeof rawDefaultBranch === "string" &&
+          rawDefaultBranch.trim().length > 0
+        ) {
+          defaultBranch = rawDefaultBranch.trim();
+        } else {
+          diagnostics.push({
+            code: "REPOSITORY_INVALID_EXTENSION",
+            severity: "error",
+            message: `Repository "${repo.owner}/${repo.name}" x-turbo-defaultBranch must be a non-empty string`,
+            filePath: "factory.yaml",
+          });
+        }
+      }
+
       out.push({
         codeForge,
         owner: repo.owner,
         name: repo.name,
+        ...(project !== undefined ? { project } : {}),
+        ...(defaultBranch !== undefined ? { defaultBranch } : {}),
         deferred: repo.deferred ?? false,
       });
     }
@@ -3163,13 +3335,14 @@ export class FactoryCompiler implements CompilerService {
             ...(wo.model !== undefined ? { model: wo.model } : {}),
             ...(wo.harness !== undefined
               ? {
-                  harness: {
-                    type: wo.harness.type,
-                    model: wo.harness.model,
-                    ...(wo.harness.auth !== undefined && wo.harness.auth !== null
-                      ? { auth: wo.harness.auth }
-                      : {}),
-                  },
+                  harness: applyHarnessOverride(
+                    undefined,
+                    undefined,
+                    undefined,
+                    wo.harness,
+                    suite.filePath,
+                    params.diagnostics,
+                  ).harness,
                 }
               : {}),
           };
@@ -3225,6 +3398,191 @@ export class FactoryCompiler implements CompilerService {
 
     return out;
   }
+}
+
+function blueprintUsesWarpCore(
+  bp: RawBlueprint | undefined,
+  resolver: ComponentResolver,
+  visited: Set<string>,
+): boolean {
+  if (!bp) {
+    return false;
+  }
+  const refUsesWarp = (ref: RawSharedRef | undefined): boolean => {
+    if (typeof ref === "string") {
+      return ref.startsWith("warp/");
+    }
+    return false;
+  };
+
+  if (refUsesWarp(bp.extends)) {
+    return true;
+  }
+  if (typeof bp.worker === "string" && bp.worker.startsWith("warp/")) {
+    return true;
+  }
+  if (bp.staffing) {
+    for (const w of Object.values(bp.staffing)) {
+      if (w.startsWith("warp/")) {
+        return true;
+      }
+    }
+  }
+  if (bp.workers) {
+    for (const [k, v] of Object.entries(bp.workers)) {
+      if (k.startsWith("warp/") || v.startsWith("warp/")) {
+        return true;
+      }
+    }
+  }
+
+  if (bp.extends !== undefined) {
+    const key = refToStringKey(bp.extends);
+    if (!visited.has(key)) {
+      visited.add(key);
+      const resolved = resolver.resolveBlueprint(bp.extends, "factory.yaml", []);
+      if (resolved && blueprintUsesWarpCore(resolved.resource.blueprint, resolver, visited)) {
+        return true;
+      }
+    }
+  }
+
+  if (bp.stages) {
+    for (const st of Object.values(bp.stages)) {
+      if (refUsesWarp(st.extends)) {
+        return true;
+      }
+      if (typeof st.worker === "string" && st.worker.startsWith("warp/")) {
+        return true;
+      }
+      if (st.staffing) {
+        for (const w of Object.values(st.staffing)) {
+          if (w.startsWith("warp/")) {
+            return true;
+          }
+        }
+      }
+      if (st.workers) {
+        for (const [k, v] of Object.entries(st.workers)) {
+          if (k.startsWith("warp/") || v.startsWith("warp/")) {
+            return true;
+          }
+        }
+      }
+      if (st.extends !== undefined) {
+        const key = refToStringKey(st.extends);
+        if (!visited.has(key)) {
+          visited.add(key);
+          const resolved = resolver.resolveBlueprint(st.extends, "factory.yaml", []);
+          if (
+            resolved &&
+            blueprintUsesWarpCore(resolved.resource.blueprint, resolver, visited)
+          ) {
+            return true;
+          }
+        }
+      }
+      if (
+        st.stages &&
+        blueprintUsesWarpCore({ worker: st.worker, stages: st.stages }, resolver, visited)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function compileCloudProviders(
+  raw: Record<string, unknown> | undefined,
+): CompiledCloudProviders | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  let gcp: CompiledGcpProvider | undefined;
+  const rawGcp = raw["gcp"];
+  if (isPlainObject(rawGcp)) {
+    const projectNumber = rawGcp["projectNumber"];
+    const poolId = rawGcp["workloadIdentityFederationPoolId"];
+    const providerId = rawGcp["workloadIdentityFederationProviderId"];
+    const serviceAccountEmail = rawGcp["serviceAccountEmail"];
+    if (
+      typeof projectNumber === "string" &&
+      typeof poolId === "string" &&
+      typeof providerId === "string"
+    ) {
+      gcp = {
+        projectNumber,
+        ...(typeof serviceAccountEmail === "string"
+          ? { serviceAccountEmail }
+          : {}),
+        workloadIdentityFederationPoolId: poolId,
+        workloadIdentityFederationProviderId: providerId,
+      };
+    }
+  }
+
+  let aws: CompiledAwsProvider | undefined;
+  const rawAws = raw["aws"];
+  if (isPlainObject(rawAws)) {
+    const roleArn = rawAws["roleArn"];
+    if (typeof roleArn === "string") {
+      aws = { roleArn };
+    }
+  }
+
+  if (gcp === undefined && aws === undefined) {
+    return undefined;
+  }
+  return {
+    ...(gcp !== undefined ? { gcp } : {}),
+    ...(aws !== undefined ? { aws } : {}),
+  };
+}
+
+function compileIntegrations(
+  raw: readonly Record<string, unknown>[] | undefined,
+): readonly CompiledIntegration[] | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  return raw.map((entry) => {
+    const rawType = entry["type"];
+    const type = typeof rawType === "string" ? rawType : "";
+    const rawName = entry["x-turbo-name"];
+    const name =
+      typeof rawName === "string" && rawName.trim().length > 0
+        ? rawName.trim()
+        : type;
+
+    const config: Record<string, unknown> = {};
+    const rawConfig = entry["x-turbo-config"];
+    if (isPlainObject(rawConfig)) {
+      for (const [k, v] of Object.entries(rawConfig)) {
+        config[k] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(entry)) {
+      if (
+        k.startsWith("x-") &&
+        k !== "x-turbo-name" &&
+        k !== "x-turbo-config"
+      ) {
+        config[k] = v;
+      }
+    }
+
+    return {
+      name,
+      type,
+      ...(Object.keys(config).length > 0 ? { config } : {}),
+    };
+  });
 }
 
 function applySettingsKeys(

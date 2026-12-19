@@ -8,3 +8,9 @@ bundles:
       - foreman
       - researcher
       - task-worker
+    skills:
+      - pre-work-checks
+      - issue-tracker
+      - code-forge
+      - code-review
+      - ui-verification
