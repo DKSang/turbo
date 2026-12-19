@@ -4,3 +4,7 @@ dist/
 .turbo/
 coverage/
 *.tsbuildinfo
+.env
+.env.*
+!.env.example
+.sentryclirc

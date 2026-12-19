@@ -158,7 +158,7 @@ async function seedS6Factory(params: {
       'authMode: "signature"',
       'signatureScheme: "sentry"',
       'secretName: "SENTRY_WEBHOOK_SECRET"',
-      'deliveryIdHeader: "Sentry-Hook-Timestamp"',
+      'deliveryIdHeader: "Request-Id"',
       "enabled: true",
       "",
     ].join("\n"),
@@ -527,6 +527,7 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
         method: "POST",
         headers: {
           "content-type": "application/json",
+          "request-id": "sentry-delivery-tampered",
           "sentry-hook-timestamp": "1734570001",
           "sentry-hook-signature": tamperedSig,
         },
@@ -542,6 +543,7 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
         method: "POST",
         headers: {
           "content-type": "application/json",
+          "request-id": "sentry-delivery-991",
           "sentry-hook-timestamp": "1734570002",
           "sentry-hook-signature": validSentrySig,
         },
@@ -624,6 +626,7 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
         method: "POST",
         headers: {
           "content-type": "application/json",
+          "request-id": "sentry-delivery-991",
           "sentry-hook-timestamp": "1734570002",
           "sentry-hook-signature": validSentrySig,
         },
@@ -637,6 +640,31 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
       expect(replayJson.ok).toBe(false);
       expect(replayJson.replay).toBe(true);
       expect(await store.listWorkItems()).toHaveLength(1);
+
+      const sameSecondPayload = JSON.stringify({
+        action: "created",
+        data: {
+          issue: {
+            id: "SENTRY-992",
+            title: "TypeError in src/formatter.ts",
+          },
+        },
+      });
+      const sameSecondSig = createHmac("sha256", sentrySecret)
+        .update(sameSecondPayload)
+        .digest("hex");
+      const sameSecondRes = await fetch(`${serverAddr.url}/webhooks/sentry-alerts`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "request-id": "sentry-delivery-992",
+          "sentry-hook-timestamp": "1734570002",
+          "sentry-hook-signature": sameSecondSig,
+        },
+        body: sameSecondPayload,
+      });
+      expect(sameSecondRes.status).toBe(202);
+      expect(await store.listWorkItems()).toHaveLength(2);
 
       const deepAdoPayload = JSON.stringify({
         eventType: "workitem.updated",
@@ -661,7 +689,7 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
       };
       expect(deepAdoJson.ok).toBe(true);
       expect(deepAdoJson.dispatchedWorkItemIds).toHaveLength(0);
-      expect(await store.listWorkItems()).toHaveLength(1);
+      expect(await store.listWorkItems()).toHaveLength(2);
 
       const validAdoPayload = JSON.stringify({
         eventType: "git.pullrequest.updated",
@@ -696,7 +724,7 @@ describe("S6: Production Error Monitoring (Sentry) & Multi-Channel Triggers (Git
       };
       expect(validAdoJson.ok).toBe(true);
       expect(validAdoJson.dispatchedWorkItemIds).toHaveLength(1);
-      expect(await store.listWorkItems()).toHaveLength(2);
+      expect(await store.listWorkItems()).toHaveLength(3);
     } finally {
       await apiServer.stop();
       await new Promise<void>((resolve) => {

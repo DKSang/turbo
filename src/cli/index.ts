@@ -25,6 +25,7 @@ import type {
   ScoreRecord,
   ScorerEngine,
   SelfImprovementLoop,
+  TelemetryReporter,
   WebhookIngress,
 } from "../contracts/index.js";
 import { createBlueprintEngine } from "../engine/index.js";
@@ -39,6 +40,7 @@ import {
 import { createForgeRegistry } from "../forges/index.js";
 import { createHarnessRegistry } from "../harnesses/index.js";
 import { createHookEngine } from "../hooks/index.js";
+import { createNoopTelemetryReporter } from "../observability/index.js";
 import { createRunnerManager } from "../runners/index.js";
 import { createRunStore } from "../store/index.js";
 import {
@@ -78,6 +80,7 @@ export interface CliDeps {
   readonly benchmarkRunner?: BenchmarkRunner;
   readonly selfImprovementLoop?: SelfImprovementLoop;
   readonly improvementExecutor?: ImprovementWorkerExecutor;
+  readonly telemetry?: TelemetryReporter;
   readonly signal?: AbortSignal;
   readonly writeStdout?: (text: string) => void;
   readonly writeStderr?: (text: string) => void;
@@ -502,6 +505,7 @@ export async function runCli(
       : resolve(factoryDir, ".factory-state");
 
   const ctx = createRuntimeContext(factoryDir, stateDir, deps);
+  const telemetry = deps.telemetry ?? createNoopTelemetryReporter();
 
   const compileFactory = async (): Promise<CompiledFactory> => {
     const compiled = await ctx.compiler.compile(factoryDir);
@@ -523,7 +527,7 @@ export async function runCli(
     return { exitCode: 1, stdout: stdoutBuffer, stderr: stderrBuffer };
   };
 
-  try {
+  const executeCommand = async (): Promise<CliResult> => {
     switch (parsed.command) {
       case "validate": {
         assertAllowedFlags(parsed, [], []);
@@ -969,6 +973,7 @@ export async function runCli(
           automationRouter: ctx.automationRouter,
           host,
           port,
+          telemetry,
         });
 
         const bound = await server.start();
@@ -1202,7 +1207,25 @@ export async function runCli(
       default:
         return fail(`Unknown command "${parsed.command}". Run "factory --help" for usage.`);
     }
+  };
+
+  try {
+    if (telemetry.enabled) {
+      return await telemetry.withSpan(
+        {
+          name: `factory ${parsed.command}`,
+          op: "cli.command",
+          attributes: { command: parsed.command },
+        },
+        executeCommand,
+      );
+    }
+    return await executeCommand();
   } catch (error) {
+    telemetry.captureException(error, {
+      component: "cli",
+      command: parsed.command,
+    });
     const message = error instanceof Error ? error.message : String(error);
     return fail(message);
   }

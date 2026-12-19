@@ -341,3 +341,51 @@ export interface BlueprintEngine {
   }): Promise<WorkItemRecord>;
   cancelWorkItem(workItemId: string, reason?: string): Promise<WorkItemRecord>;
 }
+
+export type TelemetryLogLevel = "info" | "warn" | "error";
+
+export type TelemetryMessageLevel =
+  | "debug"
+  | "info"
+  | "warning"
+  | "error"
+  | "fatal";
+
+export type TelemetryMetricKind = "count" | "gauge" | "distribution";
+
+export type TelemetryAttributeValue = string | number | boolean;
+
+export interface TelemetrySpanContext {
+  readonly name: string;
+  readonly op: string;
+  readonly attributes?: Readonly<Record<string, TelemetryAttributeValue>>;
+}
+
+export interface TelemetryReporter {
+  readonly enabled: boolean;
+  captureException(
+    error: unknown,
+    context?: Readonly<Record<string, unknown>>,
+  ): string | undefined;
+  captureMessage(
+    message: string,
+    level?: TelemetryMessageLevel,
+    context?: Readonly<Record<string, unknown>>,
+  ): string | undefined;
+  withSpan<T>(
+    options: TelemetrySpanContext,
+    fn: () => Promise<T> | T,
+  ): Promise<T>;
+  log(
+    level: TelemetryLogLevel,
+    message: string,
+    attributes?: Readonly<Record<string, TelemetryAttributeValue>>,
+  ): void;
+  recordMetric(
+    kind: TelemetryMetricKind,
+    name: string,
+    value: number,
+    attributes?: Readonly<Record<string, TelemetryAttributeValue>>,
+  ): void;
+  flush(timeoutMs?: number): Promise<boolean>;
+}

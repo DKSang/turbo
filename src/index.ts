@@ -135,3 +135,15 @@ export {
   type CliDeps,
   type CliResult,
 } from "./cli/index.js";
+
+export {
+  closeSentryTelemetry,
+  createNoopTelemetryReporter,
+  createSentryTelemetryReporter,
+  flushSentryTelemetry,
+  initSentryTelemetry,
+  initSentryTelemetryFromEnv,
+  resolveSentryConfigFromEnv,
+  type SentryConfig,
+  type SentryInitOptions,
+} from "./observability/index.js";

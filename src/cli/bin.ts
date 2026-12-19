@@ -1,13 +1,31 @@
 #!/usr/bin/env node
-import { runCli } from "./index.js";
+import {
+  closeSentryTelemetry,
+  initSentryTelemetryFromEnv,
+} from "../observability/index.js";
 
-const result = await runCli(process.argv.slice(2), {
-  writeStdout: (text) => {
-    process.stdout.write(text);
-  },
-  writeStderr: (text) => {
-    process.stderr.write(text);
-  },
-});
+const telemetry = initSentryTelemetryFromEnv(process.env);
+const { runCli } = await import("./index.js");
 
-process.exitCode = result.exitCode;
+try {
+  const result = await runCli(process.argv.slice(2), {
+    telemetry,
+    writeStdout: (text) => {
+      process.stdout.write(text);
+    },
+    writeStderr: (text) => {
+      process.stderr.write(text);
+    },
+  });
+  process.exitCode = result.exitCode;
+} catch (error) {
+  telemetry.captureException(error, { component: "cli-bin" });
+  process.stderr.write(
+    `${error instanceof Error ? error.message : String(error)}\n`,
+  );
+  process.exitCode = 1;
+} finally {
+  if (telemetry.enabled) {
+    await closeSentryTelemetry(2000);
+  }
+}

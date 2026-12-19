@@ -12,6 +12,7 @@ import type {
   FactoryApiServer,
   RunStore,
   ServerAddress,
+  TelemetryReporter,
   WebhookIngress,
   WorkItemStatus,
 } from "../contracts/index.js";
@@ -146,6 +147,7 @@ export interface FactoryApiServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly maxBodyBytes?: number;
+  readonly telemetry?: TelemetryReporter;
 }
 
 /**
@@ -229,89 +231,128 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    const rawUrl = req.url ?? "/";
+    let pathname = rawUrl;
     try {
-      const method = (req.method ?? "GET").toUpperCase();
-      const rawUrl = req.url ?? "/";
-      const parsedUrl = new URL(rawUrl, "http://localhost");
-      const segments = parsedUrl.pathname
-        .split("/")
-        .filter((segment) => segment.length > 0);
+      pathname = new URL(rawUrl, "http://localhost").pathname;
+    } catch {
+      pathname = rawUrl;
+    }
+    const telemetry = this.options.telemetry;
+    const execute = async (): Promise<void> => {
+      try {
+        const parsedUrl = new URL(rawUrl, "http://localhost");
+        const segments = parsedUrl.pathname
+          .split("/")
+          .filter((segment) => segment.length > 0);
 
-      if (segments.length === 1 && segments[0] === "healthz") {
-        if (method !== "GET") {
-          sendJson(res, 405, { error: "Method not allowed" });
+        if (segments.length === 1 && segments[0] === "healthz") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return;
+          }
+          sendJson(res, 200, {
+            status: "ok",
+            factory: this.options.factory.name,
+            schemaVersion: this.options.factory.schemaVersion,
+          });
           return;
         }
-        sendJson(res, 200, {
-          status: "ok",
-          factory: this.options.factory.name,
-          schemaVersion: this.options.factory.schemaVersion,
-        });
-        return;
-      }
 
-      if (segments.length === 2 && segments[0] === "webhooks") {
-        if (method !== "POST") {
-          sendJson(res, 405, { error: "Method not allowed" });
-          return;
-        }
-        const webhookName = decodeSegment(segments[1] ?? "");
-        const rawBody = await readRawBody(req, this.maxBodyBytes);
-        const result = await this.options.webhookIngress.verifyAndIngest({
-          factory: this.options.factory,
-          webhookName,
-          method,
-          url: rawUrl,
-          headers: req.headers,
-          rawBody,
-        });
-        if (!result.valid || result.event === undefined) {
-          sendJson(res, result.statusCode, {
-            ok: false,
+        if (segments.length === 2 && segments[0] === "webhooks") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return;
+          }
+          const webhookName = decodeSegment(segments[1] ?? "");
+          const rawBody = await readRawBody(req, this.maxBodyBytes);
+          const result = await this.options.webhookIngress.verifyAndIngest({
+            factory: this.options.factory,
+            webhookName,
+            method,
+            url: rawUrl,
+            headers: req.headers,
+            rawBody,
+          });
+          if (!result.valid || result.event === undefined) {
+            telemetry?.recordMetric("count", "factory.webhook.rejected", 1, {
+              webhook: webhookName,
+              status: result.statusCode,
+            });
+            sendJson(res, result.statusCode, {
+              ok: false,
+              webhookName: result.webhookName,
+              ...(result.deliveryId !== undefined
+                ? { deliveryId: result.deliveryId }
+                : {}),
+              ...(result.replay !== undefined ? { replay: result.replay } : {}),
+              ...(result.reason !== undefined ? { reason: result.reason } : {}),
+            });
+            return;
+          }
+          const workItems = await this.options.automationRouter.dispatch(
+            this.options.factory,
+            result.event,
+          );
+          telemetry?.recordMetric("count", "factory.webhook.accepted", 1, {
+            webhook: webhookName,
+            dispatched: workItems.length,
+          });
+          sendJson(res, 202, {
+            ok: true,
             webhookName: result.webhookName,
             ...(result.deliveryId !== undefined
               ? { deliveryId: result.deliveryId }
               : {}),
-            ...(result.replay !== undefined ? { replay: result.replay } : {}),
-            ...(result.reason !== undefined ? { reason: result.reason } : {}),
+            eventId: result.event.id,
+            dispatchedWorkItemIds: workItems.map((item) => item.id),
+            workItems,
           });
           return;
         }
-        const workItems = await this.options.automationRouter.dispatch(
-          this.options.factory,
-          result.event,
-        );
-        sendJson(res, 202, {
-          ok: true,
-          webhookName: result.webhookName,
-          ...(result.deliveryId !== undefined
-            ? { deliveryId: result.deliveryId }
-            : {}),
-          eventId: result.event.id,
-          dispatchedWorkItemIds: workItems.map((item) => item.id),
-          workItems,
+
+        if (segments[0] === "api" && segments[1] === "v1") {
+          await this.handleApiV1(method, segments.slice(2), parsedUrl, req, res);
+          return;
+        }
+
+        sendJson(res, 404, { error: "Not found" });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: err.message });
+          return;
+        }
+        if (err instanceof BadRequestError) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
+        telemetry?.captureException(err, {
+          component: "api-server",
+          method,
+          path: pathname,
         });
-        return;
+        const message = err instanceof Error ? err.message : "Internal server error";
+        sendJson(res, 500, { error: message });
       }
+    };
 
-      if (segments[0] === "api" && segments[1] === "v1") {
-        await this.handleApiV1(method, segments.slice(2), parsedUrl, req, res);
-        return;
-      }
-
-      sendJson(res, 404, { error: "Not found" });
-    } catch (err) {
-      if (err instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: err.message });
-        return;
-      }
-      if (err instanceof BadRequestError) {
-        sendJson(res, 400, { error: err.message });
-        return;
-      }
-      const message = err instanceof Error ? err.message : "Internal server error";
-      sendJson(res, 500, { error: message });
+    if (telemetry?.enabled) {
+      await telemetry.withSpan(
+        {
+          name: `${method} ${pathname}`,
+          op: "http.server",
+          attributes: {
+            "http.request.method": method,
+            "url.path": pathname,
+          },
+        },
+        execute,
+      );
+      return;
     }
+
+    await execute();
   }
 
   private async handleApiV1(
