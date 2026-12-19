@@ -6,6 +6,8 @@ import type {
   CompiledTrigger,
   CronScheduler,
   InboundEvent,
+  RunArtifact,
+  RunStore,
   ScheduledJobInfo,
   WebhookIngress,
   WebhookSignatureScheme,
@@ -397,6 +399,181 @@ function matchesTriggerFilter(
 
 export interface AutomationRouterOptions {
   readonly engine?: BlueprintEngine;
+  readonly store?: RunStore;
+}
+
+interface MergedPullRequestRef {
+  readonly prNumber?: number;
+  readonly prUrl?: string;
+}
+
+function normalizePrUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+function extractGitHubMergedPr(
+  payload: Readonly<Record<string, unknown>>,
+  requireClosedAction: boolean,
+): MergedPullRequestRef | undefined {
+  if (requireClosedAction && payload["action"] !== "closed") {
+    return undefined;
+  }
+  if (!requireClosedAction && payload["action"] !== undefined && payload["action"] !== "closed") {
+    return undefined;
+  }
+  const pr = isPlainObject(payload["pull_request"]) ? payload["pull_request"] : undefined;
+  if (pr === undefined || pr["merged"] !== true) {
+    return undefined;
+  }
+  const prNumber =
+    typeof pr["number"] === "number"
+      ? pr["number"]
+      : typeof payload["number"] === "number"
+        ? payload["number"]
+        : undefined;
+  const prUrl =
+    typeof pr["html_url"] === "string"
+      ? pr["html_url"]
+      : typeof pr["url"] === "string"
+        ? pr["url"]
+        : undefined;
+  if (prNumber === undefined && prUrl === undefined) {
+    return undefined;
+  }
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl !== undefined ? { prUrl } : {}),
+  };
+}
+
+function extractAdoMergedPr(
+  payload: Readonly<Record<string, unknown>>,
+  requireCompletedStatus: boolean,
+): MergedPullRequestRef | undefined {
+  const resource = isPlainObject(payload["resource"]) ? payload["resource"] : undefined;
+  if (resource === undefined) {
+    return undefined;
+  }
+  const status = resource["status"];
+  if (requireCompletedStatus) {
+    if (status !== "completed") {
+      return undefined;
+    }
+  } else if (status !== undefined && status !== "completed") {
+    return undefined;
+  }
+  const prNumber =
+    typeof resource["pullRequestId"] === "number"
+      ? resource["pullRequestId"]
+      : typeof resource["number"] === "number"
+        ? resource["number"]
+        : undefined;
+  const links = isPlainObject(resource["_links"]) ? resource["_links"] : undefined;
+  const webLink = links !== undefined && isPlainObject(links["web"]) ? links["web"] : undefined;
+  const prUrl =
+    typeof webLink?.["href"] === "string"
+      ? webLink["href"]
+      : typeof resource["url"] === "string"
+        ? resource["url"]
+        : undefined;
+  if (prNumber === undefined && prUrl === undefined) {
+    return undefined;
+  }
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl !== undefined ? { prUrl } : {}),
+  };
+}
+
+function extractMergedPullRequestRef(
+  factory: CompiledFactory,
+  event: InboundEvent,
+): MergedPullRequestRef | undefined {
+  if (event.provider === "github") {
+    if (event.event === "pull_request.closed") {
+      return extractGitHubMergedPr(event.payload, false);
+    }
+    if (event.event === "pull_request") {
+      return extractGitHubMergedPr(event.payload, true);
+    }
+    return undefined;
+  }
+  if (event.provider === "azure-devops") {
+    if (event.event === "git.pullrequest.merged") {
+      return extractAdoMergedPr(event.payload, false);
+    }
+    if (event.event === "git.pullrequest.updated") {
+      return extractAdoMergedPr(event.payload, true);
+    }
+    return undefined;
+  }
+  if (event.provider === "webhook") {
+    const webhookDef =
+      event.webhookName !== undefined ? factory.webhooks[event.webhookName] : undefined;
+    const isGitHub =
+      event.headers?.["x-github-event"] === "pull_request" ||
+      webhookDef?.signatureScheme === "github";
+    if (isGitHub) {
+      const gh = extractGitHubMergedPr(event.payload, true);
+      if (gh !== undefined) {
+        return gh;
+      }
+    }
+    const eventType = event.payload["eventType"];
+    const isAdo =
+      eventType === "git.pullrequest.merged" ||
+      eventType === "git.pullrequest.updated" ||
+      webhookDef?.signatureScheme === "azure-devops";
+    if (isAdo) {
+      if (eventType === "git.pullrequest.merged") {
+        return extractAdoMergedPr(event.payload, false);
+      }
+      if (eventType === "git.pullrequest.updated") {
+        return extractAdoMergedPr(event.payload, true);
+      }
+    }
+  }
+  return undefined;
+}
+
+function artifactMatchesMergedPr(
+  artifact: RunArtifact,
+  ref: MergedPullRequestRef,
+): boolean {
+  if (artifact.kind !== "PULL_REQUEST") {
+    return false;
+  }
+  if (ref.prUrl !== undefined) {
+    const targetUrl = normalizePrUrl(ref.prUrl);
+    const urlCandidates = [
+      artifact.uri,
+      typeof artifact.metadata?.["url"] === "string" ? artifact.metadata["url"] : undefined,
+      typeof artifact.metadata?.["htmlUrl"] === "string" ? artifact.metadata["htmlUrl"] : undefined,
+      typeof artifact.metadata?.["html_url"] === "string" ? artifact.metadata["html_url"] : undefined,
+    ];
+    if (urlCandidates.some((c) => c !== undefined && normalizePrUrl(c) === targetUrl)) {
+      return true;
+    }
+  }
+  if (ref.prNumber !== undefined) {
+    const metaNum =
+      artifact.metadata?.["prNumber"] ??
+      artifact.metadata?.["number"] ??
+      artifact.metadata?.["pullRequestId"];
+    if (typeof metaNum === "number" && metaNum === ref.prNumber) {
+      return true;
+    }
+    if (typeof metaNum === "string" && /^\d+$/.test(metaNum) && Number(metaNum) === ref.prNumber) {
+      return true;
+    }
+    if (artifact.uri !== undefined) {
+      const match = /\/pull(?:request)?\/(\d+)(?:$|[/?#])/i.exec(artifact.uri);
+      if (match !== null && Number.parseInt(match[1] ?? "", 10) === ref.prNumber) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -404,9 +581,11 @@ export interface AutomationRouterOptions {
  */
 export class DefaultAutomationRouter implements AutomationRouter {
   private readonly engine?: BlueprintEngine;
+  private readonly store?: RunStore;
 
   constructor(options: AutomationRouterOptions = {}) {
     this.engine = options.engine;
+    this.store = options.store;
   }
 
   match(factory: CompiledFactory, event: InboundEvent): readonly AutomationMatch[] {
@@ -469,6 +648,34 @@ export class DefaultAutomationRouter implements AutomationRouter {
       });
       created.push(record);
     }
+
+    if (this.store !== undefined) {
+      const mergedPrRef = extractMergedPullRequestRef(factory, event);
+      if (mergedPrRef !== undefined) {
+        const waitingItems = await this.store.listWorkItems({ status: "waiting_human" });
+        for (const item of waitingItems) {
+          if (item.openGateId === undefined) {
+            continue;
+          }
+          if (!item.artifacts.some((artifact) => artifactMatchesMergedPr(artifact, mergedPrRef))) {
+            continue;
+          }
+          const gate = await this.store.getGateCheckpoint(item.openGateId);
+          if (gate === undefined || gate.status !== "open" || gate.gateName !== "handoff") {
+            continue;
+          }
+          const resumed = await this.engine.resumeGate({
+            factory,
+            workItemId: item.id,
+            gateId: gate.id,
+            answer: "merged",
+            answeredBy: "forge-webhook",
+          });
+          created.push(resumed);
+        }
+      }
+    }
+
     return created;
   }
 }

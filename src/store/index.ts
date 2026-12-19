@@ -527,6 +527,7 @@ export class FileRunStore implements RunStore {
     let totalOutputTokens = 0;
     let hookDenials = 0;
     let openGates = 0;
+    let mergedPullRequests = 0;
 
     for (const id of workItemIds) {
       const item = await readJsonFile<WorkItemRecord>(this.workItemFile(id));
@@ -561,6 +562,24 @@ export class FileRunStore implements RunStore {
         }
       }
 
+      if (item !== undefined && item.status === "completed") {
+        const hasMergedPrArtifact = item.artifacts.some(
+          (artifact) =>
+            artifact.kind === "PULL_REQUEST" &&
+            (artifact.metadata?.["state"] === "merged" ||
+              artifact.metadata?.["merged"] === true),
+        );
+        const hasMergedHandoffGate = gates.some(
+          (gate) =>
+            gate.status === "answered" &&
+            gate.gateName === "handoff" &&
+            gate.answer?.trim().toLowerCase() === "merged",
+        );
+        if (hasMergedPrArtifact || hasMergedHandoffGate) {
+          mergedPullRequests += 1;
+        }
+      }
+
       const events = await this.listEvents(id);
       for (const event of events) {
         if (event.type === "hook_denial") {
@@ -568,6 +587,9 @@ export class FileRunStore implements RunStore {
         }
       }
     }
+
+    const costPerMergedPrUsd =
+      mergedPullRequests > 0 ? totalCostUsd / mergedPullRequests : null;
 
     return {
       totalWorkItems,
@@ -579,6 +601,8 @@ export class FileRunStore implements RunStore {
       totalOutputTokens,
       hookDenials,
       openGates,
+      mergedPullRequests,
+      costPerMergedPrUsd,
     };
   }
 }

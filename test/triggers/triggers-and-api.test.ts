@@ -9,6 +9,7 @@ import type {
   FactoryMetricsSummary,
   GateCheckpoint,
   InboundEvent,
+  RunArtifact,
   RunEvent,
   RunStore,
   ScoreRecord,
@@ -186,8 +187,19 @@ class InMemoryTestStore implements RunStore {
     return list.filter((e) => e.timestamp >= since);
   }
 
-  async addArtifact(): Promise<void> {
-    return;
+  async addArtifact(workItemId: string, artifact: RunArtifact): Promise<void> {
+    const existing = this.workItems.get(workItemId);
+    if (existing === undefined) {
+      throw new Error(`Missing work item ${workItemId}`);
+    }
+    const nextArtifacts = existing.artifacts.some((a) => a.id === artifact.id)
+      ? existing.artifacts.map((a) => (a.id === artifact.id ? artifact : a))
+      : [...existing.artifacts, artifact];
+    this.workItems.set(workItemId, {
+      ...existing,
+      artifacts: nextArtifacts,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   async recordScore(score: ScoreRecord): Promise<void> {
@@ -239,6 +251,8 @@ class InMemoryTestStore implements RunStore {
       totalOutputTokens: 1500,
       hookDenials: 1,
       openGates: (await this.listOpenGates()).length,
+      mergedPullRequests: 0,
+      costPerMergedPrUsd: null,
     };
   }
 }
@@ -246,6 +260,7 @@ class InMemoryTestStore implements RunStore {
 class RecordingEngine implements BlueprintEngine {
   readonly startedCalls: Parameters<BlueprintEngine["startWorkItem"]>[0][] = [];
   readonly resumedCalls: Parameters<BlueprintEngine["resumeGate"]>[0][] = [];
+  readonly followupCalls: Parameters<BlueprintEngine["sendFollowup"]>[0][] = [];
   readonly cancelledCalls: Array<{ readonly workItemId: string; readonly reason?: string }> = [];
 
   constructor(private readonly store: InMemoryTestStore) {}
@@ -308,6 +323,29 @@ class RecordingEngine implements BlueprintEngine {
     return this.store.updateWorkItem(params.workItemId, {
       status: "running",
       openGateId: undefined,
+    });
+  }
+
+  async sendFollowup(
+    params: Parameters<BlueprintEngine["sendFollowup"]>[0],
+  ): Promise<WorkItemRecord> {
+    this.followupCalls.push(params);
+    const existing = await this.store.getWorkItem(params.workItemId);
+    if (existing === undefined) {
+      throw new Error(`Work item "${params.workItemId}" not found`);
+    }
+    await this.store.appendEvent({
+      id: `evt-${randomUUID().slice(0, 8)}`,
+      workItemId: params.workItemId,
+      timestamp: new Date().toISOString(),
+      type: "followup_received",
+      payload: {
+        prompt: params.prompt,
+        ...(params.author !== undefined ? { author: params.author } : {}),
+      },
+    });
+    return this.store.updateWorkItem(params.workItemId, {
+      prompt: params.prompt,
     });
   }
 
@@ -1215,11 +1253,170 @@ describe("DefaultFactoryApiServer", () => {
     expect(cancelRes.status).toBe(200);
     expect(((await cancelRes.json()) as WorkItemRecord).status).toBe("cancelled");
 
+    const followupRes = await fetch(
+      `${address.url}/api/v1/work-items/${createdItem.id}/followups`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Please tighten tests", author: "alice" }),
+      },
+    );
+    expect(followupRes.status).toBe(200);
+    expect(engine.followupCalls).toHaveLength(1);
+    expect(engine.followupCalls[0]?.prompt).toBe("Please tighten tests");
+    expect(engine.followupCalls[0]?.author).toBe("alice");
+
+    const badFollowupRes = await fetch(
+      `${address.url}/api/v1/work-items/${createdItem.id}/followups`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "   " }),
+      },
+    );
+    expect(badFollowupRes.status).toBe(400);
+
     const metricsRes = await fetch(`${address.url}/api/v1/metrics`);
     expect(metricsRes.status).toBe(200);
     const metrics = (await metricsRes.json()) as FactoryMetricsSummary;
     expect(metrics.totalWorkItems).toBe(2);
     expect(metrics.totalRuns).toBe(1);
     expect(metrics.openGates).toBe(0);
+  });
+
+  it("auto-resumes open handoff gates on GitHub and Azure DevOps PR-merged events", async () => {
+    const store = new InMemoryTestStore();
+    const engine = new RecordingEngine(store);
+    const router = createAutomationRouter({ engine, store });
+    const factory = createTestFactory();
+
+    const ghItem = await store.createWorkItem({
+      id: "wi-gh-pr",
+      factoryName: factory.name,
+      title: "GitHub PR item",
+      prompt: "Implement GH PR",
+      status: "waiting_human",
+      entryType: "foreman",
+      entryTarget: factory.foremanWorker,
+      openGateId: "gate-gh-handoff",
+      context: {},
+      artifacts: [
+        {
+          id: "art-gh-42",
+          kind: "PULL_REQUEST",
+          title: "PR #42",
+          uri: "https://github.com/acme/turbo/pull/42",
+          metadata: { number: 42 },
+          createdAt: "2026-12-19T12:00:00Z",
+        },
+      ],
+    });
+    await store.saveGateCheckpoint({
+      id: "gate-gh-handoff",
+      workItemId: ghItem.id,
+      stageName: "work",
+      gateName: "handoff",
+      prompt: "Merge PR #42",
+      expectedOutputs: "merged",
+      status: "open",
+      openedAt: "2026-12-19T12:00:00Z",
+    });
+
+    await router.dispatch(factory, {
+      id: "evt-gh-unmerged",
+      provider: "github",
+      event: "pull_request",
+      receivedAt: "2026-12-19T12:01:00Z",
+      payload: {
+        action: "closed",
+        pull_request: {
+          number: 42,
+          html_url: "https://github.com/acme/turbo/pull/42",
+          merged: false,
+        },
+      },
+    });
+    expect(engine.resumedCalls).toHaveLength(0);
+
+    const ghResumed = await router.dispatch(factory, {
+      id: "evt-gh-merged",
+      provider: "github",
+      event: "pull_request.closed",
+      receivedAt: "2026-12-19T12:02:00Z",
+      payload: {
+        action: "closed",
+        pull_request: {
+          number: 42,
+          html_url: "https://github.com/acme/turbo/pull/42",
+          merged: true,
+        },
+      },
+    });
+    expect(ghResumed).toHaveLength(1);
+    expect(engine.resumedCalls).toHaveLength(1);
+    expect(engine.resumedCalls[0]).toMatchObject({
+      workItemId: ghItem.id,
+      gateId: "gate-gh-handoff",
+      answer: "merged",
+      answeredBy: "forge-webhook",
+    });
+
+    const adoItem = await store.createWorkItem({
+      id: "wi-ado-pr",
+      factoryName: factory.name,
+      title: "ADO PR item",
+      prompt: "Implement ADO PR",
+      status: "waiting_human",
+      entryType: "foreman",
+      entryTarget: factory.foremanWorker,
+      openGateId: "gate-ado-handoff",
+      context: {},
+      artifacts: [
+        {
+          id: "art-ado-101",
+          kind: "PULL_REQUEST",
+          title: "PR #101",
+          uri: "https://dev.azure.com/org/project/_git/platform/pullrequest/101",
+          metadata: { pullRequestId: 101 },
+          createdAt: "2026-12-19T12:00:00Z",
+        },
+      ],
+    });
+    await store.saveGateCheckpoint({
+      id: "gate-ado-handoff",
+      workItemId: adoItem.id,
+      stageName: "work",
+      gateName: "handoff",
+      prompt: "Merge PR #101",
+      expectedOutputs: "merged",
+      status: "open",
+      openedAt: "2026-12-19T12:00:00Z",
+    });
+
+    const adoResumed = await router.dispatch(factory, {
+      id: "evt-ado-merged",
+      provider: "azure-devops",
+      event: "git.pullrequest.updated",
+      receivedAt: "2026-12-19T12:03:00Z",
+      payload: {
+        resource: {
+          pullRequestId: 101,
+          status: "completed",
+          _links: {
+            web: {
+              href: "https://dev.azure.com/org/project/_git/platform/pullrequest/101",
+            },
+          },
+        },
+      },
+    });
+    expect(adoResumed).toHaveLength(1);
+    expect(engine.resumedCalls).toHaveLength(2);
+    expect(engine.resumedCalls[1]).toMatchObject({
+      workItemId: adoItem.id,
+      gateId: "gate-ado-handoff",
+      answer: "merged",
+      answeredBy: "forge-webhook",
+    });
   });
 });

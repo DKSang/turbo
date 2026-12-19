@@ -19,6 +19,7 @@ import type {
   HarnessRegistry,
   HookEngine,
   InboundEvent,
+  MergeMethod,
   RunnerManager,
   RunStore,
   ScoreRecord,
@@ -261,9 +262,11 @@ function buildUsageText(): string {
     "  validate [dir]        Validate Factory configuration and report resource counts",
     "  run                   Start a Blueprint work item",
     "  resume                Resume a paused human/merge gate",
+    "  followup              Send a live follow-up steering prompt to a work item",
     "  cancel                Cancel a work item",
     "  trigger               Dispatch an inbound automation event",
     "  pr                    Push branch (with --push) and open/update a forge PR",
+    "  pr-merge              Merge an existing forge pull request",
     "  serve                 Start HTTP webhook/API server and UTC cron scheduler",
     "  inspect               Inspect work items, open gates, or metrics",
     "  score                 Evaluate scorers against a work item",
@@ -342,6 +345,7 @@ function createRuntimeContext(
     deps.automationRouter ??
     createAutomationRouter({
       engine,
+      store,
     });
   const cronScheduler =
     deps.cronScheduler ??
@@ -693,6 +697,49 @@ export async function runCli(
         return { exitCode: 0, stdout: stdoutBuffer, stderr: stderrBuffer };
       }
 
+      case "followup": {
+        assertAllowedFlags(parsed, ["work-item", "prompt", "author"], []);
+        const workItemId = requireFlag(parsed, "work-item");
+        const prompt = requireFlag(parsed, "prompt");
+        const author = getFlag(parsed, "author");
+
+        const factory = await compileFactory();
+        const workItem = await ctx.engine.sendFollowup({
+          factory,
+          workItemId,
+          prompt,
+          ...(author !== undefined ? { author } : {}),
+        });
+
+        const scores: readonly ScoreRecord[] =
+          workItem.status === "completed"
+            ? await ctx.scorerEngine.evaluateEligible({ factory, workItem })
+            : [];
+
+        if (jsonMode) {
+          emitStdout(JSON.stringify({ workItem, scores }, null, 2));
+        } else {
+          emitStdout(
+            [
+              `Work item ${workItem.id}: ${workItem.status}`,
+              ...(workItem.openGateId !== undefined
+                ? [`Open gate: ${workItem.openGateId}`]
+                : []),
+              ...(scores.length > 0
+                ? [`Scores evaluated: ${String(scores.length)}`]
+                : []),
+              ...(workItem.error !== undefined ? [`Error: ${workItem.error}`] : []),
+            ].join("\n"),
+          );
+        }
+
+        return {
+          exitCode: workItem.status === "failed" ? 1 : 0,
+          stdout: stdoutBuffer,
+          stderr: stderrBuffer,
+        };
+      }
+
       case "trigger": {
         assertAllowedFlags(parsed, ["provider", "event", "payload"], []);
         const providerRaw = requireFlag(parsed, "provider");
@@ -829,6 +876,78 @@ export async function runCli(
         return { exitCode: 0, stdout: stdoutBuffer, stderr: stderrBuffer };
       }
 
+      case "pr-merge": {
+        assertAllowedFlags(
+          parsed,
+          ["forge", "owner", "repo", "project", "pr", "method", "title"],
+          [],
+        );
+        const forgeRaw = requireFlag(parsed, "forge");
+        if (forgeRaw !== "github" && forgeRaw !== "azure-devops") {
+          return fail(
+            `Unsupported forge "${forgeRaw}". Expected "github" or "azure-devops".`,
+          );
+        }
+        const forge: ForgeType = forgeRaw;
+        const owner = requireFlag(parsed, "owner");
+        const repoName = requireFlag(parsed, "repo");
+        const project = getFlag(parsed, "project");
+        const prRaw = requireFlag(parsed, "pr");
+        const prNumber = Number(prRaw);
+        if (!Number.isInteger(prNumber) || prNumber <= 0) {
+          return fail(`Invalid "--pr" value "${prRaw}". Expected a positive integer.`);
+        }
+        const methodRaw = getFlag(parsed, "method");
+        let mergeMethod: MergeMethod | undefined;
+        if (methodRaw !== undefined) {
+          if (methodRaw !== "merge" && methodRaw !== "squash" && methodRaw !== "rebase") {
+            return fail(
+              `Unsupported merge method "${methodRaw}". Expected "merge", "squash", or "rebase".`,
+            );
+          }
+          mergeMethod = methodRaw;
+        }
+        const commitTitle = getFlag(parsed, "title");
+
+        const repo: ForgeRepoCoordinate = {
+          forge,
+          owner,
+          repo: repoName,
+          ...(project !== undefined ? { project } : {}),
+        };
+
+        const adapter = ctx.forges.get(forge);
+        const mergeResult = await adapter.mergePullRequest({
+          repo,
+          prNumber,
+          ...(mergeMethod !== undefined ? { mergeMethod } : {}),
+          ...(commitTitle !== undefined ? { commitTitle } : {}),
+        });
+
+        if (jsonMode) {
+          emitStdout(
+            JSON.stringify(
+              {
+                prNumber,
+                ...mergeResult,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          emitStdout(
+            `PR #${String(prNumber)} ${mergeResult.merged ? "merged" : "not merged"}${mergeResult.sha !== undefined ? ` (${mergeResult.sha})` : ""}`,
+          );
+        }
+
+        return {
+          exitCode: mergeResult.merged ? 0 : 1,
+          stdout: stdoutBuffer,
+          stderr: stderrBuffer,
+        };
+      }
+
       case "serve": {
         assertAllowedFlags(parsed, ["port", "host"], []);
         const portRaw = getFlag(parsed, "port");
@@ -938,7 +1057,7 @@ export async function runCli(
             emitStdout(JSON.stringify({ metrics }, null, 2));
           } else {
             emitStdout(
-              `WorkItems=${String(metrics.totalWorkItems)} Runs=${String(metrics.totalRuns)} OpenGates=${String(metrics.openGates)} HookDenials=${String(metrics.hookDenials)} Tokens=${String(metrics.totalInputTokens)}/${String(metrics.totalOutputTokens)} Cost=$${metrics.totalCostUsd.toFixed(4)}`,
+              `WorkItems=${String(metrics.totalWorkItems)} Runs=${String(metrics.totalRuns)} OpenGates=${String(metrics.openGates)} HookDenials=${String(metrics.hookDenials)} Tokens=${String(metrics.totalInputTokens)}/${String(metrics.totalOutputTokens)} Cost=$${metrics.totalCostUsd.toFixed(4)} MergedPRs=${String(metrics.mergedPullRequests)} CostPerMergedPR=${metrics.costPerMergedPrUsd !== null ? `$${metrics.costPerMergedPrUsd.toFixed(4)}` : "n/a"}`,
             );
           }
           return { exitCode: 0, stdout: stdoutBuffer, stderr: stderrBuffer };

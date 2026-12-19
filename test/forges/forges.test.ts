@@ -313,6 +313,25 @@ describe("Forge adapters and registry", () => {
         return;
       }
 
+      const mergeMatch = /^\/repos\/acme\/turbo\/pulls\/(\d+)\/merge$/.exec(parsedUrl.pathname);
+      if (mergeMatch && req.method === "PUT") {
+        const num = Number(mergeMatch[1]);
+        const pr = prs.get(num);
+        if (!pr) {
+          sendJson(res, 404, { message: "Not Found" });
+          return;
+        }
+        pr.state = "closed";
+        pr.merged = true;
+        pr.merged_at = "2026-12-19T05:30:00Z";
+        sendJson(res, 200, {
+          sha: "mergedsha987654",
+          merged: true,
+          message: "Pull Request successfully merged",
+        });
+        return;
+      }
+
       const labelsMatch = /^\/repos\/acme\/turbo\/issues\/(\d+)\/labels$/.exec(parsedUrl.pathname);
       if (labelsMatch && req.method === "POST") {
         const num = Number(labelsMatch[1]);
@@ -742,5 +761,92 @@ describe("Forge adapters and registry", () => {
     expect(partialRegistry.has("github")).toBe(true);
     expect(partialRegistry.has("azure-devops")).toBe(false);
     expect(() => partialRegistry.get("azure-devops")).toThrow(/No forge adapter registered/i);
+  });
+
+  it("merges GitHub and Azure DevOps pull requests via mergePullRequest", async () => {
+    const ghRequests: RecordedRequest[] = [];
+    const ghServer = await startMockServer((req, res, parsedUrl) => {
+      ghRequests.push(req);
+      if (req.method === "PUT" && parsedUrl.pathname === "/repos/acme/turbo/pulls/42/merge") {
+        sendJson(res, 200, {
+          sha: "ghmergedsha111",
+          merged: true,
+          message: "Pull Request successfully merged",
+        });
+        return;
+      }
+      sendJson(res, 404, { message: "Not Found" });
+    });
+    servers.push(ghServer);
+
+    const ghAdapter = new GitHubForgeAdapter({
+      apiBaseUrl: ghServer.baseUrl,
+      tokenProvider: () => "ghp_merge_token",
+    });
+    const ghMerged = await ghAdapter.mergePullRequest({
+      repo: { forge: "github", owner: "acme", repo: "turbo" },
+      prNumber: 42,
+      mergeMethod: "squash",
+      commitTitle: "feat: squash merge PR #42",
+    });
+    expect(ghMerged).toEqual({
+      merged: true,
+      sha: "ghmergedsha111",
+    });
+    expect(ghRequests[0]?.body).toEqual({
+      merge_method: "squash",
+      commit_title: "feat: squash merge PR #42",
+    });
+
+    const adoRequests: RecordedRequest[] = [];
+    const adoServer = await startMockServer((req, res, parsedUrl) => {
+      adoRequests.push(req);
+      const prPath = "/org/project/_apis/git/repositories/platform/pullrequests/101";
+      if (req.method === "GET" && parsedUrl.pathname === prPath) {
+        sendJson(res, 200, {
+          pullRequestId: 101,
+          title: "ADO PR",
+          status: "active",
+          lastMergeSourceCommit: { commitId: "adosourcecommit222" },
+        });
+        return;
+      }
+      if (req.method === "PATCH" && parsedUrl.pathname === prPath) {
+        sendJson(res, 200, {
+          pullRequestId: 101,
+          title: "ADO PR",
+          status: "completed",
+          lastMergeSourceCommit: { commitId: "adosourcecommit222" },
+          lastMergeCommit: { commitId: "adomergedcommit333" },
+        });
+        return;
+      }
+      sendJson(res, 404, { message: "Not Found" });
+    });
+    servers.push(adoServer);
+
+    const adoAdapter = new AzureDevOpsForgeAdapter({
+      apiBaseUrl: adoServer.baseUrl,
+      tokenProvider: () => "ado_merge_pat",
+    });
+    const adoMerged = await adoAdapter.mergePullRequest({
+      repo: { forge: "azure-devops", owner: "org/project", repo: "platform" },
+      prNumber: 101,
+      mergeMethod: "rebase",
+      commitTitle: "feat: rebase ADO PR #101",
+    });
+    expect(adoMerged).toEqual({
+      merged: true,
+      sha: "adomergedcommit333",
+    });
+    expect(adoRequests).toHaveLength(2);
+    expect(adoRequests[1]?.body).toEqual({
+      status: "completed",
+      lastMergeSourceCommit: { commitId: "adosourcecommit222" },
+      completionOptions: {
+        mergeStrategy: "rebase",
+        mergeCommitMessage: "feat: rebase ADO PR #101",
+      },
+    });
   });
 });

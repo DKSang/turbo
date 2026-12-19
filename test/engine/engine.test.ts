@@ -562,7 +562,112 @@ describe("FileRunStore", () => {
       totalOutputTokens: 175,
       hookDenials: 2,
       openGates: 1,
+      mergedPullRequests: 0,
+      costPerMergedPrUsd: null,
     });
+  });
+
+  it("computes mergedPullRequests and costPerMergedPrUsd in getMetricsSummary()", async () => {
+    const stateDir = await makeTempDir("open-factory-roi-");
+    const store = createRunStore(stateDir);
+
+    await store.createWorkItem({
+      id: "wi-merged-artifact",
+      factoryName: "test-factory",
+      title: "Merged via artifact",
+      prompt: "Ship PR 1",
+      status: "completed",
+      entryType: "foreman",
+      entryTarget: "foreman",
+      context: {},
+      artifacts: [
+        {
+          id: "pr-1",
+          kind: "PULL_REQUEST",
+          title: "PR #1",
+          uri: "https://github.com/acme/turbo/pull/1",
+          metadata: { number: 1, state: "merged", merged: true },
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      completedAt: "2026-01-01T00:01:00.000Z",
+    });
+    await store.recordWorkerRun({
+      runId: "run-a",
+      workItemId: "wi-merged-artifact",
+      workerName: "task-worker",
+      driver: "agy",
+      model: "gemini-2.5-pro",
+      sessionId: "sess-a",
+      status: "completed",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      finishedAt: "2026-01-01T00:01:00.000Z",
+      usage: { inputTokens: 100, outputTokens: 50, totalCostUsd: 0.6 },
+    });
+
+    await store.createWorkItem({
+      id: "wi-merged-gate",
+      factoryName: "test-factory",
+      title: "Merged via handoff gate",
+      prompt: "Ship PR 2",
+      status: "completed",
+      entryType: "foreman",
+      entryTarget: "foreman",
+      context: {},
+      artifacts: [],
+      completedAt: "2026-01-01T00:02:00.000Z",
+    });
+    await store.saveGateCheckpoint({
+      id: "gate-handoff-2",
+      workItemId: "wi-merged-gate",
+      stageName: "work",
+      gateName: "handoff",
+      prompt: "Merge?",
+      expectedOutputs: "merged",
+      status: "answered",
+      openedAt: "2026-01-01T00:01:00.000Z",
+      answeredAt: "2026-01-01T00:02:00.000Z",
+      answer: "merged",
+      answeredBy: "forge-webhook",
+    });
+    await store.recordWorkerRun({
+      runId: "run-b",
+      workItemId: "wi-merged-gate",
+      workerName: "task-worker",
+      driver: "agy",
+      model: "gemini-2.5-pro",
+      sessionId: "sess-b",
+      status: "completed",
+      startedAt: "2026-01-01T00:01:00.000Z",
+      finishedAt: "2026-01-01T00:02:00.000Z",
+      usage: { inputTokens: 100, outputTokens: 50, totalCostUsd: 0.4 },
+    });
+
+    await store.createWorkItem({
+      id: "wi-open-not-completed",
+      factoryName: "test-factory",
+      title: "Still open",
+      prompt: "Ship PR 3",
+      status: "waiting_human",
+      entryType: "foreman",
+      entryTarget: "foreman",
+      context: {},
+      artifacts: [
+        {
+          id: "pr-3",
+          kind: "PULL_REQUEST",
+          title: "PR #3",
+          uri: "https://github.com/acme/turbo/pull/3",
+          metadata: { number: 3, state: "merged", merged: true },
+          createdAt: "2026-01-01T00:02:00.000Z",
+        },
+      ],
+    });
+
+    const summary = await store.getMetricsSummary();
+    expect(summary.mergedPullRequests).toBe(2);
+    expect(summary.totalCostUsd).toBeCloseTo(1.0);
+    expect(summary.costPerMergedPrUsd).toBeCloseTo(0.5);
   });
 });
 
@@ -1263,5 +1368,144 @@ describe("DefaultBlueprintEngine", () => {
       "implement",
       "review",
     ]);
+  });
+
+  it("supports live sendFollowup steering on paused and completed work items with warm session resume", async () => {
+    const stateDir = await makeTempDir("open-factory-followup-");
+    const store = createRunStore(stateDir);
+    const runtime = createTestRuntime((input) => {
+      if (input.prompt.includes("Human Follow-up")) {
+        const shouldTransition = input.prompt.includes("Transition back to work");
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Applied follow-up fix and updated PR",
+          transition: shouldTransition
+            ? {
+                toStage: "work",
+                summary: "Updated PR after follow-up",
+                outputs: {
+                  artifacts: [
+                    {
+                      id: "pr-followup-1",
+                      kind: "PULL_REQUEST",
+                      title: "PR #88",
+                      uri: "https://github.com/acme/turbo/pull/88",
+                      metadata: { number: 88, state: "open" },
+                    },
+                  ],
+                },
+              }
+            : undefined,
+          durationMs: 2,
+        };
+      }
+      if (input.prompt.includes("Human Answer: merged")) {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Gate approved, completing work item",
+          transition: { toStage: "end" },
+          durationMs: 2,
+        };
+      }
+      if (input.stageName === "review") {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "review passed",
+          transition: { toStage: "end" },
+          durationMs: 2,
+        };
+      }
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: `ok:${input.stageName ?? "root"}`,
+        durationMs: 2,
+      };
+    });
+
+    const engine = createBlueprintEngine({
+      store,
+      runners: runtime.runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+    });
+    const factory = makeFactory({
+      blueprint: makeWarpCoreBlueprint({ withHandoffGate: true }),
+    });
+
+    const paused = await engine.startWorkItem({
+      factory,
+      prompt: "Implement feature with PR handoff gate",
+    });
+    expect(paused.status).toBe("waiting_human");
+    expect(paused.openGateId).toBeDefined();
+
+    const firstTurnCount = runtime.turns.length;
+    const afterPausedFollowup = await engine.sendFollowup({
+      factory,
+      workItemId: paused.id,
+      prompt: "Also add edge case test and update PR #88",
+      author: "operator",
+    });
+    expect(afterPausedFollowup.status).toBe("waiting_human");
+    expect(afterPausedFollowup.openGateId).toBe(paused.openGateId);
+
+    const followupTurn = runtime.turns[firstTurnCount];
+    expect(followupTurn?.resumeSession).toBe(true);
+    expect(followupTurn?.sessionId).toBe(paused.activeSessionId);
+    expect(followupTurn?.prompt).toContain("Human Follow-up (from operator):");
+
+    const eventsAfterPaused = await store.listEvents(paused.id);
+    expect(
+      eventsAfterPaused.some(
+        (e) =>
+          e.type === "followup_received" &&
+          e.payload["author"] === "operator",
+      ),
+    ).toBe(true);
+
+    const afterTransitionFollowup = await engine.sendFollowup({
+      factory,
+      workItemId: paused.id,
+      prompt: "Transition back to work and publish PR #88 artifact",
+      author: "operator",
+    });
+    expect(afterTransitionFollowup.status).toBe("waiting_human");
+    expect(afterTransitionFollowup.openGateId).toBeDefined();
+    expect(afterTransitionFollowup.openGateId).not.toBe(paused.openGateId);
+    expect(afterTransitionFollowup.artifacts).toHaveLength(1);
+    expect(afterTransitionFollowup.artifacts[0]?.kind).toBe("PULL_REQUEST");
+
+    const completed = await engine.resumeGate({
+      factory,
+      workItemId: paused.id,
+      gateId: afterTransitionFollowup.openGateId!,
+      answer: "merged",
+      answeredBy: "operator",
+    });
+    expect(completed.status).toBe("completed");
+
+    const singleWorkerItem = await engine.startWorkItem({
+      factory,
+      entryWorker: "task-worker",
+      prompt: "Initial single-worker task",
+    });
+    expect(singleWorkerItem.status).toBe("completed");
+
+    const beforeSingleFollowup = runtime.turns.length;
+    const afterCompletedFollowup = await engine.sendFollowup({
+      factory,
+      workItemId: singleWorkerItem.id,
+      prompt: "Add final polish",
+      author: "reviewer",
+    });
+    expect(afterCompletedFollowup.status).toBe("completed");
+    expect(runtime.turns[beforeSingleFollowup]?.resumeSession).toBe(true);
+    expect(runtime.turns[beforeSingleFollowup]?.sessionId).toBe(
+      singleWorkerItem.activeSessionId,
+    );
   });
 });

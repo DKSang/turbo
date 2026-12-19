@@ -510,6 +510,32 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
       return;
     }
 
+    if (tail.length === 2 && tail[1] === "followups") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const item = await this.options.store.getWorkItem(workItemId);
+      if (item === undefined) {
+        sendJson(res, 404, { error: `Work item "${workItemId}" not found` });
+        return;
+      }
+      const body = parseJsonObject(await readRawBody(req, this.maxBodyBytes), false);
+      const prompt = readOptionalString(body, "prompt");
+      if (prompt === undefined || prompt.trim().length === 0) {
+        throw new BadRequestError('Field "prompt" is required');
+      }
+      const author = readOptionalString(body, "author");
+      const updated = await this.options.engine.sendFollowup({
+        factory: this.options.factory,
+        workItemId,
+        prompt,
+        ...(author !== undefined ? { author } : {}),
+      });
+      sendJson(res, 200, updated);
+      return;
+    }
+
     if (tail.length === 4 && tail[1] === "gates" && tail[3] === "resume") {
       if (method !== "POST") {
         sendJson(res, 405, { error: "Method not allowed" });

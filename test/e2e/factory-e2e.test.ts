@@ -535,7 +535,7 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
       harnesses,
       hooks,
     });
-    const automationRouter = new DefaultAutomationRouter({ engine });
+    const automationRouter = new DefaultAutomationRouter({ engine, store });
     const webhookIngress = new DefaultWebhookIngress({
       resolveSecret: () => undefined,
     });
@@ -662,6 +662,8 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
       expect(metrics.byStatus.completed).toBe(1);
       expect(metrics.openGates).toBe(0);
       expect(metrics.totalInputTokens).toBeGreaterThan(0);
+      expect(metrics.mergedPullRequests).toBe(1);
+      expect(metrics.costPerMergedPrUsd).toBeCloseTo(metrics.totalCostUsd);
     } finally {
       await apiServer.stop();
     }
@@ -712,7 +714,7 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
       harnesses,
       hooks,
     });
-    const automationRouter = new DefaultAutomationRouter({ engine });
+    const automationRouter = new DefaultAutomationRouter({ engine, store });
     const cronScheduler = new DefaultCronScheduler({
       router: automationRouter,
       pollIntervalMs: 0,
@@ -764,6 +766,14 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
         });
         return;
       }
+      if (method === "PUT" && url.endsWith("/pulls/42/merge")) {
+        writeJsonResponse(res, 200, {
+          sha: commitSha,
+          merged: true,
+          message: "Pull Request successfully merged",
+        });
+        return;
+      }
       writeJsonResponse(res, 404, { message: "Not found" });
     });
 
@@ -785,6 +795,25 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
           sourceRefName: body["sourceRefName"],
           targetRefName: body["targetRefName"],
           lastMergeSourceCommit: { commitId: commitSha },
+        });
+        return;
+      }
+      if (method === "GET" && url.includes("/pullrequests/77?")) {
+        writeJsonResponse(res, 200, {
+          pullRequestId: 77,
+          title: "feat(e2e): ado pr",
+          status: "active",
+          lastMergeSourceCommit: { commitId: commitSha },
+        });
+        return;
+      }
+      if (method === "PATCH" && url.includes("/pullrequests/77?")) {
+        writeJsonResponse(res, 200, {
+          pullRequestId: 77,
+          title: "feat(e2e): ado pr",
+          status: "completed",
+          lastMergeSourceCommit: { commitId: commitSha },
+          lastMergeCommit: { commitId: commitSha },
         });
         return;
       }
@@ -933,6 +962,104 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
       };
       expect(adoPrOut.pullRequest.number).toBe(77);
       expect(adoRequests.some((r) => r.method === "POST")).toBe(true);
+
+      const ghMergeCli = await runCli(
+        [
+          "pr-merge",
+          "--forge",
+          "github",
+          "--owner",
+          "open-factory",
+          "--repo",
+          "turbo",
+          "--pr",
+          "42",
+          "--method",
+          "squash",
+          "--json",
+        ],
+        { forges },
+      );
+      expect(ghMergeCli.exitCode).toBe(0);
+      const ghMergeOut = JSON.parse(ghMergeCli.stdout) as {
+        readonly prNumber: number;
+        readonly merged: boolean;
+        readonly sha?: string;
+      };
+      expect(ghMergeOut).toEqual({
+        prNumber: 42,
+        merged: true,
+        sha: commitSha,
+      });
+
+      const adoMergeCli = await runCli(
+        [
+          "pr-merge",
+          "--forge",
+          "azure-devops",
+          "--owner",
+          "open-factory",
+          "--project",
+          "core-proj",
+          "--repo",
+          "turbo-enterprise",
+          "--pr",
+          "77",
+          "--method",
+          "merge",
+          "--json",
+        ],
+        { forges },
+      );
+      expect(adoMergeCli.exitCode).toBe(0);
+      const adoMergeOut = JSON.parse(adoMergeCli.stdout) as {
+        readonly prNumber: number;
+        readonly merged: boolean;
+        readonly sha?: string;
+      };
+      expect(adoMergeOut).toEqual({
+        prNumber: 77,
+        merged: true,
+        sha: commitSha,
+      });
+
+      const cronItemId = cronItems[0]!.id;
+      const followupCli = await runCli(
+        [
+          "followup",
+          "--factory",
+          repoDir,
+          "--state-dir",
+          stateDir,
+          "--work-item",
+          cronItemId,
+          "--prompt",
+          "Verify nightly QA summary",
+          "--author",
+          "operator",
+          "--json",
+        ],
+        {
+          cwd: repoDir,
+          store,
+          engine,
+          harnesses,
+          runners,
+          hooks,
+          repoPaths: {
+            "github:open-factory/turbo": repoDir,
+            "azure-devops:open-factory/core-proj/turbo-enterprise": adoRepoDir,
+          },
+        },
+      );
+      expect(followupCli.exitCode).toBe(0);
+      const followupOut = JSON.parse(followupCli.stdout) as {
+        readonly workItem: { readonly id: string; readonly status: string };
+      };
+      expect(followupOut.workItem.id).toBe(cronItemId);
+      expect(followupOut.workItem.status).toBe("completed");
+      const followupEvents = await store.listEvents(cronItemId);
+      expect(followupEvents.some((e) => e.type === "followup_received")).toBe(true);
 
       const scorerEngine = new DefaultScorerEngine({
         store,

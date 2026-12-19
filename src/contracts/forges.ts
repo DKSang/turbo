@@ -47,6 +47,15 @@ export interface PostCommentParams {
   readonly body: string;
 }
 
+export type MergeMethod = "merge" | "squash" | "rebase";
+
+export interface MergePullRequestParams {
+  readonly repo: ForgeRepoCoordinate;
+  readonly prNumber: number;
+  readonly mergeMethod?: MergeMethod;
+  readonly commitTitle?: string;
+}
+
 export interface ForgeAdapter {
   readonly forge: ForgeType;
   pushBranch(params: PushBranchParams): Promise<{
@@ -58,6 +67,10 @@ export interface ForgeAdapter {
   postComment(params: PostCommentParams): Promise<{
     readonly commentId: string;
     readonly url?: string;
+  }>;
+  mergePullRequest(params: MergePullRequestParams): Promise<{
+    readonly merged: boolean;
+    readonly sha?: string;
   }>;
 }
 

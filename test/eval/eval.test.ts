@@ -250,6 +250,8 @@ class InMemoryRunStore implements RunStore {
       totalOutputTokens: 0,
       hookDenials: 0,
       openGates: 0,
+      mergedPullRequests: 0,
+      costPerMergedPrUsd: null,
     };
   }
 }
@@ -728,6 +730,7 @@ describe("DefaultBenchmarkRunner", () => {
     const engine: BlueprintEngine = {
       startWorkItem,
       resumeGate: vi.fn(),
+      sendFollowup: vi.fn(),
       cancelWorkItem: vi.fn(),
     };
     const scorerEngine = new DefaultScorerEngine({
@@ -812,6 +815,7 @@ describe("DefaultBenchmarkRunner", () => {
         return wi;
       },
       resumeGate: vi.fn(),
+      sendFollowup: vi.fn(),
       cancelWorkItem: vi.fn(),
     };
 
@@ -1077,6 +1081,7 @@ describe("DefaultSelfImprovementLoop", () => {
       }),
       getPullRequest: vi.fn(),
       postComment: vi.fn(),
+      mergePullRequest: vi.fn(),
     };
     const forges: ForgeRegistry = {
       get: () => forgeAdapter,

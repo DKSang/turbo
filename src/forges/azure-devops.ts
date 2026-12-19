@@ -1,6 +1,8 @@
 import type {
   ForgeAdapter,
   ForgeRepoCoordinate,
+  MergeMethod,
+  MergePullRequestParams,
   PostCommentParams,
   PullRequestInfo,
   PullRequestSpec,
@@ -47,6 +49,18 @@ function stripRefsHeads(refName: string | undefined): string {
   return refName.startsWith(REFS_HEADS_PREFIX)
     ? refName.slice(REFS_HEADS_PREFIX.length)
     : refName;
+}
+
+function mapAdoMergeStrategy(method: MergeMethod | undefined): string {
+  switch (method) {
+    case "squash":
+      return "squash";
+    case "rebase":
+      return "rebase";
+    case "merge":
+    case undefined:
+      return "noFastForward";
+  }
 }
 
 /**
@@ -264,6 +278,87 @@ export class AzureDevOpsForgeAdapter implements ForgeAdapter {
     return url === undefined
       ? { commentId: String(idValue) }
       : { commentId: String(idValue), url };
+  }
+
+  async mergePullRequest(
+    params: MergePullRequestParams,
+  ): Promise<{ readonly merged: boolean; readonly sha?: string }> {
+    assertForgeMatch(this.forge, params.repo.forge);
+    assertPositivePrNumber(this.forge, params.prNumber);
+    const { org, project } = this.resolveOrgAndProject(params.repo);
+    const token = this.resolveToken();
+    const secrets = this.buildSecretsList(token);
+    const headers = this.buildHeaders(token);
+    const prsBaseUrl = this.pullRequestsBaseUrl(org, project, params.repo.repo);
+    const prUrl = `${prsBaseUrl}/${params.prNumber}?api-version=${ADO_API_VERSION}`;
+
+    const currentPr = await requestJson({
+      forge: this.forge,
+      fetchImpl: this.fetchImpl,
+      url: prUrl,
+      method: "GET",
+      headers,
+      secrets,
+    });
+    if (!isRecord(currentPr)) {
+      throw new ForgeError(this.forge, "Azure DevOps pull request response was malformed", {
+        code: "INVALID_RESPONSE",
+      });
+    }
+    const sourceCommit = readRecord(currentPr, "lastMergeSourceCommit");
+    const sourceCommitId = sourceCommit ? readString(sourceCommit, "commitId") : undefined;
+    if (sourceCommitId === undefined || sourceCommitId.length === 0) {
+      throw new ForgeError(
+        this.forge,
+        "Azure DevOps pull request missing lastMergeSourceCommit.commitId",
+        { code: "INVALID_RESPONSE" },
+      );
+    }
+
+    const completionOptions: Record<string, unknown> = {
+      mergeStrategy: mapAdoMergeStrategy(params.mergeMethod),
+      ...(params.commitTitle !== undefined && params.commitTitle.trim().length > 0
+        ? { mergeCommitMessage: params.commitTitle }
+        : {}),
+    };
+
+    const updatedRaw = await requestJson({
+      forge: this.forge,
+      fetchImpl: this.fetchImpl,
+      url: prUrl,
+      method: "PATCH",
+      headers,
+      body: {
+        status: "completed",
+        lastMergeSourceCommit: { commitId: sourceCommitId },
+        completionOptions,
+      },
+      secrets,
+    });
+
+    if (!isRecord(updatedRaw)) {
+      throw new ForgeError(
+        this.forge,
+        "Azure DevOps merge pull request response was malformed",
+        { code: "INVALID_RESPONSE" },
+      );
+    }
+    const status = readString(updatedRaw, "status");
+    if (status === undefined) {
+      throw new ForgeError(
+        this.forge,
+        "Azure DevOps merge pull request response missing status",
+        { code: "INVALID_RESPONSE" },
+      );
+    }
+    const mergeCommit = readRecord(updatedRaw, "lastMergeCommit");
+    const sha =
+      (mergeCommit ? readString(mergeCommit, "commitId") : undefined) ??
+      sourceCommitId;
+    return {
+      merged: status === "completed",
+      ...(sha.length > 0 ? { sha } : {}),
+    };
   }
 
   private resolveOrgAndProject(repo: ForgeRepoCoordinate): {

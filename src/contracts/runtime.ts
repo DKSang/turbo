@@ -280,6 +280,8 @@ export interface FactoryMetricsSummary {
   readonly totalOutputTokens: number;
   readonly hookDenials: number;
   readonly openGates: number;
+  readonly mergedPullRequests: number;
+  readonly costPerMergedPrUsd: number | null;
 }
 
 export interface RunStore {
@@ -330,6 +332,12 @@ export interface BlueprintEngine {
     readonly gateId: string;
     readonly answer: string;
     readonly answeredBy?: string;
+  }): Promise<WorkItemRecord>;
+  sendFollowup(params: {
+    readonly factory: CompiledFactory;
+    readonly workItemId: string;
+    readonly prompt: string;
+    readonly author?: string;
   }): Promise<WorkItemRecord>;
   cancelWorkItem(workItemId: string, reason?: string): Promise<WorkItemRecord>;
 }

@@ -1,6 +1,7 @@
 import type {
   ForgeAdapter,
   ForgeRepoCoordinate,
+  MergePullRequestParams,
   PostCommentParams,
   PullRequestInfo,
   PullRequestSpec,
@@ -239,6 +240,50 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return url === undefined
       ? { commentId: String(idValue) }
       : { commentId: String(idValue), url };
+  }
+
+  async mergePullRequest(
+    params: MergePullRequestParams,
+  ): Promise<{ readonly merged: boolean; readonly sha?: string }> {
+    assertForgeMatch(this.forge, params.repo.forge);
+    assertPositivePrNumber(this.forge, params.prNumber);
+    const token = this.resolveToken();
+    const headers = this.buildHeaders(token);
+    const repoPath = this.repoPath(params.repo);
+
+    const body: Record<string, unknown> = {};
+    if (params.mergeMethod !== undefined) {
+      body["merge_method"] = params.mergeMethod;
+    }
+    if (params.commitTitle !== undefined && params.commitTitle.trim().length > 0) {
+      body["commit_title"] = params.commitTitle;
+    }
+
+    const raw = await requestJson({
+      forge: this.forge,
+      fetchImpl: this.fetchImpl,
+      url: `${this.apiBaseUrl}${repoPath}/pulls/${params.prNumber}/merge`,
+      method: "PUT",
+      headers,
+      body,
+      secrets: [token],
+    });
+
+    if (!isRecord(raw)) {
+      throw new ForgeError(this.forge, "GitHub merge pull request response was malformed", {
+        code: "INVALID_RESPONSE",
+      });
+    }
+    const merged = readBoolean(raw, "merged");
+    if (merged === undefined) {
+      throw new ForgeError(
+        this.forge,
+        "GitHub merge pull request response missing merged flag",
+        { code: "INVALID_RESPONSE" },
+      );
+    }
+    const sha = readString(raw, "sha");
+    return sha !== undefined && sha.length > 0 ? { merged, sha } : { merged };
   }
 
   private resolveToken(): string {
