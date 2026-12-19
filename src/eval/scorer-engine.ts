@@ -5,6 +5,7 @@ import type {
   CompiledWorker,
   HarnessDriver,
   HarnessRegistry,
+  HookEngine,
   PreparedHookSession,
   RunEvent,
   RunnerManager,
@@ -15,6 +16,11 @@ import type {
   WorkerRunRecord,
   WorkItemRecord,
 } from "../contracts/index.js";
+import {
+  formatRunTraceExcerpts,
+  loadRunTraceExcerpts,
+  type RunTraceExcerpt,
+} from "./traces.js";
 
 export interface ScorerJudgeInput {
   readonly factory: CompiledFactory;
@@ -41,6 +47,7 @@ export interface DefaultScorerEngineOptions {
   readonly judge?: ScorerJudgeExecutor;
   readonly harnesses?: HarnessRegistry;
   readonly runners?: RunnerManager;
+  readonly hooks?: HookEngine;
   readonly defaultDriver?: HarnessDriver;
   readonly defaultModel?: string;
   readonly idFactory?: () => string;
@@ -194,6 +201,7 @@ function buildScorerPrompt(
   workItem: WorkItemRecord,
   runs: readonly WorkerRunRecord[],
   events: readonly RunEvent[],
+  traces: readonly RunTraceExcerpt[],
 ): string {
   const labelsBlock = scorer.labels
     .map((entry) => {
@@ -219,7 +227,7 @@ function buildScorerPrompt(
     payload: event.payload,
   }));
 
-  return [
+  const sections = [
     `Scorer: ${scorer.name} (${scorer.slug})`,
     "",
     "Rubric:",
@@ -248,9 +256,18 @@ function buildScorerPrompt(
     "",
     "Events:",
     JSON.stringify(eventsSummary, null, 2),
+  ];
+
+  if (traces.length > 0) {
+    sections.push("", "Run transcripts and diffs:", formatRunTraceExcerpts(traces));
+  }
+
+  sections.push(
     "",
     'Respond with strictly one JSON object: {"label":"<allowed label>","rationale":"<concise rationale>"}',
-  ].join("\n");
+  );
+
+  return sections.join("\n");
 }
 
 function createEmptyHookSession(
@@ -324,6 +341,7 @@ export class DefaultScorerEngine implements ScorerEngine {
   private readonly judge?: ScorerJudgeExecutor;
   private readonly harnesses?: HarnessRegistry;
   private readonly runners?: RunnerManager;
+  private readonly hooks?: HookEngine;
   private readonly defaultDriver: HarnessDriver;
   private readonly defaultModel?: string;
   private readonly idFactory: () => string;
@@ -334,6 +352,7 @@ export class DefaultScorerEngine implements ScorerEngine {
     this.judge = options.judge;
     this.harnesses = options.harnesses;
     this.runners = options.runners;
+    this.hooks = options.hooks;
     this.defaultDriver = options.defaultDriver ?? "claude-code";
     this.defaultModel = options.defaultModel;
     this.idFactory = options.idFactory ?? (() => randomUUID());
@@ -371,7 +390,8 @@ export class DefaultScorerEngine implements ScorerEngine {
       );
     }
 
-    const prompt = buildScorerPrompt(scorer, workItem, runs, events);
+    const traces = await loadRunTraceExcerpts(this.store, workItem.id, runs);
+    const prompt = buildScorerPrompt(scorer, workItem, runs, events, traces);
     const model = scorer.model ?? this.defaultModel;
     const startedAtMs = this.now().getTime();
     const judgeOutput = await this.invokeJudge({
@@ -467,9 +487,9 @@ export class DefaultScorerEngine implements ScorerEngine {
       requiredRepos: [],
     });
 
+    let hookSession: PreparedHookSession | undefined;
     try {
       const sessionId = this.idFactory();
-      const hooks = createEmptyHookSession(sessionId, input.workItem.id);
       const worker: CompiledWorker = {
         name: `scorer:${input.scorer.slug}`,
         description: input.scorer.description,
@@ -484,6 +504,17 @@ export class DefaultScorerEngine implements ScorerEngine {
         prompt: input.scorer.rubric,
         skillPaths: [],
       };
+      const hooks =
+        this.hooks !== undefined
+          ? (hookSession = await this.hooks.prepare({
+              factory: input.factory,
+              worker,
+              workItemId: input.workItem.id,
+              sessionId,
+              workspaceDir: lease.workDir,
+              preparedRepos: lease.repos,
+            }))
+          : createEmptyHookSession(sessionId, input.workItem.id);
       const turnResult = await this.harnesses
         .get(this.defaultDriver)
         .runTurn({
@@ -509,7 +540,13 @@ export class DefaultScorerEngine implements ScorerEngine {
         durationMs: turnResult.durationMs,
       };
     } finally {
-      await lease.dispose();
+      try {
+        if (hookSession !== undefined) {
+          await hookSession.dispose();
+        }
+      } finally {
+        await lease.dispose();
+      }
     }
   }
 }

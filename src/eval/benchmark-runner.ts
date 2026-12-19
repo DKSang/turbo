@@ -202,6 +202,18 @@ function buildCorrectnessScorer(
   };
 }
 
+function computePercentile(
+  sortedValues: readonly number[],
+  percentile: number,
+): number {
+  if (sortedValues.length === 0) {
+    return 0;
+  }
+  const rank = Math.ceil((percentile / 100) * sortedValues.length) - 1;
+  const clampedIndex = Math.max(0, Math.min(sortedValues.length - 1, rank));
+  return sortedValues[clampedIndex] ?? 0;
+}
+
 function computeVariantMetrics(
   configName: string,
   results: readonly BenchmarkTaskResult[],
@@ -214,6 +226,15 @@ function computeVariantMetrics(
     0,
   );
   const totalCostUsd = results.reduce((sum, entry) => sum + entry.costUsd, 0);
+  const sortedDurations = results
+    .map((entry) => entry.durationMs)
+    .sort((a, b) => a - b);
+  const p50DurationMs = computePercentile(sortedDurations, 50);
+  const p95DurationMs = computePercentile(sortedDurations, 95);
+  const maxDurationMs =
+    sortedDurations.length === 0
+      ? 0
+      : (sortedDurations[sortedDurations.length - 1] ?? 0);
 
   return {
     configName,
@@ -222,8 +243,39 @@ function computeVariantMetrics(
     passRate: totalTasks === 0 ? 0 : passedTasks / totalTasks,
     avgScore: totalTasks === 0 ? 0 : totalScore / totalTasks,
     avgDurationMs: totalTasks === 0 ? 0 : totalDurationMs / totalTasks,
+    p50DurationMs,
+    p95DurationMs,
+    maxDurationMs,
+    durationBallooned: false,
     totalCostUsd,
   };
+}
+
+function applyDurationBallooningFlags(
+  variants: readonly BenchmarkVariantMetrics[],
+): readonly BenchmarkVariantMetrics[] {
+  const passingAvgs = variants
+    .filter((variant) => variant.passedTasks > 0)
+    .map((variant) => variant.avgDurationMs);
+  const fastestPassingAvg =
+    passingAvgs.length > 0 ? Math.min(...passingAvgs) : undefined;
+
+  return variants.map((variant) => {
+    const p50 = variant.p50DurationMs ?? 0;
+    const p95 = variant.p95DurationMs ?? 0;
+    const max = variant.maxDurationMs ?? 0;
+    const crossVariantBallooned =
+      fastestPassingAvg !== undefined &&
+      fastestPassingAvg >= 50 &&
+      (variant.avgDurationMs > 3 * fastestPassingAvg ||
+        p95 > 3 * fastestPassingAvg);
+    const intraVariantBallooned =
+      variant.totalTasks >= 3 && p50 > 0 && max > 3 * p50;
+    return {
+      ...variant,
+      durationBallooned: crossVariantBallooned || intraVariantBallooned,
+    };
+  });
 }
 
 function escapeMarkdownCell(value: string): string {
@@ -244,13 +296,28 @@ export function formatBenchmarkReportMarkdown(
     "",
     "## Variant Summary",
     "",
-    "| Config | Passed | Pass Rate | Avg Score | Avg Duration (ms) | Total Cost (USD) |",
-    "| --- | --- | --- | --- | --- | --- |",
+    "| Config | Passed | Pass Rate | Avg Score | Avg Duration (ms) | P50 (ms) | P95 (ms) | Max (ms) | Total Cost (USD) | Status |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
 
+  const ballooningConfigs: string[] = [];
   for (const variant of report.variants) {
+    const p50 = Math.round(variant.p50DurationMs ?? 0);
+    const p95 = Math.round(variant.p95DurationMs ?? 0);
+    const max = Math.round(variant.maxDurationMs ?? 0);
+    const statusFlag = variant.durationBallooned === true ? "[BALLOONING]" : "OK";
+    if (variant.durationBallooned === true) {
+      ballooningConfigs.push(variant.configName);
+    }
     lines.push(
-      `| ${escapeMarkdownCell(variant.configName)} | ${String(variant.passedTasks)}/${String(variant.totalTasks)} | ${(variant.passRate * 100).toFixed(1)}% | ${variant.avgScore.toFixed(2)} | ${Math.round(variant.avgDurationMs)} | $${variant.totalCostUsd.toFixed(4)} |`,
+      `| ${escapeMarkdownCell(variant.configName)} | ${String(variant.passedTasks)}/${String(variant.totalTasks)} | ${(variant.passRate * 100).toFixed(1)}% | ${variant.avgScore.toFixed(2)} | ${Math.round(variant.avgDurationMs)} | ${p50} | ${p95} | ${max} | $${variant.totalCostUsd.toFixed(4)} | ${statusFlag} |`,
+    );
+  }
+
+  if (ballooningConfigs.length > 0) {
+    lines.push(
+      "",
+      `> [BALLOONING] Duration ballooning detected in variant(s): ${ballooningConfigs.join(", ")}.`,
     );
   }
 
@@ -330,13 +397,14 @@ export class DefaultBenchmarkRunner implements BenchmarkRunner {
       variants.push(computeVariantMetrics(configuration.name, variantResults));
     }
 
+    const flaggedVariants = applyDurationBallooningFlags(variants);
     const finishedAt = this.now().toISOString();
     return {
       suiteSlug: suite.slug,
       suiteName: suite.name,
       startedAt,
       finishedAt,
-      variants,
+      variants: flaggedVariants,
       results: allResults,
     };
   }
