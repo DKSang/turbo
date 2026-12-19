@@ -3,15 +3,25 @@ import type {
   CompiledRunner,
   ExecOptions,
   ExecResult,
+  NetworkPolicy,
   RepoAttachment,
+  ResolvedRepoCheckout,
   RunnerLease,
   RunnerManager,
+  SpawnStreamHandle,
+  SpawnStreamRequest,
 } from "../contracts/index.js";
-import { buildScopedSecretEnv, mergeCommandEnv } from "./env.js";
-import { execShellCommand } from "./process.js";
+import {
+  buildGovernanceEnv,
+  buildScopedSecretEnv,
+  mergeCommandEnv,
+} from "./env.js";
+import { execShellCommand, spawnStreamProcess } from "./process.js";
+import { registerWarmLeaseRebinder } from "./warm-state.js";
 import {
   cleanupStaleRunnerStates,
   prepareRunnerWorkspace,
+  type RemoteUrlResolver,
 } from "./worktrees.js";
 
 export interface LocalWorktreeRunnerOptions {
@@ -19,9 +29,27 @@ export interface LocalWorktreeRunnerOptions {
   readonly defaultMaxAgeMs?: number;
   readonly stateRoots?: readonly string[];
   readonly baseEnv?: NodeJS.ProcessEnv;
+  readonly remoteUrlResolver?: RemoteUrlResolver;
+  readonly remoteUrlMap?: Readonly<Record<string, string>>;
 }
 
 const DEFAULT_STALE_MAX_AGE_MS = 3_600_000;
+
+function buildLocalNetworkEnv(
+  policy: NetworkPolicy | undefined,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (policy === undefined) {
+    return env;
+  }
+  if (policy.allowedHosts.length > 0) {
+    env["TURBO_NETWORK_ALLOWED_HOSTS"] = policy.allowedHosts.join(",");
+  }
+  if (policy.deniedHosts.length > 0) {
+    env["TURBO_NETWORK_DENIED_HOSTS"] = policy.deniedHosts.join(",");
+  }
+  return env;
+}
 
 /**
  * Sandbox runner executing commands in isolated per-lease local git worktrees
@@ -32,11 +60,19 @@ export class LocalWorktreeRunner implements RunnerManager {
   private readonly defaultMaxAgeMs: number;
   private readonly knownStateRoots = new Set<string>();
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly remoteUrlResolver?: RemoteUrlResolver;
+  private readonly remoteUrlMap?: Readonly<Record<string, string>>;
 
   constructor(options: LocalWorktreeRunnerOptions = {}) {
     this.gitBinary = options.gitBinary ?? "git";
     this.defaultMaxAgeMs = options.defaultMaxAgeMs ?? DEFAULT_STALE_MAX_AGE_MS;
     this.baseEnv = options.baseEnv ?? process.env;
+    if (options.remoteUrlResolver !== undefined) {
+      this.remoteUrlResolver = options.remoteUrlResolver;
+    }
+    if (options.remoteUrlMap !== undefined) {
+      this.remoteUrlMap = options.remoteUrlMap;
+    }
     if (options.stateRoots !== undefined) {
       for (const root of options.stateRoots) {
         this.knownStateRoots.add(root);
@@ -52,6 +88,7 @@ export class LocalWorktreeRunner implements RunnerManager {
     readonly secrets?: Readonly<Record<string, string>>;
     readonly branchName?: string;
     readonly baseRefs?: Readonly<Record<string, string>>;
+    readonly networkPolicy?: NetworkPolicy;
   }): Promise<RunnerLease> {
     if (params.runner.kind !== "local-worktree") {
       throw new Error(
@@ -68,17 +105,51 @@ export class LocalWorktreeRunner implements RunnerManager {
       branchName: params.branchName,
       baseRefs: params.baseRefs,
       gitBinary: this.gitBinary,
+      remoteOptions: {
+        remoteUrlResolver: this.remoteUrlResolver,
+        remoteUrlMap: this.remoteUrlMap,
+        secrets: params.secrets,
+        baseEnv: this.baseEnv,
+      },
     });
 
-    const scopedEnv = buildScopedSecretEnv(params.secrets, this.baseEnv);
-    const primaryCwd = workspace.repos[0]?.checkoutPath ?? workspace.workDir;
+    const computeScopedEnv = (
+      factory: CompiledFactory,
+      secrets: Readonly<Record<string, string>> | undefined,
+      networkPolicy: NetworkPolicy | undefined,
+    ): Record<string, string> => {
+      const effectivePolicy = networkPolicy ?? factory.networkPolicy;
+      const governanceEnv = buildGovernanceEnv({
+        factory,
+        runner: params.runner,
+        networkEnv: buildLocalNetworkEnv(effectivePolicy),
+      });
+      return mergeCommandEnv(
+        buildScopedSecretEnv(secrets, this.baseEnv),
+        governanceEnv,
+      );
+    };
+
+    let scopedEnv = computeScopedEnv(
+      params.factory,
+      params.secrets,
+      params.networkPolicy,
+    );
+    const mutableRepos: ResolvedRepoCheckout[] = [...workspace.repos];
+    let primaryCwd = mutableRepos[0]?.checkoutPath ?? workspace.workDir;
+    let disposed = false;
 
     const lease: RunnerLease = {
       leaseId: workspace.leaseId,
       runner: params.runner,
       workDir: workspace.workDir,
-      repos: workspace.repos,
+      repos: mutableRepos,
       async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
+        if (disposed) {
+          throw new Error(
+            `Cannot execute command on disposed runner lease "${workspace.leaseId}".`,
+          );
+        }
         const execCwd = options?.cwd ?? primaryCwd;
         const execEnv = mergeCommandEnv(scopedEnv, options?.env);
         return execShellCommand(command, {
@@ -87,10 +158,37 @@ export class LocalWorktreeRunner implements RunnerManager {
           timeoutMs: options?.timeoutMs,
         });
       },
+      async spawnStream(req: SpawnStreamRequest): Promise<SpawnStreamHandle> {
+        if (disposed) {
+          throw new Error(
+            `Cannot spawn stream on disposed runner lease "${workspace.leaseId}".`,
+          );
+        }
+        const spawnCwd = req.cwd ?? primaryCwd;
+        const spawnEnv = mergeCommandEnv(scopedEnv, req.env);
+        return spawnStreamProcess(req, {
+          cwd: spawnCwd,
+          env: spawnEnv,
+        });
+      },
       async dispose(): Promise<void> {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
         await workspace.disposeWorktrees();
       },
     };
+
+    registerWarmLeaseRebinder(lease, (rebindInput) => {
+      mutableRepos.splice(0, mutableRepos.length, ...rebindInput.repos);
+      primaryCwd = mutableRepos[0]?.checkoutPath ?? workspace.workDir;
+      scopedEnv = computeScopedEnv(
+        rebindInput.factory,
+        rebindInput.secrets,
+        rebindInput.networkPolicy,
+      );
+    });
 
     try {
       for (const setupCommand of params.runner.setupCommands) {

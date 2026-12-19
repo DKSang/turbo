@@ -1,5 +1,9 @@
 import { spawn } from "node:child_process";
-import type { ExecResult } from "../contracts/index.js";
+import type {
+  ExecResult,
+  SpawnStreamHandle,
+  SpawnStreamRequest,
+} from "../contracts/index.js";
 
 export function killProcessTree(pid: number | undefined): void {
   if (pid === undefined || pid <= 0) {
@@ -38,6 +42,7 @@ export interface RunProcessOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly shell?: boolean;
+  readonly stdinPayload?: string;
 }
 
 export function runProcess(
@@ -48,6 +53,7 @@ export function runProcess(
   const startedAt = Date.now();
   const isWindows = process.platform === "win32";
   const useShell = options.shell === true;
+  const hasStdin = options.stdinPayload !== undefined;
 
   return new Promise<ExecResult>((resolve, reject) => {
     let settled = false;
@@ -63,7 +69,7 @@ export function runProcess(
       shell: useShell,
       detached: !isWindows,
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
     const finalize = (exitCode: number): void => {
@@ -126,6 +132,11 @@ export function runProcess(
       const normalizedCode = code ?? (timedOut ? 124 : 1);
       finalize(normalizedCode);
     });
+
+    if (hasStdin && child.stdin !== null) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(options.stdinPayload, "utf8");
+    }
   });
 }
 
@@ -137,4 +148,149 @@ export function execShellCommand(
     ...options,
     shell: true,
   });
+}
+
+export function resolveSpawnInvocation(
+  command: string,
+  args: readonly string[],
+): {
+  readonly command: string;
+  readonly spawnArgs: readonly string[];
+  readonly shell: boolean;
+} {
+  if (/\.(mjs|js|cjs)$/i.test(command)) {
+    return {
+      command: process.execPath,
+      spawnArgs: [command, ...args],
+      shell: false,
+    };
+  }
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    return {
+      command,
+      spawnArgs: args,
+      shell: true,
+    };
+  }
+  return {
+    command,
+    spawnArgs: args,
+    shell: false,
+  };
+}
+
+export interface SpawnStreamProcessOptions {
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly onExitCleanup?: () => Promise<void> | void;
+}
+
+export async function spawnStreamProcess(
+  req: SpawnStreamRequest,
+  options: SpawnStreamProcessOptions = {},
+): Promise<SpawnStreamHandle> {
+  const isWindows = process.platform === "win32";
+  const invocation = resolveSpawnInvocation(req.command, req.args);
+  let child;
+  try {
+    child = spawn(invocation.command, [...invocation.spawnArgs], {
+      cwd: options.cwd ?? req.cwd,
+      env: options.env ?? req.env,
+      shell: invocation.shell,
+      detached: !isWindows,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (err) {
+    await options.onExitCleanup?.();
+    throw err;
+  }
+
+  if (child.stdout === null || child.stderr === null) {
+    killProcessTree(child.pid);
+    await options.onExitCleanup?.();
+    throw new Error(`Failed to open stdout/stderr streams for "${req.command}".`);
+  }
+
+  type WaitOutcome = {
+    readonly exitCode: number;
+    readonly signal?: string | null;
+  };
+  let settled = false;
+  let outcome: WaitOutcome | undefined;
+  let spawnError: Error | undefined;
+  let cleanupPromise: Promise<void> | undefined;
+  const waiters: Array<{
+    readonly resolve: (value: WaitOutcome) => void;
+    readonly reject: (reason: Error) => void;
+  }> = [];
+
+  const runCleanupOnce = (): Promise<void> => {
+    if (cleanupPromise === undefined) {
+      cleanupPromise = Promise.resolve(options.onExitCleanup?.()).catch(() => undefined);
+    }
+    return cleanupPromise;
+  };
+
+  const settleOutcome = (nextOutcome: WaitOutcome | undefined, err: Error | undefined): void => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    void runCleanupOnce().then(() => {
+      if (err !== undefined) {
+        spawnError = err;
+        while (waiters.length > 0) {
+          waiters.shift()?.reject(err);
+        }
+      } else if (nextOutcome !== undefined) {
+        outcome = nextOutcome;
+        while (waiters.length > 0) {
+          waiters.shift()?.resolve(nextOutcome);
+        }
+      }
+    });
+  };
+
+  child.on("error", (err) => {
+    settleOutcome(undefined, err);
+  });
+
+  child.on("close", (code, signal) => {
+    settleOutcome(
+      {
+        exitCode: code ?? (signal !== null ? 1 : 0),
+        signal,
+      },
+      undefined,
+    );
+  });
+
+  if (child.stdin !== null) {
+    child.stdin.on("error", () => undefined);
+    if (req.stdinPayload !== undefined) {
+      child.stdin.end(req.stdinPayload, "utf8");
+    }
+  }
+
+  return {
+    pid: child.pid,
+    stdin: child.stdin,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    kill(): void {
+      killProcessTree(child.pid);
+    },
+    wait(): Promise<WaitOutcome> {
+      if (spawnError !== undefined) {
+        return Promise.reject(spawnError);
+      }
+      if (outcome !== undefined) {
+        return Promise.resolve(outcome);
+      }
+      return new Promise<WaitOutcome>((resolve, reject) => {
+        waiters.push({ resolve, reject });
+      });
+    },
+  };
 }
