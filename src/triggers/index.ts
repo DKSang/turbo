@@ -516,48 +516,6 @@ function extractAdoMergedPr(
   };
 }
 
-function extractGitLabMergedPr(
-  payload: Readonly<Record<string, unknown>>,
-  requireMergedState: boolean,
-): MergedPullRequestRef | undefined {
-  const objectKind = payload["object_kind"];
-  if (objectKind !== undefined && objectKind !== "merge_request") {
-    return undefined;
-  }
-  const attrs = isPlainObject(payload["object_attributes"])
-    ? payload["object_attributes"]
-    : undefined;
-  if (attrs === undefined) {
-    return undefined;
-  }
-  const isMerged = attrs["action"] === "merge" || attrs["state"] === "merged";
-  if (requireMergedState && !isMerged) {
-    return undefined;
-  }
-  if (
-    !requireMergedState &&
-    attrs["action"] !== undefined &&
-    attrs["state"] !== undefined &&
-    !isMerged
-  ) {
-    return undefined;
-  }
-  const prNumber =
-    typeof attrs["iid"] === "number"
-      ? attrs["iid"]
-      : typeof attrs["id"] === "number"
-        ? attrs["id"]
-        : undefined;
-  const prUrl = typeof attrs["url"] === "string" ? attrs["url"] : undefined;
-  if (prNumber === undefined && prUrl === undefined) {
-    return undefined;
-  }
-  return {
-    ...(prNumber !== undefined ? { prNumber } : {}),
-    ...(prUrl !== undefined ? { prUrl } : {}),
-  };
-}
-
 interface InboundGateReply {
   readonly workItemId: string;
   readonly gateId: string;
@@ -581,11 +539,11 @@ function extractGateReply(
 ): InboundGateReply | undefined {
   const webhookDef =
     event.webhookName !== undefined ? factory.webhooks[event.webhookName] : undefined;
-  const isChatProvider =
-    event.provider === "slack" ||
+  const authHeader = event.headers?.["authorization"];
+  const isTeamsWebhook =
     event.provider === "microsoft-teams" ||
-    webhookDef?.signatureScheme === "slack" ||
-    event.headers?.["x-slack-signature"] !== undefined;
+    (webhookDef?.signatureScheme as string | undefined) === "microsoft-teams" ||
+    (typeof authHeader === "string" && /^hmac\s+/i.test(authHeader.trim()));
   const candidate = isPlainObject(event.payload["reply"])
     ? event.payload["reply"]
     : isPlainObject(event.payload["gateReply"])
@@ -597,7 +555,7 @@ function extractGateReply(
   if (workItemId === undefined || gateId === undefined || answer === undefined) {
     return undefined;
   }
-  if (!isChatProvider && event.provider !== "webhook") {
+  if (!isTeamsWebhook && event.provider !== "webhook") {
     return undefined;
   }
   const answeredBy =
@@ -635,15 +593,6 @@ function extractMergedPullRequestRef(
     }
     return undefined;
   }
-  if (event.provider === "gitlab") {
-    if (event.event === "merge_request.merged") {
-      return extractGitLabMergedPr(event.payload, false);
-    }
-    if (event.event === "merge_request") {
-      return extractGitLabMergedPr(event.payload, true);
-    }
-    return undefined;
-  }
   if (event.provider === "webhook") {
     const webhookDef =
       event.webhookName !== undefined ? factory.webhooks[event.webhookName] : undefined;
@@ -654,16 +603,6 @@ function extractMergedPullRequestRef(
       const gh = extractGitHubMergedPr(event.payload, true);
       if (gh !== undefined) {
         return gh;
-      }
-    }
-    const isGitLab =
-      event.headers?.["x-gitlab-event"] === "Merge Request Hook" ||
-      webhookDef?.signatureScheme === "gitlab" ||
-      event.payload["object_kind"] === "merge_request";
-    if (isGitLab) {
-      const gl = extractGitLabMergedPr(event.payload, true);
-      if (gl !== undefined) {
-        return gl;
       }
     }
     const eventType = event.payload["eventType"];
@@ -714,9 +653,7 @@ function artifactMatchesMergedPr(
       return true;
     }
     if (artifact.uri !== undefined) {
-      const match = /\/(?:pull(?:request)?|merge_requests)\/(\d+)(?:$|[/?#])/i.exec(
-        artifact.uri,
-      );
+      const match = /\/pull(?:request)?\/(\d+)(?:$|[/?#])/i.exec(artifact.uri);
       if (match !== null && Number.parseInt(match[1] ?? "", 10) === ref.prNumber) {
         return true;
       }
@@ -1393,8 +1330,36 @@ function isTimestampWithinSkew(
   return Math.abs(nowSeconds - tsSeconds) <= maxSkewSeconds;
 }
 
+function extractTeamsHmacSignature(
+  authHeader: string | undefined,
+): string | undefined {
+  if (authHeader === undefined) {
+    return undefined;
+  }
+  const match = /^hmac\s+(.+)$/i.exec(authHeader.trim());
+  const sig = match?.[1]?.trim();
+  return sig !== undefined && sig.length > 0 ? sig : undefined;
+}
+
+function verifyTeamsOutgoingHmac(
+  secret: string,
+  rawBody: Buffer,
+  authHeader: string | undefined,
+): boolean {
+  const provided = extractTeamsHmacSignature(authHeader);
+  if (provided === undefined) {
+    return false;
+  }
+  const key = Buffer.from(secret, "base64");
+  if (key.length === 0) {
+    return false;
+  }
+  const expectedB64 = createHmac("sha256", key).update(rawBody).digest("base64");
+  return constantTimeEquals(expectedB64, provided);
+}
+
 function verifySignatureScheme(params: {
-  readonly scheme: WebhookSignatureScheme;
+  readonly scheme: WebhookSignatureScheme | "microsoft-teams";
   readonly secret: string;
   readonly rawBody: Buffer;
   readonly headers: Readonly<Record<string, string>>;
@@ -1404,30 +1369,12 @@ function verifySignatureScheme(params: {
   const { scheme, secret, rawBody, headers, nowMs, maxTimestampSkewSeconds } = params;
 
   switch (scheme) {
-    case "gitlab": {
-      const provided = headers["x-gitlab-token"];
-      if (provided === undefined || provided.trim().length === 0) {
-        return false;
+    case "microsoft-teams": {
+      if (verifyTeamsOutgoingHmac(secret, rawBody, headers["authorization"])) {
+        return true;
       }
-      return constantTimeEquals(secret, provided.trim());
-    }
-    case "slack": {
-      const timestamp = headers["x-slack-request-timestamp"];
-      const provided = headers["x-slack-signature"];
-      if (
-        timestamp === undefined ||
-        provided === undefined ||
-        timestamp.trim().length === 0 ||
-        provided.trim().length === 0
-      ) {
-        return false;
-      }
-      if (!isTimestampWithinSkew(timestamp.trim(), nowMs, maxTimestampSkewSeconds)) {
-        return false;
-      }
-      const baseString = `v0:${timestamp.trim()}:${rawBody.toString("utf8")}`;
-      const expected = `v0=${hmacHex("sha256", secret, baseString)}`;
-      return constantTimeEquals(expected, provided.trim().toLowerCase());
+      const bearer = extractBearerToken(headers["authorization"]);
+      return bearer !== undefined && constantTimeEquals(secret, bearer);
     }
     case "linear": {
       const provided = headers["linear-signature"];

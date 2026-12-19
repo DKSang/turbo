@@ -10,9 +10,6 @@ import type {
 import type { IntegrationFetchLike } from "./issue-trackers.js";
 
 export interface NotificationDispatcherOptions {
-  readonly slackWebhookUrl?: string;
-  readonly slackBotToken?: string;
-  readonly slackChannel?: string;
   readonly teamsWebhookUrl?: string;
   readonly forgeRegistry?: ForgeRegistry;
   readonly fetchImpl?: IntegrationFetchLike;
@@ -61,46 +58,6 @@ function buildPlainTextMessage(payload: GateNotificationPayload): string {
     lines.push(`Dashboard: ${dashboardUrl.trim()}`);
   }
   return lines.join("\n");
-}
-
-function buildSlackBlocks(payload: GateNotificationPayload): readonly Record<string, unknown>[] {
-  const { workItem, gate, stageName, dashboardUrl } = payload;
-  const blocks: Record<string, unknown>[] = [
-    {
-      type: "header",
-      text: {
-        type: "plain_text",
-        text: `Gate waiting: ${gate.gateName}`,
-        emoji: false,
-      },
-    },
-    {
-      type: "section",
-      fields: [
-        { type: "mrkdwn", text: `*Work Item:*\n${workItem.id} (${workItem.title})` },
-        { type: "mrkdwn", text: `*Stage:*\n${stageName}` },
-        { type: "mrkdwn", text: `*Gate ID:*\n\`${gate.id}\`` },
-        { type: "mrkdwn", text: `*Expected Outputs:*\n${gate.expectedOutputs}` },
-      ],
-    },
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*Prompt:*\n${gate.prompt}`,
-      },
-    },
-  ];
-  if (dashboardUrl !== undefined && dashboardUrl.trim().length > 0) {
-    blocks.push({
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `<${dashboardUrl.trim()}|Open in Factory Dashboard>`,
-      },
-    });
-  }
-  return blocks;
 }
 
 function buildTeamsCard(payload: GateNotificationPayload): Record<string, unknown> {
@@ -160,7 +117,7 @@ interface ParsedPrTarget {
 }
 
 function parseForgeType(value: unknown): ForgeType | undefined {
-  if (value === "github" || value === "gitlab" || value === "azure-devops") {
+  if (value === "github" || value === "azure-devops") {
     return value;
   }
   return undefined;
@@ -210,19 +167,6 @@ function parsePrArtifactTarget(artifact: RunArtifact): ParsedPrTarget | undefine
         prNumber: Number.parseInt(ghMatch[3] ?? "", 10),
       };
     }
-    const glMatch = /gitlab\.com\/(.+?)\/([^/]+)\/-\/merge_requests\/(\d+)/i.exec(
-      artifact.uri,
-    );
-    if (glMatch !== null) {
-      return {
-        repo: {
-          forge: "gitlab",
-          owner: glMatch[1] ?? "",
-          repo: glMatch[2] ?? "",
-        },
-        prNumber: Number.parseInt(glMatch[3] ?? "", 10),
-      };
-    }
     const adoMatch =
       /dev\.azure\.com\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)/i.exec(
         artifact.uri,
@@ -243,26 +187,14 @@ function parsePrArtifactTarget(artifact: RunArtifact): ParsedPrTarget | undefine
 }
 
 /**
- * Dispatches rich gate-open notifications to Slack, Microsoft Teams, and configured Forge PR comments.
+ * Dispatches rich gate-open notifications to Microsoft Teams and configured Forge PR comments.
  */
 export class DefaultNotificationDispatcher implements NotificationDispatcher {
-  private readonly slackWebhookUrl?: string;
-  private readonly slackBotToken?: string;
-  private readonly slackChannel?: string;
   private readonly teamsWebhookUrl?: string;
   private readonly forgeRegistry?: ForgeRegistry;
   private readonly fetchImpl: IntegrationFetchLike;
 
   constructor(options: NotificationDispatcherOptions = {}) {
-    if (options.slackWebhookUrl !== undefined) {
-      this.slackWebhookUrl = options.slackWebhookUrl;
-    }
-    if (options.slackBotToken !== undefined) {
-      this.slackBotToken = options.slackBotToken;
-    }
-    if (options.slackChannel !== undefined) {
-      this.slackChannel = options.slackChannel;
-    }
     if (options.teamsWebhookUrl !== undefined) {
       this.teamsWebhookUrl = options.teamsWebhookUrl;
     }
@@ -277,38 +209,6 @@ export class DefaultNotificationDispatcher implements NotificationDispatcher {
   ): Promise<readonly NotificationDeliveryResult[]> {
     const results: NotificationDeliveryResult[] = [];
     const plainText = buildPlainTextMessage(payload);
-
-    const slackConfig = findIntegrationConfig(payload, "slack");
-    const slackWebhookUrl =
-      this.slackWebhookUrl ??
-      readConfigString(slackConfig, "webhookUrl") ??
-      process.env["SLACK_WEBHOOK_URL"];
-    const slackBotToken =
-      this.slackBotToken ?? process.env["SLACK_BOT_TOKEN"];
-    const slackChannel =
-      this.slackChannel ??
-      readConfigString(slackConfig, "channel") ??
-      process.env["SLACK_CHANNEL"];
-
-    if (slackWebhookUrl !== undefined && slackWebhookUrl.trim().length > 0) {
-      results.push(
-        await this.sendSlackWebhook(slackWebhookUrl.trim(), plainText, payload),
-      );
-    } else if (
-      slackBotToken !== undefined &&
-      slackBotToken.trim().length > 0 &&
-      slackChannel !== undefined &&
-      slackChannel.trim().length > 0
-    ) {
-      results.push(
-        await this.sendSlackPostMessage(
-          slackBotToken.trim(),
-          slackChannel.trim(),
-          plainText,
-          payload,
-        ),
-      );
-    }
 
     const teamsConfig = findIntegrationConfig(payload, "microsoft-teams");
     const teamsWebhookUrl =
@@ -325,95 +225,6 @@ export class DefaultNotificationDispatcher implements NotificationDispatcher {
     }
 
     return results;
-  }
-
-  private async sendSlackWebhook(
-    webhookUrl: string,
-    text: string,
-    payload: GateNotificationPayload,
-  ): Promise<NotificationDeliveryResult> {
-    try {
-      const response = await this.fetchImpl(webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text,
-          blocks: buildSlackBlocks(payload),
-        }),
-      });
-      if (!response.ok) {
-        const bodyText = await response.text().catch(() => "");
-        return {
-          channel: "slack",
-          delivered: false,
-          error: redactSecrets(
-            `Slack webhook returned HTTP ${response.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ""}`,
-            [webhookUrl],
-          ),
-        };
-      }
-      return { channel: "slack", delivered: true };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        channel: "slack",
-        delivered: false,
-        error: redactSecrets(message, [webhookUrl]),
-      };
-    }
-  }
-
-  private async sendSlackPostMessage(
-    botToken: string,
-    channel: string,
-    text: string,
-    payload: GateNotificationPayload,
-  ): Promise<NotificationDeliveryResult> {
-    try {
-      const response = await this.fetchImpl("https://slack.com/api/chat.postMessage", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${botToken}`,
-        },
-        body: JSON.stringify({
-          channel,
-          text,
-          blocks: buildSlackBlocks(payload),
-        }),
-      });
-      const rawText = await response.text().catch(() => "");
-      if (!response.ok) {
-        return {
-          channel: "slack",
-          delivered: false,
-          error: redactSecrets(
-            `Slack chat.postMessage returned HTTP ${response.status}: ${rawText.slice(0, 200)}`,
-            [botToken],
-          ),
-        };
-      }
-      const parsed = JSON.parse(rawText) as { ok?: boolean; ts?: string; error?: string };
-      if (parsed.ok !== true) {
-        return {
-          channel: "slack",
-          delivered: false,
-          error: redactSecrets(parsed.error ?? "Slack API returned ok: false", [botToken]),
-        };
-      }
-      return {
-        channel: "slack",
-        delivered: true,
-        ...(parsed.ts !== undefined ? { messageId: parsed.ts } : {}),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        channel: "slack",
-        delivered: false,
-        error: redactSecrets(message, [botToken]),
-      };
-    }
   }
 
   private async sendTeamsWebhook(

@@ -8,11 +8,6 @@ export {
   type AzureDevOpsForgeAdapterOptions,
 } from "./azure-devops.js";
 export {
-  GitLabForgeAdapter,
-  type GitLabAuthMode,
-  type GitLabForgeAdapterOptions,
-} from "./gitlab.js";
-export {
   DefaultMergeGateEvaluator,
   createMergeGateEvaluator,
   matchesSensitiveGlob,

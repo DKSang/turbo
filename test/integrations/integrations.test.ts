@@ -12,7 +12,6 @@ import {
   DefaultIssueTrackerRegistry,
   DefaultNotificationDispatcher,
   GitHubIssueTrackerAdapter,
-  GitLabIssueTrackerAdapter,
   IntegrationError,
   JiraIssueTrackerAdapter,
   LinearIssueTrackerAdapter,
@@ -38,7 +37,7 @@ function createSamplePayload(): {
     rootDir: "/tmp/factory",
     schemaVersion: "0.2.0",
     name: "test-factory",
-    codeForges: ["github", "gitlab"],
+    codeForges: ["github", "azure-devops"],
     repositories: [],
     secrets: [],
     mcpServers: {},
@@ -270,7 +269,7 @@ describe("IssueTrackerRegistry adapters", () => {
     expect(comment.commentId).toBe("501");
   });
 
-  it("supports GitHub, GitLab, and Azure DevOps issue tracker adapters and redacts tokens", async () => {
+  it("supports GitHub and Azure DevOps issue tracker adapters and redacts tokens", async () => {
     const ghAdapter = new GitHubIssueTrackerAdapter({
       apiBaseUrl: "https://gh.test",
       tokenProvider: () => "gh_tok_secret",
@@ -340,46 +339,6 @@ describe("IssueTrackerRegistry adapters", () => {
     });
     expect(ghComment.commentId).toBe("77");
 
-    const glAdapter = new GitLabIssueTrackerAdapter({
-      apiBaseUrl: "https://gl.test",
-      tokenProvider: () => "gl_tok_secret",
-      fetchImpl: async (url, init) => {
-        if (url.includes("/issues?") && init?.method === "GET") {
-          return jsonResponse([
-            { id: 10, iid: 4, title: "GL bug", state: "opened", labels: ["backend"] },
-          ]);
-        }
-        if (url.endsWith("/issues") && init?.method === "POST") {
-          return jsonResponse({ id: 11, iid: 5, title: "GL created", state: "opened" }, 201);
-        }
-        if (url.endsWith("/issues/5/notes")) {
-          return jsonResponse({ id: 88 }, 201);
-        }
-        return jsonResponse({}, 404);
-      },
-    });
-    const glIssues = await glAdapter.searchIssues({
-      provider: "gitlab",
-      projectOrRepo: "acme/platform",
-    });
-    expect(glIssues[0]?.key).toBe("#4");
-    const glCreated = await glAdapter.createIssue({
-      provider: "gitlab",
-      projectOrRepo: "acme/platform",
-      title: "GL created",
-    });
-    expect(glCreated.key).toBe("#5");
-    expect(
-      (
-        await glAdapter.commentIssue({
-          provider: "gitlab",
-          projectOrRepo: "acme/platform",
-          issueIdOrKey: "5",
-          body: "GL note",
-        })
-      ).commentId,
-    ).toBe("88");
-
     const adoAdapter = new AzureDevOpsIssueTrackerAdapter({
       apiBaseUrl: "https://ado.test",
       tokenProvider: () => "ado_pat_secret",
@@ -447,7 +406,6 @@ describe("IssueTrackerRegistry adapters", () => {
     expect(registry.listProviders().sort()).toEqual([
       "azure-devops",
       "github",
-      "gitlab",
       "jira",
       "linear",
     ]);
@@ -458,7 +416,7 @@ describe("IssueTrackerRegistry adapters", () => {
 });
 
 describe("DefaultNotificationDispatcher", () => {
-  it("delivers gate-open notifications to Slack webhook, MS Teams, and Forge PR comments with error isolation", async () => {
+  it("delivers gate-open notifications to Microsoft Teams Adaptive Cards and Forge PR comments with error isolation", async () => {
     const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
     const comments: string[] = [];
 
@@ -494,7 +452,6 @@ describe("DefaultNotificationDispatcher", () => {
     };
 
     const dispatcher = createNotificationDispatcher({
-      slackWebhookUrl: "https://hooks.slack.test/services/SECRET",
       teamsWebhookUrl: "https://teams.test/webhook/SECRET",
       forgeRegistry,
       fetchImpl: async (url, init) => {
@@ -502,55 +459,40 @@ describe("DefaultNotificationDispatcher", () => {
           url,
           body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
         });
-        if (url.includes("teams.test")) {
-          return new Response("boom https://teams.test/webhook/SECRET", { status: 500 });
-        }
         return new Response("ok", { status: 200 });
       },
     });
     expect(dispatcher).toBeInstanceOf(DefaultNotificationDispatcher);
 
     const results = await dispatcher.notifyGateOpened(createSamplePayload());
-    expect(results).toHaveLength(3);
-    expect(results[0]).toEqual({ channel: "slack", delivered: true });
-    expect(results[1]?.channel).toBe("microsoft-teams");
-    expect(results[1]?.delivered).toBe(false);
-    expect(results[1]?.error).not.toContain("https://teams.test/webhook/SECRET");
-    expect(results[1]?.error).toContain("[REDACTED]");
-    expect(results[2]).toEqual({
+    expect(results).toEqual([
+      { channel: "microsoft-teams", delivered: true },
+      { channel: "forge-comment", delivered: true, messageId: "c-42" },
+    ]);
+    expect(sent[0]?.url).toBe("https://teams.test/webhook/SECRET");
+    const serialized = JSON.stringify(sent[0]?.body);
+    expect(serialized).toContain("AdaptiveCard");
+    expect(serialized).toContain("wi-123");
+    expect(serialized).toContain("Ship billing fix");
+    expect(serialized).toContain("https://turbo.example.test/work-items/wi-123");
+    expect(comments[0]).toContain("acme/turbo#42:");
+    expect(comments[0]).toContain("handoff");
+
+    const failingDispatcher = createNotificationDispatcher({
+      teamsWebhookUrl: "https://teams.test/webhook/SECRET",
+      forgeRegistry,
+      fetchImpl: async () =>
+        new Response("boom https://teams.test/webhook/SECRET", { status: 500 }),
+    });
+    const failResults = await failingDispatcher.notifyGateOpened(createSamplePayload());
+    expect(failResults[0]?.channel).toBe("microsoft-teams");
+    expect(failResults[0]?.delivered).toBe(false);
+    expect(failResults[0]?.error).not.toContain("https://teams.test/webhook/SECRET");
+    expect(failResults[0]?.error).toContain("[REDACTED]");
+    expect(failResults[1]).toEqual({
       channel: "forge-comment",
       delivered: true,
       messageId: "c-42",
     });
-
-    expect(sent[0]?.body["text"]).toContain("wi-123");
-    expect(sent[0]?.body["text"]).toContain("Ship billing fix");
-    expect(sent[0]?.body["text"]).toContain("https://turbo.example.test/work-items/wi-123");
-    expect(comments[0]).toContain("acme/turbo#42:");
-    expect(comments[0]).toContain("handoff");
-  });
-
-  it("supports Slack chat.postMessage bot token delivery", async () => {
-    let authHeader = "";
-    const dispatcher = createNotificationDispatcher({
-      slackBotToken: "xoxb-secret-token",
-      slackChannel: "C12345",
-      fetchImpl: async (url, init) => {
-        expect(url).toBe("https://slack.com/api/chat.postMessage");
-        const headers = init?.headers as Record<string, string>;
-        authHeader = headers["Authorization"] ?? "";
-        return jsonResponse({ ok: true, ts: "1700000000.000100" });
-      },
-    });
-
-    const results = await dispatcher.notifyGateOpened(createSamplePayload());
-    expect(authHeader).toBe("Bearer xoxb-secret-token");
-    expect(results).toEqual([
-      {
-        channel: "slack",
-        delivered: true,
-        messageId: "1700000000.000100",
-      },
-    ]);
   });
 });

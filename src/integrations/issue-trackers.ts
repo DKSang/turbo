@@ -1005,215 +1005,6 @@ export class GitHubIssueTrackerAdapter implements IssueTrackerAdapter {
   }
 }
 
-export interface GitLabIssueTrackerAdapterOptions {
-  readonly apiBaseUrl?: string;
-  readonly tokenProvider?: () => string | undefined;
-  readonly fetchImpl?: IntegrationFetchLike;
-}
-
-/**
- * Pure fetch-based GitLab Issues REST API v4 adapter.
- */
-export class GitLabIssueTrackerAdapter implements IssueTrackerAdapter {
-  readonly provider = "gitlab" as const;
-
-  private readonly apiBaseUrl: string;
-  private readonly tokenProvider?: () => string | undefined;
-  private readonly fetchImpl: IntegrationFetchLike;
-
-  constructor(options: GitLabIssueTrackerAdapterOptions = {}) {
-    this.apiBaseUrl = normalizeBaseUrl(
-      this.provider,
-      options.apiBaseUrl ?? "https://gitlab.com",
-    );
-    if (options.tokenProvider !== undefined) {
-      this.tokenProvider = options.tokenProvider;
-    }
-    this.fetchImpl = options.fetchImpl ?? fetch;
-  }
-
-  async searchIssues(params: IssueSearchParams): Promise<readonly IssueRecord[]> {
-    const token = resolveRequiredToken(this.provider, this.tokenProvider, [
-      "GITLAB_TOKEN",
-      "GL_TOKEN",
-    ]);
-    const project = this.requireProject(params.projectOrRepo);
-    const qs = new URLSearchParams();
-    if (params.state !== undefined && params.state.trim().length > 0) {
-      qs.set("state", params.state.trim());
-    }
-    if (params.query !== undefined && params.query.trim().length > 0) {
-      qs.set("search", params.query.trim());
-    }
-    if (params.labels !== undefined && params.labels.length > 0) {
-      qs.set("labels", params.labels.join(","));
-    }
-    qs.set("per_page", String(params.limit ?? 25));
-
-    const raw = await requestTrackerJson({
-      provider: this.provider,
-      fetchImpl: this.fetchImpl,
-      url: `${this.apiBaseUrl}/api/v4/projects/${encodeURIComponent(project)}/issues?${qs.toString()}`,
-      method: "GET",
-      headers: this.buildHeaders(token),
-      secrets: [token],
-    });
-    if (!Array.isArray(raw)) {
-      throw new IntegrationError(this.provider, "GitLab list issues response was not an array", {
-        code: "INVALID_RESPONSE",
-      });
-    }
-    return raw.filter(isRecord).map((entry) => this.parseIssue(entry));
-  }
-
-  async getIssue(
-    issueIdOrKey: string,
-    projectOrRepo?: string,
-  ): Promise<IssueRecord | undefined> {
-    const token = resolveRequiredToken(this.provider, this.tokenProvider, [
-      "GITLAB_TOKEN",
-      "GL_TOKEN",
-    ]);
-    const project = this.requireProject(projectOrRepo);
-    try {
-      const raw = await requestTrackerJson({
-        provider: this.provider,
-        fetchImpl: this.fetchImpl,
-        url: `${this.apiBaseUrl}/api/v4/projects/${encodeURIComponent(project)}/issues/${encodeURIComponent(issueIdOrKey)}`,
-        method: "GET",
-        headers: this.buildHeaders(token),
-        secrets: [token],
-      });
-      if (!isRecord(raw)) {
-        throw new IntegrationError(this.provider, "GitLab issue response was malformed", {
-          code: "INVALID_RESPONSE",
-        });
-      }
-      return this.parseIssue(raw);
-    } catch (error) {
-      if (error instanceof IntegrationError && error.statusCode === 404) {
-        return undefined;
-      }
-      throw error;
-    }
-  }
-
-  async createIssue(params: CreateIssueParams): Promise<IssueRecord> {
-    const token = resolveRequiredToken(this.provider, this.tokenProvider, [
-      "GITLAB_TOKEN",
-      "GL_TOKEN",
-    ]);
-    const project = this.requireProject(params.projectOrRepo);
-    const body: Record<string, unknown> = { title: params.title };
-    if (params.description !== undefined) {
-      body["description"] = params.description;
-    }
-    if (params.labels !== undefined && params.labels.length > 0) {
-      body["labels"] = params.labels.join(",");
-    }
-
-    const raw = await requestTrackerJson({
-      provider: this.provider,
-      fetchImpl: this.fetchImpl,
-      url: `${this.apiBaseUrl}/api/v4/projects/${encodeURIComponent(project)}/issues`,
-      method: "POST",
-      headers: this.buildHeaders(token),
-      body,
-      secrets: [token],
-    });
-    if (!isRecord(raw)) {
-      throw new IntegrationError(this.provider, "GitLab create issue response was malformed", {
-        code: "INVALID_RESPONSE",
-      });
-    }
-    return this.parseIssue(raw);
-  }
-
-  async commentIssue(
-    params: IssueCommentParams,
-  ): Promise<{ readonly commentId: string; readonly url?: string }> {
-    const token = resolveRequiredToken(this.provider, this.tokenProvider, [
-      "GITLAB_TOKEN",
-      "GL_TOKEN",
-    ]);
-    const project = this.requireProject(params.projectOrRepo);
-    const raw = await requestTrackerJson({
-      provider: this.provider,
-      fetchImpl: this.fetchImpl,
-      url: `${this.apiBaseUrl}/api/v4/projects/${encodeURIComponent(project)}/issues/${encodeURIComponent(params.issueIdOrKey)}/notes`,
-      method: "POST",
-      headers: this.buildHeaders(token),
-      body: { body: params.body },
-      secrets: [token],
-    });
-    if (!isRecord(raw)) {
-      throw new IntegrationError(this.provider, "GitLab create note response was malformed", {
-        code: "INVALID_RESPONSE",
-      });
-    }
-    const idVal = raw["id"];
-    if (typeof idVal !== "number" && typeof idVal !== "string") {
-      throw new IntegrationError(this.provider, "GitLab create note response missing id", {
-        code: "INVALID_RESPONSE",
-      });
-    }
-    const url = readString(raw, "web_url") ?? readString(raw, "url");
-    return url === undefined
-      ? { commentId: String(idVal) }
-      : { commentId: String(idVal), url };
-  }
-
-  private requireProject(projectOrRepo: string | undefined): string {
-    const trimmed = projectOrRepo?.trim();
-    if (!trimmed) {
-      throw new IntegrationError(
-        this.provider,
-        "projectOrRepo is required for GitLab issue tracker operations",
-        { code: "INVALID_REPO" },
-      );
-    }
-    return trimmed;
-  }
-
-  private buildHeaders(token: string): Record<string, string> {
-    return {
-      Accept: "application/json",
-      "PRIVATE-TOKEN": token,
-    };
-  }
-
-  private parseIssue(raw: Record<string, unknown>): IssueRecord {
-    const iid = readNumber(raw, "iid");
-    const rawId = raw["id"];
-    const id = rawId !== undefined ? String(rawId) : String(iid ?? "");
-    const key = iid !== undefined ? `#${iid}` : id;
-    const title = readString(raw, "title") ?? "";
-    const description = readString(raw, "description");
-    const state = readString(raw, "state") ?? "unknown";
-    const url = readString(raw, "web_url") ?? readString(raw, "url");
-    const labelsRaw = readArray(raw, "labels") ?? [];
-    const labels = labelsRaw.filter((l): l is string => typeof l === "string");
-    const assigneeObj = readRecord(raw, "assignee");
-    const assignee = assigneeObj ? readString(assigneeObj, "username") : undefined;
-    const createdAt = readString(raw, "created_at");
-    const updatedAt = readString(raw, "updated_at");
-
-    return {
-      provider: this.provider,
-      id,
-      key,
-      title,
-      state,
-      ...(description !== undefined ? { description } : {}),
-      ...(url !== undefined ? { url } : {}),
-      ...(labels.length > 0 ? { labels } : {}),
-      ...(assignee !== undefined ? { assignee } : {}),
-      ...(createdAt !== undefined ? { createdAt } : {}),
-      ...(updatedAt !== undefined ? { updatedAt } : {}),
-    };
-  }
-}
-
 export interface AzureDevOpsIssueTrackerAdapterOptions {
   readonly apiBaseUrl?: string;
   readonly authMode?: "pat" | "bearer";
@@ -1500,7 +1291,6 @@ export interface CreateIssueTrackerRegistryOptions {
   readonly linear?: LinearIssueTrackerAdapterOptions;
   readonly jira?: JiraIssueTrackerAdapterOptions;
   readonly github?: GitHubIssueTrackerAdapterOptions;
-  readonly gitlab?: GitLabIssueTrackerAdapterOptions;
   readonly azureDevOps?: AzureDevOpsIssueTrackerAdapterOptions;
 }
 
@@ -1538,7 +1328,7 @@ export class DefaultIssueTrackerRegistry implements IssueTrackerRegistry {
 }
 
 /**
- * Builds an IssueTrackerRegistry populated with default Linear, Jira, GitHub, GitLab, and Azure DevOps adapters.
+ * Builds an IssueTrackerRegistry populated with default Linear, Jira, GitHub, and Azure DevOps adapters.
  */
 export function createIssueTrackerRegistry(
   options: CreateIssueTrackerRegistryOptions = {},
@@ -1550,7 +1340,6 @@ export function createIssueTrackerRegistry(
     new LinearIssueTrackerAdapter(options.linear),
     new JiraIssueTrackerAdapter(options.jira),
     new GitHubIssueTrackerAdapter(options.github),
-    new GitLabIssueTrackerAdapter(options.gitlab),
     new AzureDevOpsIssueTrackerAdapter(options.azureDevOps),
   ]);
 }

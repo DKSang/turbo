@@ -1423,14 +1423,21 @@ describe("DefaultFactoryApiServer", () => {
     });
   });
 
-  it("verifies gitlab, slack, linear, jira, and asana webhook signatures", async () => {
+  it("verifies microsoft-teams HMAC/Bearer, linear, jira, and asana webhook signatures and rejects removed gitlab/slack schemes", async () => {
     const nowMs = 1_700_000_000_000;
-    const tsSec = String(Math.floor(nowMs / 1000));
     const rawBody = JSON.stringify({ event: "ping", ok: true });
     const secret = "top-secret-webhook-key";
+    const teamsSecretB64 = Buffer.from("teams-hmac-key-bytes", "utf8").toString("base64");
 
     const factory = createTestFactory({
       webhooks: {
+        teams: {
+          name: "teams",
+          authMode: "signature",
+          signatureScheme: "microsoft-teams" as unknown as "github",
+          secretName: "TEAMS_SECRET",
+          enabled: true,
+        },
         gl: {
           name: "gl",
           authMode: "signature",
@@ -1470,58 +1477,81 @@ describe("DefaultFactoryApiServer", () => {
     });
 
     const ingress = createWebhookIngress({
-      resolveSecret: () => secret,
+      resolveSecret: (name) => (name === "TEAMS_SECRET" ? teamsSecretB64 : secret),
       now: () => nowMs,
       maxTimestampSkewSeconds: 300,
     });
 
-    const glOk = await ingress.verifyAndIngest({
-      factory,
-      webhookName: "gl",
-      method: "POST",
-      url: "/webhooks/gl",
-      headers: { "x-gitlab-token": secret },
-      rawBody,
-    });
-    expect(glOk.valid).toBe(true);
-    const glBad = await ingress.verifyAndIngest({
-      factory,
-      webhookName: "gl",
-      method: "POST",
-      url: "/webhooks/gl",
-      headers: { "x-gitlab-token": "wrong" },
-      rawBody,
-    });
-    expect(glBad.valid).toBe(false);
+    const teamsHmac = createHmac("sha256", Buffer.from(teamsSecretB64, "base64"))
+      .update(rawBody)
+      .digest("base64");
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "teams",
+          method: "POST",
+          url: "/webhooks/teams",
+          headers: { authorization: `HMAC ${teamsHmac}` },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "teams",
+          method: "POST",
+          url: "/webhooks/teams",
+          headers: { authorization: `Bearer ${teamsSecretB64}` },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "teams",
+          method: "POST",
+          url: "/webhooks/teams",
+          headers: { authorization: "HMAC badsig==" },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(false);
 
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "gl",
+          method: "POST",
+          url: "/webhooks/gl",
+          headers: { "x-gitlab-token": secret },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(false);
+
+    const tsSec = String(Math.floor(nowMs / 1000));
     const slackSig = `v0=${createHmac("sha256", secret).update(`v0:${tsSec}:${rawBody}`).digest("hex")}`;
-    const slackOk = await ingress.verifyAndIngest({
-      factory,
-      webhookName: "slack",
-      method: "POST",
-      url: "/webhooks/slack",
-      headers: {
-        "x-slack-request-timestamp": tsSec,
-        "x-slack-signature": slackSig,
-      },
-      rawBody,
-    });
-    expect(slackOk.valid).toBe(true);
-
-    const staleTs = String(Math.floor(nowMs / 1000) - 600);
-    const staleSlackSig = `v0=${createHmac("sha256", secret).update(`v0:${staleTs}:${rawBody}`).digest("hex")}`;
-    const slackStale = await ingress.verifyAndIngest({
-      factory,
-      webhookName: "slack",
-      method: "POST",
-      url: "/webhooks/slack",
-      headers: {
-        "x-slack-request-timestamp": staleTs,
-        "x-slack-signature": staleSlackSig,
-      },
-      rawBody,
-    });
-    expect(slackStale.valid).toBe(false);
+    expect(
+      (
+        await ingress.verifyAndIngest({
+          factory,
+          webhookName: "slack",
+          method: "POST",
+          url: "/webhooks/slack",
+          headers: {
+            "x-slack-request-timestamp": tsSec,
+            "x-slack-signature": slackSig,
+          },
+          rawBody,
+        })
+      ).valid,
+    ).toBe(false);
 
     const hexSig = createHmac("sha256", secret).update(rawBody).digest("hex");
     expect(
@@ -1574,7 +1604,7 @@ describe("DefaultFactoryApiServer", () => {
     ).toBe(false);
   });
 
-  it("waits until all PULL_REQUEST artifacts merge before resuming handoff and handles GitLab MR merge plus chat gate replies", async () => {
+  it("waits until all PULL_REQUEST artifacts merge (GitHub + ADO) before resuming handoff and handles Microsoft Teams gate replies", async () => {
     const store = new InMemoryTestStore();
     const engine = new RecordingEngine(store);
     const factory = createTestFactory();
@@ -1600,11 +1630,11 @@ describe("DefaultFactoryApiServer", () => {
           createdAt: "2026-12-19T12:00:00Z",
         },
         {
-          id: "art-gl-20",
+          id: "art-ado-20",
           kind: "PULL_REQUEST",
-          title: "Frontend MR !20",
-          uri: "https://gitlab.com/acme/frontend/-/merge_requests/20",
-          metadata: { prNumber: 20, state: "open" },
+          title: "Platform PR #20",
+          uri: "https://dev.azure.com/org/project/_git/platform/pullrequest/20",
+          metadata: { pullRequestId: 20, state: "open" },
           createdAt: "2026-12-19T12:00:00Z",
         },
       ],
@@ -1641,17 +1671,19 @@ describe("DefaultFactoryApiServer", () => {
     expect(updatedAfterFirst?.artifacts[1]?.metadata?.["state"]).toBe("open");
 
     const afterSecond = await router.dispatch(factory, {
-      id: "evt-gl-20",
-      provider: "gitlab",
-      event: "merge_request",
+      id: "evt-ado-20",
+      provider: "azure-devops",
+      event: "git.pullrequest.updated",
       receivedAt: "2026-12-19T12:02:00Z",
       payload: {
-        object_kind: "merge_request",
-        object_attributes: {
-          iid: 20,
-          action: "merge",
-          state: "merged",
-          url: "https://gitlab.com/acme/frontend/-/merge_requests/20",
+        resource: {
+          pullRequestId: 20,
+          status: "completed",
+          _links: {
+            web: {
+              href: "https://dev.azure.com/org/project/_git/platform/pullrequest/20",
+            },
+          },
         },
       },
     });
@@ -1674,12 +1706,12 @@ describe("DefaultFactoryApiServer", () => {
       status: "waiting_human",
       entryType: "foreman",
       entryTarget: factory.foremanWorker,
-      openGateId: "gate-slack-1",
+      openGateId: "gate-teams-1",
       context: {},
       artifacts: [],
     });
     await store.saveGateCheckpoint({
-      id: "gate-slack-1",
+      id: "gate-teams-1",
       workItemId: chatItem.id,
       stageName: "work",
       gateName: "approve",
@@ -1689,23 +1721,23 @@ describe("DefaultFactoryApiServer", () => {
       openedAt: "2026-12-19T12:05:00Z",
     });
     const chatResumed = await router.dispatch(factory, {
-      id: "evt-slack-reply",
-      provider: "slack",
+      id: "evt-teams-reply",
+      provider: "microsoft-teams",
       event: "message",
       receivedAt: "2026-12-19T12:06:00Z",
       payload: {
         workItemId: chatItem.id,
-        gateId: "gate-slack-1",
+        gateId: "gate-teams-1",
         answer: "approved",
-        user: "U12345",
+        user: "teams-user-42",
       },
     });
     expect(chatResumed).toHaveLength(1);
     expect(engine.resumedCalls[1]).toMatchObject({
       workItemId: chatItem.id,
-      gateId: "gate-slack-1",
+      gateId: "gate-teams-1",
       answer: "approved",
-      answeredBy: "U12345",
+      answeredBy: "teams-user-42",
     });
   });
 
