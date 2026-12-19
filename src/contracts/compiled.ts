@@ -1,6 +1,11 @@
 import type { Diagnostic } from "./diagnostics.js";
 
-export type RepoForgeKind = "github" | "azure_devops" | "gitlab" | "local";
+export type RepoForgeKind =
+  | "github"
+  | "azure-devops"
+  | "gitlab"
+  | "bitbucket"
+  | "local";
 
 export interface RepoRef {
   readonly owner: string;
@@ -39,7 +44,7 @@ export interface NetworkPolicy {
   readonly deniedHosts: readonly string[];
 }
 
-export type HookFormat = "cursor";
+export type HookFormat = "cursor" | (string & {});
 
 export type HookOnAskPolicy = "deny" | "fail_run";
 
@@ -179,7 +184,7 @@ export interface CompiledRunner {
 
 export type AutomationTriggerProvider =
   | "github"
-  | "azure_devops"
+  | "azure-devops"
   | "gitlab"
   | "linear"
   | "jira"
@@ -230,7 +235,7 @@ export type WebhookAuthMode = "token" | "url-token" | "signature";
 
 export type WebhookSignatureScheme =
   | "github"
-  | "azure_devops"
+  | "azure-devops"
   | "standard-webhooks"
   | "stripe"
   | "sentry"

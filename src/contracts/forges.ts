@@ -1,4 +1,4 @@
-export type ForgeType = "github" | "azure_devops";
+export type ForgeType = "github" | "azure-devops";
 
 export interface ForgeRepoCoordinate {
   readonly forge: ForgeType;
