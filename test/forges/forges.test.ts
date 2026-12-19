@@ -9,9 +9,12 @@ import type { ForgeRepoCoordinate } from "../../src/contracts/index.js";
 import {
   AzureDevOpsForgeAdapter,
   DefaultForgeRegistry,
+  DefaultMergeGateEvaluator,
   ForgeError,
   GitHubForgeAdapter,
   createForgeRegistry,
+  createMergeGateEvaluator,
+  matchesSensitiveGlob,
 } from "../../src/forges/index.js";
 
 interface RecordedRequest {
@@ -754,8 +757,10 @@ describe("Forge adapters and registry", () => {
     const defaultRegistry = createForgeRegistry();
     expect(defaultRegistry.has("github")).toBe(true);
     expect(defaultRegistry.has("azure-devops")).toBe(true);
+    expect(defaultRegistry.has("gitlab")).toBe(false);
     expect(defaultRegistry.get("github").forge).toBe("github");
     expect(defaultRegistry.get("azure-devops").forge).toBe("azure-devops");
+    expect(() => defaultRegistry.get("gitlab")).toThrow(/No forge adapter registered/i);
 
     const partialRegistry = new DefaultForgeRegistry([ghAdapter]);
     expect(partialRegistry.has("github")).toBe(true);
@@ -848,5 +853,262 @@ describe("Forge adapters and registry", () => {
         mergeCommitMessage: "feat: rebase ADO PR #101",
       },
     });
+  });
+
+  it("resolves getBranchHealth on GitHub and Azure DevOps plus real ADO checksStatus", async () => {
+    const ghServer = await startMockServer((req, res, parsedUrl) => {
+      if (parsedUrl.pathname === "/repos/acme/turbo/commits/main") {
+        sendJson(res, 200, { sha: "ghmain001" });
+        return;
+      }
+      if (parsedUrl.pathname === "/repos/acme/turbo/commits/ghmain001/status") {
+        sendJson(res, 200, {
+          state: "failure",
+          total_count: 1,
+          statuses: [{ state: "failure", context: "build/linux" }],
+        });
+        return;
+      }
+      if (parsedUrl.pathname === "/repos/acme/turbo/commits/ghmain001/check-runs") {
+        sendJson(res, 200, {
+          check_runs: [{ name: "unit-tests", status: "completed", conclusion: "failure" }],
+        });
+        return;
+      }
+      sendJson(res, 404, { message: "Not Found" });
+    });
+    servers.push(ghServer);
+
+    const ghAdapter = new GitHubForgeAdapter({
+      apiBaseUrl: ghServer.baseUrl,
+      tokenProvider: () => "gh_health_token",
+    });
+    const ghHealth = await ghAdapter.getBranchHealth(
+      { forge: "github", owner: "acme", repo: "turbo" },
+      "main",
+    );
+    expect(ghHealth).toEqual({
+      branch: "main",
+      headSha: "ghmain001",
+      status: "failing",
+      failingChecks: ["build/linux", "unit-tests"],
+    });
+
+    const adoServer = await startMockServer((_req, res, parsedUrl) => {
+      const repoBase = "/org/project/_apis/git/repositories/platform";
+      if (parsedUrl.pathname === `${repoBase}/refs`) {
+        sendJson(res, 200, {
+          value: [{ name: "refs/heads/main", objectId: "adomainsha123" }],
+        });
+        return;
+      }
+      if (parsedUrl.pathname === `${repoBase}/commits/adomainsha123/statuses`) {
+        sendJson(res, 200, {
+          value: [{ state: "succeeded", context: { name: "ci-build" } }],
+        });
+        return;
+      }
+      if (parsedUrl.pathname === "/org/project/_apis/policy/evaluations") {
+        sendJson(res, 200, {
+          value: [{ status: "approved", configuration: { type: { displayName: "Build Policy" } } }],
+        });
+        return;
+      }
+      if (parsedUrl.pathname === `${repoBase}/pullrequests/42`) {
+        sendJson(res, 200, {
+          pullRequestId: 42,
+          title: "ADO PR with checks",
+          status: "active",
+          sourceRefName: "refs/heads/feat/x",
+          targetRefName: "refs/heads/main",
+          lastMergeSourceCommit: { commitId: "adoprsha456" },
+        });
+        return;
+      }
+      if (parsedUrl.pathname === `${repoBase}/pullrequests/42/statuses`) {
+        sendJson(res, 200, {
+          value: [{ state: "failed", context: { name: "lint-check" } }],
+        });
+        return;
+      }
+      sendJson(res, 404, { message: "Not Found" });
+    });
+    servers.push(adoServer);
+
+    const adoAdapter = new AzureDevOpsForgeAdapter({
+      apiBaseUrl: adoServer.baseUrl,
+      tokenProvider: () => "ado_health_pat",
+    });
+    const adoRepo: ForgeRepoCoordinate = {
+      forge: "azure-devops",
+      owner: "org/project",
+      repo: "platform",
+    };
+
+    const adoHealth = await adoAdapter.getBranchHealth(adoRepo, "main");
+    expect(adoHealth).toEqual({
+      branch: "main",
+      headSha: "adomainsha123",
+      status: "passing",
+    });
+
+    const adoPr = await adoAdapter.getPullRequest(adoRepo, 42);
+    expect(adoPr.checksStatus).toBe("failing");
+  });
+
+  it("evaluates merge gates for auto-merge, sensitive paths, red main, and auto-rebase", async () => {
+    expect(matchesSensitiveGlob("src/contracts/forges.ts", "src/contracts/**")).toBe(true);
+    expect(matchesSensitiveGlob("docs/guide.md", "src/contracts/**")).toBe(false);
+
+    const repo: ForgeRepoCoordinate = {
+      forge: "github",
+      owner: "acme",
+      repo: "turbo",
+    };
+    const policy = {
+      enabled: true,
+      sensitiveGlobs: ["src/contracts/**", "auth/**"],
+      maxChangedLines: 100,
+      requirePassingChecks: true,
+      requireBaseBranchHealthy: true,
+      autoRebase: true,
+      verifyCommand: "npm test",
+      mergeMethod: "squash" as const,
+    };
+
+    let mergeCalls = 0;
+    let pushCalls: Array<{ force?: boolean }> = [];
+    let currentPr = {
+      id: 1,
+      number: 10,
+      url: "https://github.com/acme/turbo/pull/10",
+      title: "Low-risk change",
+      state: "open" as const,
+      headBranch: "feat/low-risk",
+      baseBranch: "main",
+      headSha: "abc123",
+      mergeable: true,
+      checksStatus: "passing" as const,
+    };
+    let currentHealth: {
+      branch: string;
+      headSha: string;
+      status: "passing" | "failing" | "pending" | "unknown";
+      failingChecks?: readonly string[];
+    } = {
+      branch: "main",
+      headSha: "mainsha",
+      status: "passing",
+    };
+
+    const fakeForge = {
+      forge: "github" as const,
+      async pushBranch(params: { force?: boolean }) {
+        pushCalls.push({ force: params.force });
+        return { pushed: true, commitSha: "rebasedsha" };
+      },
+      async openOrUpdatePullRequest() {
+        return currentPr;
+      },
+      async getPullRequest() {
+        return currentPr;
+      },
+      async getBranchHealth() {
+        return currentHealth;
+      },
+      async postComment() {
+        return { commentId: "1" };
+      },
+      async mergePullRequest() {
+        mergeCalls += 1;
+        return { merged: true, sha: "mergedsha777" };
+      },
+    };
+
+    const registry = new DefaultForgeRegistry([fakeForge]);
+    let diffOutput = "12\t3\tsrc/ui/button.ts\n";
+    const gitCalls: string[][] = [];
+    let verifyExitCode = 0;
+
+    const evaluator = createMergeGateEvaluator({
+      forgeRegistry: registry,
+      gitRunner: async (args) => {
+        gitCalls.push([...args]);
+        if (args[0] === "diff" && args[1] === "--numstat") {
+          return { stdout: diffOutput, stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+      commandRunner: async () => ({
+        stdout: "ok",
+        stderr: "",
+        exitCode: verifyExitCode,
+      }),
+    });
+    expect(evaluator).toBeInstanceOf(DefaultMergeGateEvaluator);
+
+    const approved = await evaluator.evaluateAndMaybeMerge({
+      policy,
+      repo,
+      prNumber: 10,
+      checkoutDir: "/tmp/repo",
+    });
+    expect(approved.decision).toBe("auto_merge");
+    expect(approved.approvedForAutoMerge).toBe(true);
+    expect(approved.changedLines).toBe(15);
+    expect(approved.merged).toBe(true);
+    expect(approved.mergeSha).toBe("mergedsha777");
+    expect(mergeCalls).toBe(1);
+
+    diffOutput = "5\t2\tsrc/contracts/runtime.ts\n";
+    const sensitive = await evaluator.evaluateAndMaybeMerge({
+      policy,
+      repo,
+      prNumber: 10,
+      checkoutDir: "/tmp/repo",
+    });
+    expect(sensitive.decision).toBe("require_human_review");
+    expect(sensitive.approvedForAutoMerge).toBe(false);
+    expect(sensitive.sensitiveMatches).toEqual(["src/contracts/runtime.ts"]);
+    expect(sensitive.merged).toBe(false);
+    expect(mergeCalls).toBe(1);
+
+    diffOutput = "4\t1\tsrc/ui/card.ts\n";
+    currentHealth = {
+      branch: "main",
+      headSha: "mainsha",
+      status: "failing",
+      failingChecks: ["e2e-main"],
+    };
+    const redMain = await evaluator.evaluateAndMaybeMerge({
+      policy,
+      repo,
+      prNumber: 10,
+      checkoutDir: "/tmp/repo",
+    });
+    expect(redMain.decision).toBe("block_base_unhealthy");
+    expect(redMain.approvedForAutoMerge).toBe(false);
+    expect(redMain.baseBranchStatus).toBe("failing");
+    expect(redMain.merged).toBe(false);
+
+    currentHealth = { branch: "main", headSha: "mainsha", status: "passing" };
+    currentPr = { ...currentPr, mergeable: false };
+    gitCalls.length = 0;
+    pushCalls = [];
+    verifyExitCode = 0;
+
+    const rebased = await evaluator.evaluateAndMaybeMerge({
+      policy,
+      repo,
+      prNumber: 10,
+      checkoutDir: "/tmp/repo",
+    });
+    expect(rebased.rebased).toBe(true);
+    expect(rebased.verified).toBe(true);
+    expect(rebased.decision).toBe("auto_merge");
+    expect(rebased.merged).toBe(true);
+    expect(gitCalls.some((args) => args[0] === "fetch" && args[2] === "main")).toBe(true);
+    expect(gitCalls.some((args) => args[0] === "rebase" && args[1] === "origin/main")).toBe(true);
+    expect(pushCalls).toEqual([{ force: false }]);
   });
 });

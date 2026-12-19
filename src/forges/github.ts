@@ -1,4 +1,5 @@
 import type {
+  BranchHealthInfo,
   ForgeAdapter,
   ForgeRepoCoordinate,
   MergePullRequestParams,
@@ -201,6 +202,46 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return { ...parsed, checksStatus };
   }
 
+  async getBranchHealth(
+    repo: ForgeRepoCoordinate,
+    branch: string,
+  ): Promise<BranchHealthInfo> {
+    assertForgeMatch(this.forge, repo.forge);
+    const trimmedBranch = branch.trim();
+    if (!trimmedBranch) {
+      throw new ForgeError(this.forge, "Branch name is required for getBranchHealth", {
+        code: "INVALID_BRANCH",
+      });
+    }
+    const token = this.resolveToken();
+    const headers = this.buildHeaders(token);
+    const repoPath = this.repoPath(repo);
+
+    const commitRaw = await requestJson({
+      forge: this.forge,
+      fetchImpl: this.fetchImpl,
+      url: `${this.apiBaseUrl}${repoPath}/commits/${encodeURIComponent(trimmedBranch)}`,
+      method: "GET",
+      headers,
+      secrets: [token],
+    });
+    if (!isRecord(commitRaw)) {
+      throw new ForgeError(this.forge, "GitHub commit response was malformed", {
+        code: "INVALID_RESPONSE",
+      });
+    }
+    const headSha = readString(commitRaw, "sha") ?? "";
+    const detail = headSha
+      ? await this.fetchChecksDetail(repoPath, headSha, headers, token)
+      : { status: "unknown" as const, failingChecks: [] as const };
+    return {
+      branch: trimmedBranch,
+      headSha,
+      status: detail.status,
+      ...(detail.failingChecks.length > 0 ? { failingChecks: detail.failingChecks } : {}),
+    };
+  }
+
   async postComment(
     params: PostCommentParams,
   ): Promise<{ readonly commentId: string; readonly url?: string }> {
@@ -385,10 +426,24 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     headers: Readonly<Record<string, string>>,
     token: string,
   ): Promise<"pending" | "passing" | "failing" | "unknown"> {
+    const detail = await this.fetchChecksDetail(repoPath, headSha, headers, token);
+    return detail.status;
+  }
+
+  private async fetchChecksDetail(
+    repoPath: string,
+    headSha: string,
+    headers: Readonly<Record<string, string>>,
+    token: string,
+  ): Promise<{
+    readonly status: "pending" | "passing" | "failing" | "unknown";
+    readonly failingChecks: readonly string[];
+  }> {
     const encodedSha = encodeURIComponent(headSha);
     let sawFailure = false;
     let sawPending = false;
     let sawPassing = false;
+    const failingChecks: string[] = [];
 
     const statusPayload = await this.tryRequestJson(
       `${this.apiBaseUrl}${repoPath}/commits/${encodedSha}/status`,
@@ -405,6 +460,20 @@ export class GitHubForgeAdapter implements ForgeAdapter {
           sawPending = true;
         } else if (state === "success") {
           sawPassing = true;
+        }
+      }
+      const statuses = readArray(statusPayload, "statuses") ?? [];
+      for (const entry of statuses) {
+        if (!isRecord(entry)) {
+          continue;
+        }
+        const entryState = readString(entry, "state");
+        if (entryState === "failure" || entryState === "error") {
+          sawFailure = true;
+          const context = readString(entry, "context");
+          if (context !== undefined && context.length > 0) {
+            failingChecks.push(context);
+          }
         }
       }
     }
@@ -426,6 +495,10 @@ export class GitHubForgeAdapter implements ForgeAdapter {
           sawPending = true;
         } else if (conclusion !== undefined && FAILING_CHECK_CONCLUSIONS.has(conclusion)) {
           sawFailure = true;
+          const name = readString(run, "name");
+          if (name !== undefined && name.length > 0) {
+            failingChecks.push(name);
+          }
         } else if (conclusion !== undefined && PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
           sawPassing = true;
         }
@@ -433,15 +506,15 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     }
 
     if (sawFailure) {
-      return "failing";
+      return { status: "failing", failingChecks };
     }
     if (sawPending) {
-      return "pending";
+      return { status: "pending", failingChecks: [] };
     }
     if (sawPassing) {
-      return "passing";
+      return { status: "passing", failingChecks: [] };
     }
-    return "unknown";
+    return { status: "unknown", failingChecks: [] };
   }
 
   private async tryRequestJson(
