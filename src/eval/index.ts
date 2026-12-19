@@ -15,6 +15,12 @@ export type {
 } from "./scorer-engine.js";
 
 export {
+  createBenchmarkCurator,
+  DefaultBenchmarkCurator,
+} from "./benchmark-curator.js";
+export type { DefaultBenchmarkCuratorOptions } from "./benchmark-curator.js";
+
+export {
   applyBenchmarkConfiguration,
   createBenchmarkRunner,
   DefaultBenchmarkRunner,

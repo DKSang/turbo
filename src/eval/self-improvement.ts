@@ -7,6 +7,7 @@ import type {
   ForgeType,
   HarnessDriver,
   HarnessRegistry,
+  HookEngine,
   PreparedHookSession,
   RunnerLease,
   RunnerManager,
@@ -15,8 +16,17 @@ import type {
   SelfImprovementLoop,
   SelfImprovementProposal,
 } from "../contracts/index.js";
+import {
+  formatRunTraceExcerpts,
+  loadRunTraceExcerpts,
+  type RunTraceExcerpt,
+} from "./traces.js";
 
-const FACTORY_EDITABLE_PATH_REGEX = /^(skills|stages|workers|runners)\/.+/;
+const FACTORY_EDITABLE_PATH_REGEX =
+  /^(factory\.yaml|(skills|stages|workers|runners|blueprints|scorers|automations|webhooks)\/.+)$/;
+
+const ALLOWED_PATHS_LABEL =
+  "factory.yaml, skills/**, stages/**, workers/**, runners/**, blueprints/**, scorers/**, automations/**, or webhooks/**";
 
 export interface ImprovementWorkerInput {
   readonly factory: CompiledFactory;
@@ -24,6 +34,7 @@ export interface ImprovementWorkerInput {
   readonly lease: RunnerLease;
   readonly branchName: string;
   readonly prompt: string;
+  readonly hooks?: PreparedHookSession;
 }
 
 export interface ImprovementWorkerOutput {
@@ -40,6 +51,7 @@ export interface DefaultSelfImprovementLoopOptions {
   readonly runners: RunnerManager;
   readonly forges?: ForgeRegistry;
   readonly harnesses?: HarnessRegistry;
+  readonly hooks?: HookEngine;
   readonly workerExecutor?: ImprovementWorkerExecutor;
   readonly defaultDriver?: HarnessDriver;
   readonly defaultModel?: string;
@@ -52,15 +64,49 @@ function normalizeFactoryTargetPath(rawPath: string): string {
   return rawPath.trim().replace(/^"(.*)"$/, "$1").replaceAll("\\", "/");
 }
 
-function filterFactoryTargetFiles(paths: readonly string[]): readonly string[] {
-  const unique = new Set<string>();
+const WINDOWS_DRIVE_PREFIX_REGEX = new RegExp("^[a-zA-Z]:/");
+
+function hasUnsafePathSyntax(normalizedPath: string): boolean {
+  if (
+    normalizedPath.length === 0 ||
+    normalizedPath.startsWith("/") ||
+    WINDOWS_DRIVE_PREFIX_REGEX.test(normalizedPath)
+  ) {
+    return true;
+  }
+  const segments = normalizedPath.split("/");
+  return segments.some((segment) => segment === ".." || segment === "");
+}
+
+function isAllowedFactoryEditablePath(rawPath: string): boolean {
+  const normalized = normalizeFactoryTargetPath(rawPath);
+  if (hasUnsafePathSyntax(normalized)) {
+    return false;
+  }
+  return FACTORY_EDITABLE_PATH_REGEX.test(normalized);
+}
+
+function assertAllowedFactoryPaths(
+  paths: readonly string[],
+  sourceLabel: string,
+): readonly string[] {
+  const uniqueAllowed = new Set<string>();
+  const disallowed: string[] = [];
   for (const rawPath of paths) {
     const normalized = normalizeFactoryTargetPath(rawPath);
-    if (FACTORY_EDITABLE_PATH_REGEX.test(normalized)) {
-      unique.add(normalized);
+    if (!isAllowedFactoryEditablePath(normalized)) {
+      disallowed.push(normalized);
+    } else {
+      uniqueAllowed.add(normalized);
     }
   }
-  return [...unique].sort();
+  if (disallowed.length > 0) {
+    const uniqueDisallowed = [...new Set(disallowed)].sort();
+    throw new Error(
+      `Self-improvement security boundary violation (${sourceLabel}): disallowed path(s) outside [${ALLOWED_PATHS_LABEL}]: ${uniqueDisallowed.join(", ")}. Aborting before commit, push, or pull request creation.`,
+    );
+  }
+  return [...uniqueAllowed].sort();
 }
 
 function parsePorcelainModifiedPaths(stdout: string): readonly string[] {
@@ -71,16 +117,26 @@ function parsePorcelainModifiedPaths(stdout: string): readonly string[] {
     }
     const payload = line.slice(3).trim();
     const arrowIndex = payload.indexOf(" -> ");
-    const target = arrowIndex >= 0 ? payload.slice(arrowIndex + 4) : payload;
-    paths.push(target);
+    if (arrowIndex >= 0) {
+      paths.push(payload.slice(0, arrowIndex));
+      paths.push(payload.slice(arrowIndex + 4));
+    } else {
+      paths.push(payload);
+    }
   }
   return paths;
+}
+
+interface WorkItemTraceSection {
+  readonly workItemId: string;
+  readonly excerpts: readonly RunTraceExcerpt[];
 }
 
 function buildImprovementPrompt(
   factory: CompiledFactory,
   failedScores: readonly ScoreRecord[],
   branchName: string,
+  traceSections: readonly WorkItemTraceSection[],
 ): string {
   const scoreDetails = failedScores
     .map(
@@ -89,13 +145,26 @@ function buildImprovementPrompt(
     )
     .join("\n");
 
-  return [
+  const lines = [
     `Analyze the following ${String(failedScores.length)} failed scorer evaluation(s) for factory "${factory.name}" and propose targeted improvements on branch "${branchName}".`,
-    "Only modify Factory definition files under skills/**, stages/**, workers/**, or runners/**.",
+    `Only modify Factory definition files matching ${ALLOWED_PATHS_LABEL}.`,
     "",
     "Failed scores:",
     scoreDetails,
-  ].join("\n");
+  ];
+
+  if (traceSections.length > 0) {
+    lines.push("", "Persisted run transcripts and diffs:");
+    for (const section of traceSections) {
+      lines.push(
+        "",
+        `## Work item ${section.workItemId}`,
+        formatRunTraceExcerpts(section.excerpts),
+      );
+    }
+  }
+
+  return lines.join("\n");
 }
 
 function buildPullRequestBody(
@@ -200,6 +269,7 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
   private readonly runners: RunnerManager;
   private readonly forges?: ForgeRegistry;
   private readonly harnesses?: HarnessRegistry;
+  private readonly hooks?: HookEngine;
   private readonly workerExecutor?: ImprovementWorkerExecutor;
   private readonly defaultDriver: HarnessDriver;
   private readonly defaultModel?: string;
@@ -212,6 +282,7 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
     this.runners = options.runners;
     this.forges = options.forges;
     this.harnesses = options.harnesses;
+    this.hooks = options.hooks;
     this.workerExecutor = options.workerExecutor;
     this.defaultDriver = options.defaultDriver ?? "claude-code";
     this.defaultModel = options.defaultModel;
@@ -275,7 +346,33 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
     });
 
     try {
-      const prompt = buildImprovementPrompt(factory, failedScores, patchBranch);
+      const traceSections: WorkItemTraceSection[] = [];
+      const seenWorkItemIds = new Set<string>();
+      for (const score of failedScores) {
+        if (seenWorkItemIds.has(score.workItemId)) {
+          continue;
+        }
+        seenWorkItemIds.add(score.workItemId);
+        const runs = await this.store.listWorkerRuns(score.workItemId);
+        const excerpts = await loadRunTraceExcerpts(
+          this.store,
+          score.workItemId,
+          runs,
+        );
+        if (excerpts.length > 0) {
+          traceSections.push({
+            workItemId: score.workItemId,
+            excerpts,
+          });
+        }
+      }
+
+      const prompt = buildImprovementPrompt(
+        factory,
+        failedScores,
+        patchBranch,
+        traceSections,
+      );
       const output = await this.runImprovementWorker({
         factory,
         failedScores,
@@ -287,14 +384,23 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
       const statusResult = await lease.exec("git status --porcelain", {
         cwd: lease.repos[0]?.checkoutPath ?? lease.workDir,
       });
-      const gitModified =
-        statusResult.exitCode === 0
-          ? parsePorcelainModifiedPaths(statusResult.stdout)
-          : [];
-      const targetFiles = filterFactoryTargetFiles([
-        ...(output.targetFiles ?? []),
-        ...gitModified,
-      ]);
+      if (statusResult.exitCode !== 0) {
+        throw new Error(
+          `Self-improvement failed closed: unable to inspect working tree via "git status --porcelain" (exit code ${String(statusResult.exitCode)}): ${statusResult.stderr.trim()}`,
+        );
+      }
+      const gitModified = parsePorcelainModifiedPaths(statusResult.stdout);
+      const allowedGitFiles = assertAllowedFactoryPaths(
+        gitModified,
+        "git status --porcelain",
+      );
+      const allowedReportedFiles = assertAllowedFactoryPaths(
+        output.targetFiles ?? [],
+        "worker targetFiles",
+      );
+      const targetFiles = [
+        ...new Set([...allowedReportedFiles, ...allowedGitFiles]),
+      ].sort();
 
       const failedScoreIds = failedScores.map((score) => score.id);
 
@@ -354,17 +460,13 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
   private async runImprovementWorker(
     input: ImprovementWorkerInput,
   ): Promise<ImprovementWorkerOutput> {
-    if (this.workerExecutor !== undefined) {
-      return this.workerExecutor(input);
-    }
-    if (this.harnesses === undefined) {
+    if (this.workerExecutor === undefined && this.harnesses === undefined) {
       throw new Error(
         "SelfImprovementLoop requires either a workerExecutor or a HarnessRegistry.",
       );
     }
 
     const sessionId = this.idFactory();
-    const hooks = createEmptyHookSession(sessionId, input.branchName);
     const worker: CompiledWorker = {
       name: "self-improver",
       description: "Factory self-improvement analyst",
@@ -376,30 +478,57 @@ export class DefaultSelfImprovementLoop implements SelfImprovementLoop {
       mcpServers: {},
       requiredRepos: [],
       hooks: [],
-      prompt:
-        "Propose minimal edits to skills/**, stages/**, workers/**, or runners/** addressing the cited failed scores.",
+      prompt: `Propose minimal edits matching ${ALLOWED_PATHS_LABEL} addressing the cited failed scores.`,
       skillPaths: [],
     };
-    const result = await this.harnesses
-      .get(this.defaultDriver)
-      .runTurn({
-        sessionId,
-        workItemId: input.branchName,
-        worker,
-        prompt: input.prompt,
-        systemPrompt: worker.prompt,
-        lease: input.lease,
-        hooks,
-        model: this.defaultModel,
-      });
-    if (!result.success) {
-      throw new Error(
-        result.error ?? "Self-improvement worker turn failed.",
-      );
+
+    let hookSession: PreparedHookSession | undefined;
+    try {
+      if (this.hooks !== undefined) {
+        hookSession = await this.hooks.prepare({
+          factory: input.factory,
+          worker,
+          workItemId: input.branchName,
+          sessionId,
+          workspaceDir: input.lease.repos[0]?.checkoutPath ?? input.lease.workDir,
+          preparedRepos: input.lease.repos,
+        });
+      }
+
+      if (this.workerExecutor !== undefined) {
+        return await this.workerExecutor({
+          ...input,
+          hooks: hookSession,
+        });
+      }
+
+      const hooks =
+        hookSession ?? createEmptyHookSession(sessionId, input.branchName);
+      const result = await this.harnesses!
+        .get(this.defaultDriver)
+        .runTurn({
+          sessionId,
+          workItemId: input.branchName,
+          worker,
+          prompt: input.prompt,
+          systemPrompt: worker.prompt,
+          lease: input.lease,
+          hooks,
+          model: this.defaultModel,
+        });
+      if (!result.success) {
+        throw new Error(
+          result.error ?? "Self-improvement worker turn failed.",
+        );
+      }
+      return {
+        summary: result.outputText,
+      };
+    } finally {
+      if (hookSession !== undefined) {
+        await hookSession.dispose();
+      }
     }
-    return {
-      summary: result.outputText,
-    };
   }
 }
 

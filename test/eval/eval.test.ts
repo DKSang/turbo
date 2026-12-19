@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Ajv2020Module from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
@@ -20,6 +21,8 @@ import type {
   GateCheckpoint,
   HarnessAdapter,
   HarnessRegistry,
+  HookEngine,
+  PreparedHookSession,
   PullRequestInfo,
   PullRequestSpec,
   RunArtifact,
@@ -34,9 +37,11 @@ import type {
 } from "../../src/contracts/index.js";
 import {
   computeDeterministicSampleBucket,
+  createBenchmarkCurator,
   createBenchmarkRunner,
   createScorerEngine,
   createSelfImprovementLoop,
+  DefaultBenchmarkCurator,
   DefaultBenchmarkRunner,
   DefaultScorerEngine,
   DefaultSelfImprovementLoop,
@@ -92,6 +97,8 @@ class InMemoryRunStore implements RunStore {
   readonly events = new Map<string, RunEvent[]>();
   readonly scores: ScoreRecord[] = [];
   readonly gates = new Map<string, GateCheckpoint>();
+  readonly transcripts = new Map<string, string>();
+  readonly diffs = new Map<string, string>();
 
   async createWorkItem(
     input: Omit<WorkItemRecord, "createdAt" | "updatedAt">,
@@ -230,6 +237,38 @@ class InMemoryRunStore implements RunStore {
       }
       return true;
     });
+  }
+
+  async saveRunTranscript(
+    workItemId: string,
+    runId: string,
+    content: string,
+  ): Promise<string> {
+    this.transcripts.set(`${workItemId}:${runId}`, content);
+    return `runs/${runId}.transcript.jsonl`;
+  }
+
+  async getRunTranscript(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined> {
+    return this.transcripts.get(`${workItemId}:${runId}`);
+  }
+
+  async saveRunDiff(
+    workItemId: string,
+    runId: string,
+    diff: string,
+  ): Promise<string> {
+    this.diffs.set(`${workItemId}:${runId}`, diff);
+    return `runs/${runId}.diff`;
+  }
+
+  async getRunDiff(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined> {
+    return this.diffs.get(`${workItemId}:${runId}`);
   }
 
   async getMetricsSummary(): Promise<FactoryMetricsSummary> {
@@ -710,6 +749,118 @@ describe("DefaultScorerEngine", () => {
     expect(record.durationMs).toBe(42);
     expect(dispose).toHaveBeenCalledTimes(1);
   });
+
+  it("enforces HookEngine.prepare/dispose and embeds bounded transcripts and diffs in scorer prompts", async () => {
+    const store = new InMemoryRunStore();
+    const workItem = makeWorkItem({ id: "wi-trace" });
+    const run = makeWorkerRun({
+      runId: "run-trace-1",
+      workItemId: "wi-trace",
+      workerName: "task-worker",
+      stageName: "implement",
+    });
+    await store.recordWorkerRun(run);
+    await store.saveRunTranscript(
+      workItem.id,
+      run.runId,
+      `{"event":"tool","msg":"ran tests"}\n${"x".repeat(4500)}`,
+    );
+    await store.saveRunDiff(
+      workItem.id,
+      run.runId,
+      "diff --git a/src/a.ts b/src/a.ts\n+export const ok = true;",
+    );
+
+    const hookDispose = vi.fn(async () => {});
+    const hookSession: PreparedHookSession = {
+      sessionId: "sess-judge",
+      workItemId: workItem.id,
+      sources: [],
+      evaluate: async () => ({ decision: "allow", strict: true, durationMs: 1 }),
+      loadDeferred: async () => {},
+      getReport: () => ({
+        sessionId: "sess-judge",
+        workItemId: workItem.id,
+        loadedSources: [],
+        totalInvocations: 0,
+        denials: [],
+        failures: [],
+      }),
+      dispose: hookDispose,
+    };
+    const prepare = vi.fn(async () => hookSession);
+    const hooks: HookEngine = { prepare };
+
+    const leaseDispose = vi.fn(async () => {});
+    const lease: RunnerLease = {
+      leaseId: "lease-hook",
+      runner: makeBaseFactory().runners.local!,
+      workDir: "/tmp/lease-hook",
+      repos: [],
+      exec: async () => ({
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        durationMs: 1,
+        timedOut: false,
+      }),
+      dispose: leaseDispose,
+    };
+    const runners: RunnerManager = {
+      acquire: vi.fn(async () => lease),
+      cleanupStale: async () => 0,
+    };
+
+    let capturedPrompt = "";
+    let capturedHooks: PreparedHookSession | undefined;
+    const adapter: HarnessAdapter = {
+      driver: "claude-code",
+      runTurn: vi.fn(async (input) => {
+        capturedPrompt = input.prompt;
+        capturedHooks = input.hooks;
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: '{"label":"excellent","rationale":"Diff and trace look clean."}',
+          durationMs: 15,
+        };
+      }),
+    };
+    const harnesses: HarnessRegistry = { get: () => adapter };
+
+    const engine = new DefaultScorerEngine({
+      store,
+      harnesses,
+      runners,
+      hooks,
+      idFactory: () => "sess-judge",
+    });
+
+    const record = await engine.evaluate({
+      factory: makeBaseFactory(),
+      scorer: makeScorer(),
+      workItem,
+      runs: [run],
+      events: [],
+    });
+
+    expect(record.passed).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workItemId: workItem.id,
+        sessionId: "sess-judge",
+        workspaceDir: lease.workDir,
+      }),
+    );
+    expect(capturedHooks).toBe(hookSession);
+    expect(hookDispose).toHaveBeenCalledTimes(1);
+    expect(leaseDispose).toHaveBeenCalledTimes(1);
+    expect(capturedPrompt).toContain("Run transcripts and diffs:");
+    expect(capturedPrompt).toContain('{"event":"tool","msg":"ran tests"}');
+    expect(capturedPrompt).toContain("...[truncated]");
+    expect(capturedPrompt).toContain("+export const ok = true;");
+  });
 });
 
 describe("DefaultBenchmarkRunner", () => {
@@ -936,6 +1087,336 @@ describe("DefaultBenchmarkRunner", () => {
     expect(markdown).toContain("| pro | 2/2 | 100.0% | 1.00 |");
     expect(markdown).toContain("| task-2 | baseline | FAIL | 0.00 |");
     expect(markdown).toContain("| task-2 | pro | PASS | 1.00 |");
+    expect(markdown).toContain("P50 (ms)");
+    expect(markdown).toContain("P95 (ms)");
+    expect(markdown).toContain("Max (ms)");
+  });
+
+  it("computes p50/p95/max latencies and flags cross-variant and intra-variant durationBallooned anomalies", async () => {
+    const store = new InMemoryRunStore();
+    const durationsByKey: Record<string, number> = {
+      "fast:t1": 100,
+      "fast:t2": 100,
+      "fast:t3": 100,
+      "slow:t1": 400,
+      "slow:t2": 400,
+      "slow:t3": 400,
+      "spike:t1": 100,
+      "spike:t2": 100,
+      "spike:t3": 500,
+    };
+    let clockMs = 0;
+    let seq = 0;
+
+    const blueprintEngine: BlueprintEngine = {
+      async startWorkItem(params) {
+        seq += 1;
+        const cfg = String(params.context?.benchmarkConfig ?? "");
+        const task = String(params.context?.benchmarkTask ?? "");
+        clockMs += durationsByKey[`${cfg}:${task}`] ?? 0;
+        const id = `lat-wi-${seq}`;
+        return store.createWorkItem({
+          id,
+          factoryName: params.factory.name,
+          title: params.title ?? id,
+          prompt: params.prompt,
+          status: "completed",
+          entryType: "foreman",
+          entryTarget: params.factory.foremanWorker,
+          context: params.context ?? {},
+          artifacts: [],
+          completedAt: new Date(clockMs).toISOString(),
+        });
+      },
+      resumeGate: vi.fn(),
+      sendFollowup: vi.fn(),
+      cancelWorkItem: vi.fn(),
+    };
+
+    const scorerEngine = new DefaultScorerEngine({
+      store,
+      judge: async () => ({
+        rawText: '{"label":"pass","rationale":"ok"}',
+        durationMs: 0,
+      }),
+      now: () => new Date(clockMs),
+    });
+
+    const runner = new DefaultBenchmarkRunner({
+      engine: blueprintEngine,
+      store,
+      scorerEngine,
+      now: () => new Date(clockMs),
+    });
+
+    const suite: CompiledBenchmarkSuite = {
+      slug: "latency-suite",
+      name: "Latency Suite",
+      target: { kind: "task" },
+      configurations: [
+        { name: "fast", workers: [] },
+        { name: "slow", workers: [] },
+        { name: "spike", workers: [] },
+      ],
+      tasks: [
+        {
+          slug: "t1",
+          title: "Task 1",
+          prompt: "Do 1",
+          successCriteria: "Pass",
+          tags: [],
+          startingRepoRefs: [],
+        },
+        {
+          slug: "t2",
+          title: "Task 2",
+          prompt: "Do 2",
+          successCriteria: "Pass",
+          tags: [],
+          startingRepoRefs: [],
+        },
+        {
+          slug: "t3",
+          title: "Task 3",
+          prompt: "Do 3",
+          successCriteria: "Pass",
+          tags: [],
+          startingRepoRefs: [],
+        },
+      ],
+    };
+
+    const report = await runner.runSuite({
+      factory: makeBaseFactory(),
+      suite,
+    });
+    const byName = new Map(report.variants.map((v) => [v.configName, v]));
+
+    const fast = byName.get("fast")!;
+    expect(fast.p50DurationMs).toBe(100);
+    expect(fast.p95DurationMs).toBe(100);
+    expect(fast.maxDurationMs).toBe(100);
+    expect(fast.durationBallooned).toBe(false);
+
+    const slow = byName.get("slow")!;
+    expect(slow.avgDurationMs).toBe(400);
+    expect(slow.p50DurationMs).toBe(400);
+    expect(slow.p95DurationMs).toBe(400);
+    expect(slow.maxDurationMs).toBe(400);
+    expect(slow.durationBallooned).toBe(true);
+
+    const spike = byName.get("spike")!;
+    expect(spike.p50DurationMs).toBe(100);
+    expect(spike.p95DurationMs).toBe(500);
+    expect(spike.maxDurationMs).toBe(500);
+    expect(spike.durationBallooned).toBe(true);
+
+    const markdown = formatBenchmarkReportMarkdown(report);
+    expect(markdown).toContain("[BALLOONING]");
+    expect(markdown).toContain("P50");
+    expect(markdown).toContain("P95");
+    expect(markdown).toMatch(/\| fast \|.*\| 100 \| 100 \| 100 \|.*\| OK \|/);
+    expect(markdown).toMatch(/\| slow \|.*\| 400 \| 400 \| 400 \|.*\| \[BALLOONING\] \|/);
+    expect(markdown).toMatch(/\| spike \|.*\| 100 \| 500 \| 500 \|.*\| \[BALLOONING\] \|/);
+  });
+});
+
+describe("DefaultBenchmarkCurator", () => {
+  const SHA_1 = "1111111111111111111111111111111111111111";
+  const SHA_2 = "2222222222222222222222222222222222222222";
+
+  it("mines completed runs, prioritizes hard tasks, and writes schema-valid v0.2.0 suite and task files", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "turbo-curator-"));
+    try {
+      const store = new InMemoryRunStore();
+      await store.createWorkItem(
+        makeWorkItem({
+          id: "wi-trivial",
+          title: "Trivial typo fix",
+          prompt: "Fix typo in docs",
+          status: "completed",
+          completedAt: "2026-01-02T00:00:00.000Z",
+        }),
+      );
+      await store.recordWorkerRun(
+        makeWorkerRun({
+          runId: "r-triv",
+          workItemId: "wi-trivial",
+          startedAt: "2026-01-02T00:00:00.000Z",
+          finishedAt: "2026-01-02T00:00:02.000Z",
+          usage: { inputTokens: 10, outputTokens: 5, totalCostUsd: 0.01 },
+        }),
+      );
+
+      await store.createWorkItem(
+        makeWorkItem({
+          id: "wi-hard",
+          title: "Fix race condition in scheduler",
+          prompt: "Resolve flaky lock acquisition under parallel load.",
+          status: "completed",
+          completedAt: "2026-01-03T00:00:00.000Z",
+          artifacts: [
+            {
+              id: "art-pr",
+              kind: "PULL_REQUEST",
+              title: "PR #42",
+              uri: "https://github.com/acme/turbo/pull/42",
+              createdAt: "2026-01-03T00:00:00.000Z",
+            },
+          ],
+        }),
+      );
+      await store.recordWorkerRun(
+        makeWorkerRun({
+          runId: "r-hard-1",
+          workItemId: "wi-hard",
+          stageName: "triage",
+          startedAt: "2026-01-03T00:00:00.000Z",
+          finishedAt: "2026-01-03T00:01:00.000Z",
+          usage: { inputTokens: 500, outputTokens: 200, totalCostUsd: 0.2 },
+        }),
+      );
+      await store.recordWorkerRun(
+        makeWorkerRun({
+          runId: "r-hard-2",
+          workItemId: "wi-hard",
+          stageName: "implement",
+          diffPath: "runs/r-hard-2.diff",
+          startedAt: "2026-01-03T00:01:00.000Z",
+          finishedAt: "2026-01-03T00:05:00.000Z",
+          usage: { inputTokens: 1200, outputTokens: 600, totalCostUsd: 0.5 },
+        }),
+      );
+      await store.appendEvent({
+        id: "ev-sha",
+        workItemId: "wi-hard",
+        timestamp: "2026-01-03T00:00:00.000Z",
+        type: "stage_entered",
+        stageName: "implement",
+        payload: { baseRefs: { "acme/turbo": SHA_1 } },
+      });
+      await store.recordScore({
+        id: "sc-h1",
+        scorerSlug: "quality",
+        scorerName: "Quality",
+        workItemId: "wi-hard",
+        label: "poor",
+        score: 0,
+        passed: false,
+        rationale: "Initial attempt missed lock timeout.",
+        durationMs: 20,
+        createdAt: "2026-01-03T00:05:00.000Z",
+      });
+      await store.recordScore({
+        id: "sc-h2",
+        scorerSlug: "quality",
+        scorerName: "Quality",
+        workItemId: "wi-hard",
+        label: "excellent",
+        score: 1,
+        passed: true,
+        rationale: "Final attempt added deterministic lock test.",
+        durationMs: 20,
+        createdAt: "2026-01-03T00:06:00.000Z",
+      });
+
+      await store.createWorkItem(
+        makeWorkItem({
+          id: "wi-failed-ignored",
+          title: "Unfinished task",
+          prompt: "Should not be mined",
+          status: "failed",
+        }),
+      );
+
+      const curator = createBenchmarkCurator({
+        store,
+        defaultCommitSha: SHA_2,
+      });
+      const result = await curator.curate({
+        factory: { ...makeBaseFactory(), rootDir: tempDir },
+        suiteSlug: "mined-hard-tasks",
+        sampleSize: 20,
+        limit: 1,
+      });
+
+      expect(result.sampledCount).toBe(2);
+      expect(result.selectedCount).toBe(1);
+      expect(result.candidates[0]!.workItemId).toBe("wi-hard");
+      expect(result.candidates[0]!.costUsd).toBeCloseTo(0.7);
+      expect(result.candidates[0]!.durationMs).toBe(300000);
+      expect(result.candidates[0]!.startingRepoRefs).toEqual([
+        {
+          codeForge: "github",
+          owner: "acme",
+          repo: "turbo",
+          commitSha: SHA_1,
+        },
+      ]);
+      expect(existsSync(result.suiteFilePath)).toBe(true);
+      expect(result.taskFilePaths).toHaveLength(1);
+      expect(existsSync(result.taskFilePaths[0]!)).toBe(true);
+
+      const ajv = loadSchemaRegistryAjv();
+      const validateSuite = ajv.getSchema(SCHEMA_IDS["benchmark-suite"])!;
+      const validateTask = ajv.getSchema(SCHEMA_IDS["benchmark-task"])!;
+
+      const suiteYaml = parseYaml(
+        readFileSync(result.suiteFilePath, "utf8"),
+      ) as Record<string, unknown>;
+      expect(validateSuite(suiteYaml)).toBe(true);
+      expect(suiteYaml.tasks).toHaveLength(1);
+
+      const taskYaml = parseYaml(
+        readFileSync(result.taskFilePaths[0]!, "utf8"),
+      ) as Record<string, unknown>;
+      expect(validateTask(taskYaml)).toBe(true);
+      expect(taskYaml.startingRepoRefs).toEqual([
+        {
+          codeForge: "github",
+          owner: "acme",
+          repo: "turbo",
+          ref: SHA_1,
+        },
+      ]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a 40-char starting commit SHA is missing or invalid", async () => {
+    const store = new InMemoryRunStore();
+    await store.createWorkItem(
+      makeWorkItem({
+        id: "wi-no-sha",
+        title: "Task without SHA",
+        prompt: "Do work",
+        status: "completed",
+      }),
+    );
+
+    const missingShaCurator = new DefaultBenchmarkCurator({
+      store,
+      writeToFactoryRoot: false,
+    });
+    await expect(
+      missingShaCurator.curate({
+        factory: makeBaseFactory(),
+        suiteSlug: "missing-sha",
+      }),
+    ).rejects.toThrow(/40-character starting commit SHA/);
+
+    const badShaCurator = new DefaultBenchmarkCurator({
+      store,
+      defaultCommitSha: "deadbeef",
+      writeToFactoryRoot: false,
+    });
+    await expect(
+      badShaCurator.curate({
+        factory: makeBaseFactory(),
+        suiteSlug: "bad-sha",
+      }),
+    ).rejects.toThrow(/40-character hex SHA/);
   });
 });
 
@@ -1045,7 +1526,8 @@ describe("DefaultSelfImprovementLoop", () => {
       ],
       exec: async () => ({
         exitCode: 0,
-        stdout: " M stages/implement.md\n M src/unrelated.ts\n",
+        stdout:
+          " M stages/implement.md\n M factory.yaml\n M blueprints/core/blueprint.yaml\n M scorers/quality/scorer.md\n M automations/triage/automation.md\n M webhooks/github/webhook.yaml\n",
         stderr: "",
         durationMs: 5,
         timedOut: false,
@@ -1099,7 +1581,7 @@ describe("DefaultSelfImprovementLoop", () => {
         capturedPrompt = input.prompt;
         return {
           summary: "Tighten implement stage checklist and retry skill.",
-          targetFiles: ["skills/retry/SKILL.md", "README.md"],
+          targetFiles: ["skills/retry/SKILL.md"],
         };
       },
     });
@@ -1126,8 +1608,13 @@ describe("DefaultSelfImprovementLoop", () => {
     expect(proposal.pullRequestUrl).toBe("https://github.com/acme/turbo/pull/99");
     expect(proposal.failedScoreIds).toEqual(["fail-1", "fail-2"]);
     expect(proposal.targetFiles).toEqual([
+      "automations/triage/automation.md",
+      "blueprints/core/blueprint.yaml",
+      "factory.yaml",
+      "scorers/quality/scorer.md",
       "skills/retry/SKILL.md",
       "stages/implement.md",
+      "webhooks/github/webhook.yaml",
     ]);
 
     expect(capturedPrSpec).toBeDefined();
@@ -1136,5 +1623,229 @@ describe("DefaultSelfImprovementLoop", () => {
     expect(capturedPrSpec!.baseBranch).toBe("main");
     expect(capturedPrSpec!.body).toContain("fail-1");
     expect(capturedPrSpec!.body).toContain("fail-2");
+  });
+
+  it("fails closed before push/PR when any modified or untracked file falls outside the editable Factory allowlist", async () => {
+    const store = new InMemoryRunStore();
+    const failedScores: ScoreRecord[] = [
+      {
+        id: "fail-sec",
+        scorerSlug: "quality",
+        scorerName: "Quality",
+        workItemId: "wi-sec",
+        label: "poor",
+        score: 0,
+        passed: false,
+        rationale: "Need better retry guidance.",
+        durationMs: 5,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+
+    const dispose = vi.fn(async () => {});
+    const makeLease = (stdout: string, exitCode = 0): RunnerLease => ({
+      leaseId: "sec-lease",
+      runner: makeBaseFactory().runners.local!,
+      workDir: "/tmp/sec-lease",
+      repos: [
+        {
+          attachment: makeBaseFactory().repositories[0]!,
+          checkoutPath: "/tmp/sec-lease/turbo",
+          branch: "factory/self-improve-sec1",
+          commitSha: "0123456789abcdef0123456789abcdef01234567",
+        },
+      ],
+      exec: async () => ({
+        exitCode,
+        stdout,
+        stderr: exitCode === 0 ? "" : "git failed",
+        durationMs: 5,
+        timedOut: false,
+      }),
+      dispose,
+    });
+
+    const pushBranch = vi.fn();
+    const openOrUpdatePullRequest = vi.fn();
+    const forgeAdapter: ForgeAdapter = {
+      forge: "github",
+      pushBranch,
+      openOrUpdatePullRequest,
+      getPullRequest: vi.fn(),
+      postComment: vi.fn(),
+      mergePullRequest: vi.fn(),
+    };
+    const forges: ForgeRegistry = {
+      get: () => forgeAdapter,
+      has: (forge) => forge === "github",
+    };
+
+    const badStatuses = [
+      " M skills/retry/SKILL.md\n?? src/hack.ts\n",
+      " M package.json\n",
+      " M .env\n",
+      "R  src/secret.ts -> skills/leak.md\n",
+      " M skills/../package.json\n",
+    ];
+
+    for (const statusOut of badStatuses) {
+      const runners: RunnerManager = {
+        acquire: vi.fn(async () => makeLease(statusOut)),
+        cleanupStale: async () => 0,
+      };
+      const loop = new DefaultSelfImprovementLoop({
+        store,
+        runners,
+        forges,
+        idFactory: () => "sec1",
+        workerExecutor: async () => ({
+          summary: "Attempted out-of-scope edit.",
+          targetFiles: ["skills/retry/SKILL.md"],
+        }),
+      });
+      await expect(
+        loop.proposeImprovements({
+          factory: makeBaseFactory(),
+          failedScores,
+          openPullRequest: true,
+        }),
+      ).rejects.toThrow(/security boundary violation/i);
+    }
+
+    const failedStatusLoop = new DefaultSelfImprovementLoop({
+      store,
+      runners: {
+        acquire: vi.fn(async () => makeLease("", 128)),
+        cleanupStale: async () => 0,
+      },
+      forges,
+      idFactory: () => "sec2",
+      workerExecutor: async () => ({
+        summary: "git status failure case",
+      }),
+    });
+    await expect(
+      failedStatusLoop.proposeImprovements({
+        factory: makeBaseFactory(),
+        failedScores,
+        openPullRequest: true,
+      }),
+    ).rejects.toThrow(/failed closed/i);
+
+    expect(pushBranch).not.toHaveBeenCalled();
+    expect(openOrUpdatePullRequest).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledTimes(badStatuses.length + 1);
+  });
+
+  it("enforces HookEngine.prepare/dispose and embeds transcripts and diffs in improvement prompts", async () => {
+    const store = new InMemoryRunStore();
+    const run = makeWorkerRun({
+      runId: "run-imp-1",
+      workItemId: "wi-imp",
+      stageName: "implement",
+    });
+    await store.recordWorkerRun(run);
+    await store.saveRunTranscript(
+      "wi-imp",
+      run.runId,
+      '{"event":"assistant","text":"forgot edge case test"}',
+    );
+    await store.saveRunDiff(
+      "wi-imp",
+      run.runId,
+      "diff --git a/src/retry.ts b/src/retry.ts\n-return 1;\n+return 2;",
+    );
+
+    const hookDispose = vi.fn(async () => {});
+    const hookSession: PreparedHookSession = {
+      sessionId: "imp-sess",
+      workItemId: "factory/self-improve-imp1",
+      sources: [],
+      evaluate: async () => ({ decision: "allow", strict: true, durationMs: 1 }),
+      loadDeferred: async () => {},
+      getReport: () => ({
+        sessionId: "imp-sess",
+        workItemId: "factory/self-improve-imp1",
+        loadedSources: [],
+        totalInvocations: 0,
+        denials: [],
+        failures: [],
+      }),
+      dispose: hookDispose,
+    };
+    const prepare = vi.fn(async () => hookSession);
+    const hooks: HookEngine = { prepare };
+
+    const leaseDispose = vi.fn(async () => {});
+    const lease: RunnerLease = {
+      leaseId: "imp-hook-lease",
+      runner: makeBaseFactory().runners.local!,
+      workDir: "/tmp/imp-hook-lease",
+      repos: [],
+      exec: async () => ({
+        exitCode: 0,
+        stdout: " M workers/task-worker/worker.md\n",
+        stderr: "",
+        durationMs: 2,
+        timedOut: false,
+      }),
+      dispose: leaseDispose,
+    };
+
+    let capturedPrompt = "";
+    let capturedHooks: PreparedHookSession | undefined;
+    const adapter: HarnessAdapter = {
+      driver: "claude-code",
+      runTurn: vi.fn(async (input) => {
+        capturedPrompt = input.prompt;
+        capturedHooks = input.hooks;
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Updated worker guidance.",
+          durationMs: 10,
+        };
+      }),
+    };
+
+    const loop = new DefaultSelfImprovementLoop({
+      store,
+      runners: {
+        acquire: vi.fn(async () => lease),
+        cleanupStale: async () => 0,
+      },
+      harnesses: { get: () => adapter },
+      hooks,
+      idFactory: () => "imp1",
+    });
+
+    const proposal = await loop.proposeImprovements({
+      factory: makeBaseFactory(),
+      failedScores: [
+        {
+          id: "fs-1",
+          scorerSlug: "quality",
+          scorerName: "Quality",
+          workItemId: "wi-imp",
+          label: "poor",
+          score: 0,
+          passed: false,
+          rationale: "Missed retry edge case.",
+          durationMs: 10,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      openPullRequest: false,
+    });
+
+    expect(proposal.status).toBe("proposed");
+    expect(proposal.targetFiles).toEqual(["workers/task-worker/worker.md"]);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(capturedHooks).toBe(hookSession);
+    expect(hookDispose).toHaveBeenCalledTimes(1);
+    expect(leaseDispose).toHaveBeenCalledTimes(1);
+    expect(capturedPrompt).toContain("Persisted run transcripts and diffs:");
+    expect(capturedPrompt).toContain("forgot edge case test");
+    expect(capturedPrompt).toContain("+return 2;");
   });
 });
