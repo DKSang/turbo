@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -8,16 +9,28 @@ import type { AddressInfo } from "node:net";
 import type {
   AutomationRouter,
   BlueprintEngine,
+  BlueprintGraph,
   CompiledFactory,
   FactoryApiServer,
   RunStore,
+  ScorerEngine,
   ServerAddress,
   TelemetryReporter,
   WebhookIngress,
+  WorkItemRecord,
   WorkItemStatus,
 } from "../contracts/index.js";
+import {
+  buildBlueprintGraph,
+  renderBlueprintDot,
+  renderBlueprintMermaid,
+} from "./blueprint-graph.js";
+
+export { buildBlueprintGraph, renderBlueprintDot, renderBlueprintMermaid };
 
 const DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024;
+const DEFAULT_TIMESERIES_LIMIT = 30;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const VALID_WORK_ITEM_STATUSES = new Set<WorkItemStatus>([
   "queued",
   "running",
@@ -125,17 +138,59 @@ function readOptionalStringRecord(
   return out;
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  const unwrapped =
+    normalized.startsWith("[") && normalized.endsWith("]")
+      ? normalized.slice(1, -1)
+      : normalized;
+  return LOOPBACK_HOSTS.has(unwrapped);
+}
+
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+function verifyBearerToken(
+  authHeader: string | undefined,
+  expectedToken: string,
+): boolean {
+  if (authHeader === undefined) {
+    return false;
+  }
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  if (match === null || match[1] === undefined) {
+    return false;
+  }
+  return timingSafeEqual(sha256Digest(match[1]), sha256Digest(expectedToken));
+}
+
 function sendJson(
   res: ServerResponse,
   statusCode: number,
   body: unknown,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload, "utf8"),
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function sendText(
+  res: ServerResponse,
+  statusCode: number,
+  body: string,
+  contentType = "text/plain; charset=utf-8",
+): void {
+  res.writeHead(statusCode, {
+    "content-type": contentType,
+    "content-length": Buffer.byteLength(body, "utf8"),
+  });
+  res.end(body);
 }
 
 export interface FactoryApiServerOptions {
@@ -148,10 +203,13 @@ export interface FactoryApiServerOptions {
   readonly port?: number;
   readonly maxBodyBytes?: number;
   readonly telemetry?: TelemetryReporter;
+  readonly authToken?: string;
+  readonly allowUnauthenticatedPublicBind?: boolean;
+  readonly scorerEngine?: ScorerEngine;
 }
 
 /**
- * Zero-dependency node:http server exposing webhook ingress and run introspection APIs.
+ * Zero-dependency node:http server exposing webhook ingress, blueprint projection, and run introspection APIs.
  */
 export class DefaultFactoryApiServer implements FactoryApiServer {
   private readonly options: FactoryApiServerOptions;
@@ -160,6 +218,7 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
   private readonly maxBodyBytes: number;
   private server?: Server;
   private boundAddress?: ServerAddress;
+  private blueprintGraph?: BlueprintGraph;
 
   constructor(options: FactoryApiServerOptions) {
     this.options = options;
@@ -168,9 +227,59 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   }
 
+  private resolveEffectiveAuthToken(): string | undefined {
+    const raw = this.options.authToken ?? process.env["TURBO_API_TOKEN"];
+    if (raw === undefined) {
+      return undefined;
+    }
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  private getBlueprintGraph(): BlueprintGraph {
+    if (this.blueprintGraph === undefined) {
+      this.blueprintGraph = buildBlueprintGraph(this.options.factory);
+    }
+    return this.blueprintGraph;
+  }
+
+  private async maybeAutoScore(workItems: readonly WorkItemRecord[]): Promise<void> {
+    const scorerEngine = this.options.scorerEngine;
+    if (scorerEngine === undefined) {
+      return;
+    }
+    for (const workItem of workItems) {
+      if (workItem.status !== "completed") {
+        continue;
+      }
+      try {
+        await scorerEngine.evaluateEligible({
+          factory: this.options.factory,
+          workItem,
+        });
+      } catch (err) {
+        this.options.telemetry?.captureException(err, {
+          component: "api-server",
+          phase: "auto-score",
+          workItemId: workItem.id,
+        });
+      }
+    }
+  }
+
   async start(): Promise<ServerAddress> {
     if (this.boundAddress !== undefined) {
       return this.boundAddress;
+    }
+    const effectiveToken = this.resolveEffectiveAuthToken();
+    if (
+      !isLoopbackHost(this.host) &&
+      effectiveToken === undefined &&
+      this.options.allowUnauthenticatedPublicBind !== true
+    ) {
+      throw new Error(
+        `Refusing to bind API server to non-loopback host "${this.host}" without authentication. Configure authToken / TURBO_API_TOKEN or explicitly set allowUnauthenticatedPublicBind: true.`,
+      );
     }
     const server = createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -295,6 +404,7 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
             this.options.factory,
             result.event,
           );
+          await this.maybeAutoScore(workItems);
           telemetry?.recordMetric("count", "factory.webhook.accepted", 1, {
             webhook: webhookName,
             dispatched: workItems.length,
@@ -313,6 +423,19 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
         }
 
         if (segments[0] === "api" && segments[1] === "v1") {
+          const effectiveToken = this.resolveEffectiveAuthToken();
+          if (
+            effectiveToken !== undefined &&
+            !verifyBearerToken(req.headers.authorization, effectiveToken)
+          ) {
+            sendJson(
+              res,
+              401,
+              { error: "Unauthorized" },
+              { "www-authenticate": "Bearer" },
+            );
+            return;
+          }
           await this.handleApiV1(method, segments.slice(2), parsedUrl, req, res);
           return;
         }
@@ -364,6 +487,30 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
   ): Promise<void> {
     const resource = rest[0];
 
+    if (resource === "blueprint" && rest.length === 1) {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const format = parsedUrl.searchParams.get("format") ?? "json";
+      const graph = this.getBlueprintGraph();
+      if (format === "json") {
+        sendJson(res, 200, graph);
+        return;
+      }
+      if (format === "mermaid") {
+        sendText(res, 200, renderBlueprintMermaid(graph));
+        return;
+      }
+      if (format === "dot") {
+        sendText(res, 200, renderBlueprintDot(graph));
+        return;
+      }
+      throw new BadRequestError(
+        `Query parameter "format" must be one of "json", "mermaid", or "dot"`,
+      );
+    }
+
     if (resource === "metrics" && rest.length === 1) {
       if (method !== "GET") {
         sendJson(res, 405, { error: "Method not allowed" });
@@ -371,6 +518,35 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
       }
       const summary = await this.options.store.getMetricsSummary();
       sendJson(res, 200, summary);
+      return;
+    }
+
+    if (resource === "metrics" && rest.length === 2 && rest[1] === "timeseries") {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const bucketRaw = parsedUrl.searchParams.get("bucket") ?? "day";
+      if (bucketRaw !== "day" && bucketRaw !== "week") {
+        throw new BadRequestError('Query parameter "bucket" must be "day" or "week"');
+      }
+      const limitRaw = parsedUrl.searchParams.get("limit");
+      let limit = DEFAULT_TIMESERIES_LIMIT;
+      if (limitRaw !== null) {
+        if (!/^\d+$/.test(limitRaw)) {
+          throw new BadRequestError('Query parameter "limit" must be a positive integer');
+        }
+        limit = Number.parseInt(limitRaw, 10);
+        if (limit <= 0) {
+          throw new BadRequestError('Query parameter "limit" must be a positive integer');
+        }
+      }
+      const items =
+        (await this.options.store.getMetricsTimeseries?.({
+          bucket: bucketRaw,
+          limit,
+        })) ?? [];
+      sendJson(res, 200, { bucket: bucketRaw, items });
       return;
     }
 
@@ -480,6 +656,7 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
           ...(context !== undefined ? { context } : {}),
           ...(baseRefs !== undefined ? { baseRefs } : {}),
         });
+        await this.maybeAutoScore([record]);
         sendJson(res, 201, record);
         return;
       }
@@ -515,6 +692,36 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
       }
       const items = await this.options.store.listWorkerRuns(workItemId);
       sendJson(res, 200, { items });
+      return;
+    }
+
+    if (
+      tail.length === 4 &&
+      tail[1] === "runs" &&
+      (tail[3] === "transcript" || tail[3] === "diff")
+    ) {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const runId = decodeSegment(tail[2] ?? "");
+      const artifactKind = tail[3];
+      const item = await this.options.store.getWorkItem(workItemId);
+      if (item === undefined) {
+        sendJson(res, 404, { error: `Work item "${workItemId}" not found` });
+        return;
+      }
+      const content =
+        artifactKind === "transcript"
+          ? await this.options.store.getRunTranscript?.(workItemId, runId)
+          : await this.options.store.getRunDiff?.(workItemId, runId);
+      if (content === undefined) {
+        sendJson(res, 404, {
+          error: `Run ${artifactKind} for "${runId}" on work item "${workItemId}" not found`,
+        });
+        return;
+      }
+      sendText(res, 200, content);
       return;
     }
 
@@ -577,6 +784,45 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
       return;
     }
 
+    if (tail.length === 2 && tail[1] === "ask-foreman") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+      const item = await this.options.store.getWorkItem(workItemId);
+      if (item === undefined) {
+        sendJson(res, 404, { error: `Work item "${workItemId}" not found` });
+        return;
+      }
+      const body = parseJsonObject(await readRawBody(req, this.maxBodyBytes), false);
+      const question = readOptionalString(body, "question");
+      if (question === undefined || question.trim().length === 0) {
+        throw new BadRequestError('Field "question" is required');
+      }
+      if (this.options.engine.askForeman !== undefined) {
+        const response = await this.options.engine.askForeman({
+          factory: this.options.factory,
+          workItemId,
+          question,
+        });
+        sendJson(res, 200, response);
+        return;
+      }
+      const stagePart =
+        item.currentStage !== undefined ? ` at stage "${item.currentStage}"` : "";
+      const workerPart =
+        item.activeWorker !== undefined ? ` assigned to worker "${item.activeWorker}"` : "";
+      const summaryPart =
+        item.foremanSummary !== undefined ? ` Summary: ${item.foremanSummary}` : "";
+      sendJson(res, 200, {
+        answer: `Work item "${item.title}" (${item.id}) is currently "${item.status}"${stagePart}${workerPart}.${summaryPart}`,
+        status: item.status,
+        ...(item.currentStage !== undefined ? { currentStage: item.currentStage } : {}),
+        ...(item.activeWorker !== undefined ? { activeWorker: item.activeWorker } : {}),
+      });
+      return;
+    }
+
     if (tail.length === 4 && tail[1] === "gates" && tail[3] === "resume") {
       if (method !== "POST") {
         sendJson(res, 405, { error: "Method not allowed" });
@@ -608,6 +854,7 @@ export class DefaultFactoryApiServer implements FactoryApiServer {
         answer,
         ...(answeredBy !== undefined ? { answeredBy } : {}),
       });
+      await this.maybeAutoScore([updated]);
       sendJson(res, 200, updated);
       return;
     }
