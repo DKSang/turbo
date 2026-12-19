@@ -74,6 +74,54 @@ export interface CompiledHarnessConfig {
   readonly model: string;
   readonly reasoningLevel?: string;
   readonly auth?: HarnessAuthConfig;
+  readonly baseUrl?: string;
+  readonly command?: string;
+  readonly args?: readonly string[];
+}
+
+export interface CompiledGcpProvider {
+  readonly projectNumber: string;
+  readonly serviceAccountEmail?: string;
+  readonly workloadIdentityFederationPoolId: string;
+  readonly workloadIdentityFederationProviderId: string;
+}
+
+export interface CompiledAwsProvider {
+  readonly roleArn: string;
+}
+
+export interface CompiledCloudProviders {
+  readonly gcp?: CompiledGcpProvider;
+  readonly aws?: CompiledAwsProvider;
+}
+
+export interface CompiledIntegration {
+  readonly name: string;
+  readonly type: "slack" | "microsoft-teams" | "linear" | "jira" | (string & {});
+  readonly config?: Readonly<Record<string, unknown>>;
+}
+
+export interface CompiledOutputField {
+  readonly name: string;
+  readonly description: string;
+  readonly allowedValues?: readonly string[];
+  readonly required: boolean;
+}
+
+export interface StageRoleOverride {
+  readonly model?: string;
+  readonly reasoningLevel?: string;
+}
+
+export interface MergeGatePolicy {
+  readonly enabled: boolean;
+  readonly sensitiveGlobs: readonly string[];
+  readonly maxChangedLines?: number;
+  readonly requirePassingChecks: boolean;
+  readonly requireBaseBranchHealthy: boolean;
+  readonly autoRebase: boolean;
+  readonly verifyCommand?: string;
+  readonly mergeMethod?: "merge" | "squash" | "rebase";
 }
 
 export type WorkerRole =
@@ -106,6 +154,9 @@ export interface CompiledLeafStage {
   readonly worker: string;
   readonly inputs?: string;
   readonly outputs?: string;
+  readonly outputFields?: readonly CompiledOutputField[];
+  readonly roleOverride?: StageRoleOverride;
+  readonly mergeGate?: MergeGatePolicy;
   readonly prompt: string;
   readonly promptFile?: string;
   readonly gates: readonly CompiledGate[];
@@ -120,6 +171,9 @@ export interface CompiledScopeStage {
   readonly worker: string;
   readonly inputs?: string;
   readonly outputs?: string;
+  readonly outputFields?: readonly CompiledOutputField[];
+  readonly roleOverride?: StageRoleOverride;
+  readonly mergeGate?: MergeGatePolicy;
   readonly scope: CompiledBlueprintScope;
   readonly gates: readonly CompiledGate[];
   readonly to: readonly CompiledEdge[];
@@ -189,6 +243,8 @@ export type AutomationTriggerProvider =
   | "linear"
   | "jira"
   | "slack"
+  | "microsoft-teams"
+  | "asana"
   | "schedule"
   | "webhook"
   | "factory";
@@ -236,6 +292,11 @@ export type WebhookAuthMode = "token" | "url-token" | "signature";
 export type WebhookSignatureScheme =
   | "github"
   | "azure-devops"
+  | "gitlab"
+  | "slack"
+  | "linear"
+  | "jira"
+  | "asana"
   | "standard-webhooks"
   | "stripe"
   | "sentry"
@@ -351,6 +412,9 @@ export interface CompiledFactory {
   readonly mcpServers: Readonly<Record<string, McpServerConfig>>;
   readonly hooks: readonly CompiledHookSource[];
   readonly networkPolicy?: NetworkPolicy;
+  readonly cloudProviders?: CompiledCloudProviders;
+  readonly integrations?: readonly CompiledIntegration[];
+  readonly mergeGate?: MergeGatePolicy;
   readonly foremanWorker: string;
   readonly blueprint?: CompiledBlueprintScope;
   readonly workers: Readonly<Record<string, CompiledWorker>>;

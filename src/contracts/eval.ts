@@ -2,6 +2,7 @@ import type {
   CompiledBenchmarkSuite,
   CompiledFactory,
   CompiledScorer,
+  StartingRepoRef,
 } from "./compiled.js";
 import type {
   RunEvent,
@@ -46,6 +47,10 @@ export interface BenchmarkVariantMetrics {
   readonly passRate: number;
   readonly avgScore: number;
   readonly avgDurationMs: number;
+  readonly p50DurationMs?: number;
+  readonly p95DurationMs?: number;
+  readonly maxDurationMs?: number;
+  readonly durationBallooned?: boolean;
   readonly totalCostUsd: number;
 }
 
@@ -77,6 +82,38 @@ export interface BenchmarkRunner {
     readonly configNames?: readonly string[];
     readonly taskSlugs?: readonly string[];
   }): Promise<BenchmarkSuiteReport>;
+}
+
+export interface CuratedBenchmarkCandidate {
+  readonly workItemId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly successCriteria: string;
+  readonly tags: readonly string[];
+  readonly startingRepoRefs: readonly StartingRepoRef[];
+  readonly score?: number;
+  readonly durationMs: number;
+  readonly costUsd: number;
+}
+
+export interface CuratedBenchmarkResult {
+  readonly suiteSlug: string;
+  readonly suiteDir: string;
+  readonly sampledCount: number;
+  readonly selectedCount: number;
+  readonly candidates: readonly CuratedBenchmarkCandidate[];
+  readonly suiteFilePath: string;
+  readonly taskFilePaths: readonly string[];
+}
+
+export interface BenchmarkCurator {
+  curate(params: {
+    readonly factory: CompiledFactory;
+    readonly suiteSlug: string;
+    readonly sampleSize?: number;
+    readonly limit?: number;
+    readonly outputDir?: string;
+  }): Promise<CuratedBenchmarkResult>;
 }
 
 export interface SelfImprovementProposal {

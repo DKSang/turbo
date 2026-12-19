@@ -1,4 +1,6 @@
-export type ForgeType = "github" | "azure-devops";
+import type { MergeGatePolicy } from "./compiled.js";
+
+export type ForgeType = "github" | "azure-devops" | "gitlab";
 
 export interface ForgeRepoCoordinate {
   readonly forge: ForgeType;
@@ -56,6 +58,49 @@ export interface MergePullRequestParams {
   readonly commitTitle?: string;
 }
 
+export interface BranchHealthInfo {
+  readonly branch: string;
+  readonly headSha: string;
+  readonly status: "passing" | "failing" | "pending" | "unknown";
+  readonly failingChecks?: readonly string[];
+}
+
+export type MergeGateDecision =
+  | "auto_merge"
+  | "require_human_review"
+  | "block_checks_failing"
+  | "block_base_unhealthy"
+  | "block_conflict";
+
+export interface MergeGateEvaluationResult {
+  readonly decision: MergeGateDecision;
+  readonly approvedForAutoMerge: boolean;
+  readonly reasons: readonly string[];
+  readonly changedFiles: readonly string[];
+  readonly changedLines: number;
+  readonly sensitiveMatches: readonly string[];
+  readonly prChecksStatus: "pending" | "passing" | "failing" | "unknown";
+  readonly baseBranchStatus: "pending" | "passing" | "failing" | "unknown";
+  readonly rebased: boolean;
+  readonly verified: boolean;
+  readonly merged: boolean;
+  readonly mergeSha?: string;
+}
+
+export interface MergeGateEvaluateParams {
+  readonly policy: MergeGatePolicy;
+  readonly repo: ForgeRepoCoordinate;
+  readonly prNumber: number;
+  readonly checkoutDir?: string;
+  readonly executeMerge?: boolean;
+}
+
+export interface MergeGateEvaluator {
+  evaluateAndMaybeMerge(
+    params: MergeGateEvaluateParams,
+  ): Promise<MergeGateEvaluationResult>;
+}
+
 export interface ForgeAdapter {
   readonly forge: ForgeType;
   pushBranch(params: PushBranchParams): Promise<{
@@ -64,6 +109,10 @@ export interface ForgeAdapter {
   }>;
   openOrUpdatePullRequest(spec: PullRequestSpec): Promise<PullRequestInfo>;
   getPullRequest(repo: ForgeRepoCoordinate, prNumber: number): Promise<PullRequestInfo>;
+  getBranchHealth?(
+    repo: ForgeRepoCoordinate,
+    branch: string,
+  ): Promise<BranchHealthInfo>;
   postComment(params: PostCommentParams): Promise<{
     readonly commentId: string;
     readonly url?: string;

@@ -12,6 +12,60 @@ import {
   SCHEMA_REGISTRY,
   SCHEMA_VERSION,
   resolveSchemasDir,
+  type AutomationTriggerProvider,
+  type BenchmarkCurator,
+  type BlueprintEngine,
+  type BlueprintGraph,
+  type BlueprintGraphEdge,
+  type BlueprintGraphNode,
+  type BlueprintGraphScope,
+  type BranchHealthInfo,
+  type ChildSpawnDirective,
+  type CompiledAwsProvider,
+  type CompiledCloudProviders,
+  type CompiledFactory,
+  type CompiledGcpProvider,
+  type CompiledHarnessConfig,
+  type CompiledIntegration,
+  type CompiledLeafStage,
+  type CompiledOutputField,
+  type CompiledScopeStage,
+  type CreateIssueParams,
+  type CuratedBenchmarkCandidate,
+  type CuratedBenchmarkResult,
+  type FactoryMetricsSummary,
+  type ForgeAdapter,
+  type ForgeType,
+  type GateNotificationPayload,
+  type HarnessDriver,
+  type HarnessRegistry,
+  type HarnessTurnResult,
+  type IssueCommentParams,
+  type IssueRecord,
+  type IssueSearchParams,
+  type IssueTrackerAdapter,
+  type IssueTrackerProvider,
+  type IssueTrackerRegistry,
+  type MergeGateDecision,
+  type MergeGateEvaluateParams,
+  type MergeGateEvaluationResult,
+  type MergeGateEvaluator,
+  type MergeGatePolicy,
+  type MetricsTimeseriesPoint,
+  type NotificationChannel,
+  type NotificationDeliveryResult,
+  type NotificationDispatcher,
+  type RunArtifactKind,
+  type RunStore,
+  type RunnerLease,
+  type RunnerManager,
+  type SpawnStreamHandle,
+  type SpawnStreamRequest,
+  type StageRoleOverride,
+  type WebhookSignatureScheme,
+  type WorkItemRecord,
+  type WorkerMetricBreakdown,
+  type WorkerRunRecord,
 } from "../src/contracts/index.js";
 
 const Ajv2020 =
@@ -262,7 +316,200 @@ startingRepoRefs:
     expect(validate!(invalidTask)).toBe(false);
   });
 
-  it("enforces zero // inline comments across all .ts files under src/ and test/", () => {
+  it("exports all Wave A contract types from src/contracts/index.ts and src/index.ts", () => {
+    const repoRoot = resolve(resolveSchemasDir(), "..", "..");
+    const contractsIndex = join(repoRoot, "src", "contracts", "index.ts");
+    const rootIndex = join(repoRoot, "src", "index.ts");
+    const program = ts.createProgram([contractsIndex, rootIndex], {
+      target: ts.ScriptTarget.ES2023,
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      skipLibCheck: true,
+    });
+    const checker = program.getTypeChecker();
+
+    const expectedContractExports = [
+      "CompiledCloudProviders",
+      "CompiledGcpProvider",
+      "CompiledAwsProvider",
+      "CompiledIntegration",
+      "CompiledOutputField",
+      "StageRoleOverride",
+      "MergeGatePolicy",
+      "CompiledFactory",
+      "CompiledLeafStage",
+      "CompiledScopeStage",
+      "CompiledHarnessConfig",
+      "AutomationTriggerProvider",
+      "WebhookSignatureScheme",
+      "HarnessDriver",
+      "HarnessRegistry",
+      "SpawnStreamRequest",
+      "SpawnStreamHandle",
+      "RunnerLease",
+      "RunnerManager",
+      "ChildSpawnDirective",
+      "HarnessTurnResult",
+      "WorkItemRecord",
+      "WorkerRunRecord",
+      "RunArtifactKind",
+      "WorkerMetricBreakdown",
+      "MetricsTimeseriesPoint",
+      "FactoryMetricsSummary",
+      "RunStore",
+      "BlueprintEngine",
+      "ForgeType",
+      "BranchHealthInfo",
+      "ForgeAdapter",
+      "MergeGateDecision",
+      "MergeGateEvaluationResult",
+      "MergeGateEvaluateParams",
+      "MergeGateEvaluator",
+      "IssueTrackerProvider",
+      "IssueRecord",
+      "IssueSearchParams",
+      "CreateIssueParams",
+      "IssueCommentParams",
+      "IssueTrackerAdapter",
+      "IssueTrackerRegistry",
+      "NotificationChannel",
+      "GateNotificationPayload",
+      "NotificationDeliveryResult",
+      "NotificationDispatcher",
+      "BlueprintGraphNode",
+      "BlueprintGraphEdge",
+      "BlueprintGraphScope",
+      "BlueprintGraph",
+      "BenchmarkVariantMetrics",
+      "CuratedBenchmarkCandidate",
+      "CuratedBenchmarkResult",
+      "BenchmarkCurator",
+    ];
+
+    for (const entryPath of [contractsIndex, rootIndex]) {
+      const sourceFile = program.getSourceFile(entryPath);
+      expect(sourceFile).toBeDefined();
+      const moduleSymbol = checker.getSymbolAtLocation(sourceFile!);
+      expect(moduleSymbol).toBeDefined();
+      const exportNames = new Set(
+        checker.getExportsOfModule(moduleSymbol!).map((sym) => sym.getName()),
+      );
+      for (const expectedName of expectedContractExports) {
+        expect(exportNames.has(expectedName)).toBe(true);
+      }
+    }
+
+    const sampleProviders: readonly AutomationTriggerProvider[] = [
+      "microsoft-teams",
+      "asana",
+    ];
+    const sampleSchemes: readonly WebhookSignatureScheme[] = [
+      "gitlab",
+      "slack",
+      "linear",
+      "jira",
+      "asana",
+    ];
+    const sampleDrivers: readonly HarnessDriver[] = [
+      "agy",
+      "claude-code",
+      "codex",
+      "custom",
+    ];
+    const sampleForges: readonly ForgeType[] = ["github", "azure-devops", "gitlab"];
+    const sampleArtifactKinds: readonly RunArtifactKind[] = ["TRANSCRIPT", "DIFF"];
+    const sampleIssues: readonly IssueTrackerProvider[] = [
+      "github",
+      "gitlab",
+      "azure-devops",
+      "linear",
+      "jira",
+    ];
+    const sampleChannels: readonly NotificationChannel[] = [
+      "slack",
+      "microsoft-teams",
+      "forge-comment",
+    ];
+    const sampleDecisions: readonly MergeGateDecision[] = [
+      "auto_merge",
+      "require_human_review",
+      "block_checks_failing",
+      "block_base_unhealthy",
+      "block_conflict",
+    ];
+
+    const samplePolicy: MergeGatePolicy = {
+      enabled: true,
+      sensitiveGlobs: ["src/contracts/**"],
+      maxChangedLines: 500,
+      requirePassingChecks: true,
+      requireBaseBranchHealthy: true,
+      autoRebase: true,
+      verifyCommand: "npm test",
+      mergeMethod: "squash",
+    };
+    const sampleGraph: BlueprintGraph = {
+      factoryName: "turbo",
+      foremanWorker: "foreman",
+      rootScopeId: "root",
+      scopes: [
+        {
+          id: "root",
+          name: "root",
+          worker: "foreman",
+          nodeIds: ["n1"],
+          edgeIds: ["e1"],
+          childScopeIds: [],
+        },
+      ],
+      nodes: [
+        {
+          id: "n1",
+          kind: "leaf",
+          scopeId: "root",
+          name: "implement",
+          worker: "task-worker",
+          gates: [],
+          outputFields: [
+            {
+              name: "status",
+              description: "Implementation status",
+              allowedValues: ["ready", "blocked"],
+              required: true,
+            },
+          ],
+          roleOverride: {
+            model: "claude-opus-4-6",
+            reasoningLevel: "high",
+          },
+        },
+      ],
+      edges: [
+        {
+          id: "e1",
+          scopeId: "root",
+          from: "start",
+          to: "n1",
+          unconditional: true,
+        },
+      ],
+    };
+
+    expect(sampleProviders).toHaveLength(2);
+    expect(sampleSchemes).toHaveLength(5);
+    expect(sampleDrivers).toHaveLength(4);
+    expect(sampleForges).toHaveLength(3);
+    expect(sampleArtifactKinds).toHaveLength(2);
+    expect(sampleIssues).toHaveLength(5);
+    expect(sampleChannels).toHaveLength(3);
+    expect(sampleDecisions).toHaveLength(5);
+    expect(samplePolicy.mergeMethod).toBe("squash");
+    expect(sampleGraph.nodes).toHaveLength(1);
+  });
+
+  it("enforces zero // inline and narrative /* */ comments across all .ts files under src/ and test/", () => {
     const repoRoot = resolve(resolveSchemasDir(), "..", "..");
     const tsFiles = [
       ...collectTsFiles(join(repoRoot, "src")),
@@ -283,6 +530,11 @@ startingRepoRefs:
       while (token !== ts.SyntaxKind.EndOfFileToken) {
         if (token === ts.SyntaxKind.SingleLineCommentTrivia) {
           violations.push(`${filePath}: ${scanner.getTokenText()}`);
+        } else if (token === ts.SyntaxKind.MultiLineCommentTrivia) {
+          const text = scanner.getTokenText();
+          if (!text.startsWith("/**") && !/@ts-|eslint-/.test(text)) {
+            violations.push(`${filePath}: ${text}`);
+          }
         }
         token = scanner.scan();
       }

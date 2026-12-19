@@ -105,12 +105,33 @@ export interface ExecResult {
   readonly timedOut: boolean;
 }
 
+export interface SpawnStreamRequest {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly stdinPayload?: string;
+}
+
+export interface SpawnStreamHandle {
+  readonly pid?: number;
+  readonly stdin?: NodeJS.WritableStream | null;
+  readonly stdout: NodeJS.ReadableStream;
+  readonly stderr: NodeJS.ReadableStream;
+  kill(): void;
+  wait(): Promise<{
+    readonly exitCode: number;
+    readonly signal?: string | null;
+  }>;
+}
+
 export interface RunnerLease {
   readonly leaseId: string;
   readonly runner: CompiledRunner;
   readonly workDir: string;
   readonly repos: readonly ResolvedRepoCheckout[];
   exec(command: string, options?: ExecOptions): Promise<ExecResult>;
+  spawnStream?(req: SpawnStreamRequest): Promise<SpawnStreamHandle>;
   dispose(): Promise<void>;
 }
 
@@ -124,10 +145,20 @@ export interface RunnerManager {
     readonly branchName?: string;
     readonly baseRefs?: Readonly<Record<string, string>>;
   }): Promise<RunnerLease>;
+  prewarm?(params: {
+    readonly factory: CompiledFactory;
+    readonly runner: CompiledRunner;
+    readonly count?: number;
+  }): Promise<number>;
   cleanupStale(maxAgeMs?: number): Promise<number>;
 }
 
-export type HarnessDriver = "agy" | "claude-code";
+export type HarnessDriver =
+  | "agy"
+  | "claude-code"
+  | "codex"
+  | "custom"
+  | (string & {});
 
 export interface StageTransitionCall {
   readonly toStage: string;
@@ -166,12 +197,21 @@ export interface HarnessTurnInput {
   readonly resumeSession?: boolean;
 }
 
+export interface ChildSpawnDirective {
+  readonly title: string;
+  readonly prompt: string;
+  readonly entryStage?: string;
+  readonly entryWorker?: string;
+  readonly context?: Readonly<Record<string, unknown>>;
+}
+
 export interface HarnessTurnResult {
   readonly sessionId: string;
   readonly success: boolean;
   readonly outputText: string;
   readonly transition?: StageTransitionCall;
   readonly gateOpen?: GateOpenCall;
+  readonly spawns?: readonly ChildSpawnDirective[];
   readonly usage?: TokenUsage;
   readonly durationMs: number;
   readonly error?: string;
@@ -186,6 +226,8 @@ export interface HarnessAdapter {
 
 export interface HarnessRegistry {
   get(driver: HarnessDriver): HarnessAdapter;
+  register?(adapter: HarnessAdapter): void;
+  has?(driver: string): boolean;
 }
 
 export type WorkItemStatus =
@@ -196,7 +238,13 @@ export type WorkItemStatus =
   | "failed"
   | "cancelled";
 
-export type RunArtifactKind = "PLAN" | "PULL_REQUEST" | "SCREENSHOT" | "FILE";
+export type RunArtifactKind =
+  | "PLAN"
+  | "PULL_REQUEST"
+  | "SCREENSHOT"
+  | "FILE"
+  | "TRANSCRIPT"
+  | "DIFF";
 
 export interface RunArtifact {
   readonly id: string;
@@ -236,6 +284,8 @@ export interface WorkerRunRecord {
   readonly startedAt: string;
   readonly finishedAt?: string;
   readonly usage?: TokenUsage;
+  readonly transcriptPath?: string;
+  readonly diffPath?: string;
   readonly error?: string;
 }
 
@@ -247,6 +297,9 @@ export interface WorkItemRecord {
   readonly status: WorkItemStatus;
   readonly entryType: "foreman" | "worker" | "stage" | "automation";
   readonly entryTarget: string;
+  readonly parentWorkItemId?: string;
+  readonly childWorkItemIds?: readonly string[];
+  readonly foremanSummary?: string;
   readonly currentStage?: string;
   readonly activeWorker?: string;
   readonly activeSessionId?: string;
@@ -270,6 +323,22 @@ export interface RunEvent {
   readonly payload: Readonly<Record<string, unknown>>;
 }
 
+export interface WorkerMetricBreakdown {
+  readonly runs: number;
+  readonly costUsd: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+}
+
+export interface MetricsTimeseriesPoint {
+  readonly bucketStart: string;
+  readonly workItems: number;
+  readonly completedWorkItems: number;
+  readonly mergedPrs: number;
+  readonly costUsd: number;
+  readonly costPerMergedPrUsd: number | null;
+}
+
 export interface FactoryMetricsSummary {
   readonly totalWorkItems: number;
   readonly byStatus: Readonly<Record<WorkItemStatus, number>>;
@@ -280,8 +349,12 @@ export interface FactoryMetricsSummary {
   readonly totalOutputTokens: number;
   readonly hookDenials: number;
   readonly openGates: number;
+  readonly totalPullRequestsOpened?: number;
   readonly mergedPullRequests: number;
+  readonly mergeRate?: number | null;
+  readonly scorerPassRate?: number | null;
   readonly costPerMergedPrUsd: number | null;
+  readonly byWorker?: Readonly<Record<string, WorkerMetricBreakdown>>;
 }
 
 export interface RunStore {
@@ -312,7 +385,30 @@ export interface RunStore {
     readonly scorerSlug?: string;
     readonly passed?: boolean;
   }): Promise<readonly ScoreRecord[]>;
+  saveRunTranscript?(
+    workItemId: string,
+    runId: string,
+    content: string,
+  ): Promise<string>;
+  getRunTranscript?(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined>;
+  saveRunDiff?(
+    workItemId: string,
+    runId: string,
+    diff: string,
+  ): Promise<string>;
+  getRunDiff?(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined>;
   getMetricsSummary(): Promise<FactoryMetricsSummary>;
+  getMetricsTimeseries?(options?: {
+    readonly bucket?: "day" | "week";
+    readonly limit?: number;
+  }): Promise<readonly MetricsTimeseriesPoint[]>;
+  recoverInterruptedRuns?(reason?: string): Promise<readonly WorkItemRecord[]>;
 }
 
 export interface BlueprintEngine {
@@ -323,6 +419,7 @@ export interface BlueprintEngine {
     readonly entryStage?: string;
     readonly entryWorker?: string;
     readonly automationName?: string;
+    readonly parentWorkItemId?: string;
     readonly context?: Readonly<Record<string, unknown>>;
     readonly baseRefs?: Readonly<Record<string, string>>;
   }): Promise<WorkItemRecord>;
@@ -339,6 +436,16 @@ export interface BlueprintEngine {
     readonly prompt: string;
     readonly author?: string;
   }): Promise<WorkItemRecord>;
+  askForeman?(params: {
+    readonly factory: CompiledFactory;
+    readonly workItemId: string;
+    readonly question: string;
+  }): Promise<{
+    readonly answer: string;
+    readonly status: WorkItemStatus;
+    readonly currentStage?: string;
+    readonly activeWorker?: string;
+  }>;
   cancelWorkItem(workItemId: string, reason?: string): Promise<WorkItemRecord>;
 }
 
