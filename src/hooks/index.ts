@@ -10,6 +10,11 @@ export {
   DEFAULT_PRE_TOOL_TIMEOUT_MS,
 } from "./executor.js";
 export {
+  evaluateComputerUseGuard,
+  isComputerUseShellCommand,
+  isComputerUseToolName,
+} from "./computer-use.js";
+export {
   evaluateScopedMcpAllowlist,
   evaluateScopedMcpGuard,
   extractMcpServerName,

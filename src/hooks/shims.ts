@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
   CompiledFactory,
   CompiledHookSource,
@@ -56,6 +56,7 @@ export interface HookShimOptionsBase {
   readonly defaultTimeoutMs?: number;
   readonly maxOutputBytes?: number;
   readonly maxConcurrency?: number;
+  readonly computerUseAllowed?: boolean;
 }
 
 export interface ClaudeHookSettingsOptions extends HookShimOptionsBase {
@@ -666,6 +667,31 @@ async function main() {
     return;
   }
 
+  if (
+    config.computerUseAllowed === false &&
+    (eventType === "PreToolUse" || eventType === "BeforeShellExecution")
+  ) {
+    const normalizedTool = typeof toolName === "string" ? toolName.trim().toLowerCase() : "";
+    const isBlockedGuiTool =
+      normalizedTool === "computer" ||
+      normalizedTool === "computer_use" ||
+      normalizedTool === "computer-use" ||
+      normalizedTool === "xdotool" ||
+      normalizedTool === "screencapture" ||
+      /^mcp__[^_]+(?:_[^_]+)*__computer/i.test(normalizedTool) ||
+      /^mcp[:/].*[/ :]computer/i.test(normalizedTool);
+    const isBlockedGuiCmd =
+      typeof commandText === "string" && /\\b(xdotool|screencapture)\\b/i.test(commandText);
+    if (isBlockedGuiTool || isBlockedGuiCmd) {
+      emitVerdict(
+        mode,
+        "deny",
+        "Tool denied: runner has capabilities.computerUse disabled",
+      );
+      return;
+    }
+  }
+
   const isShellTool =
     commandText !== undefined ||
     (typeof toolName === "string" && SHELL_TOOL_NAMES.has(toolName.trim().toLowerCase()));
@@ -815,6 +841,7 @@ interface ResolvedShimInputs {
   readonly workItemId: string;
   readonly workspaceDir: string;
   readonly mcpServerNames: readonly string[];
+  readonly computerUseAllowed: boolean;
   readonly getCommands: () => readonly LoadedHookCommand[];
   readonly preToolTimeoutMs: number;
   readonly postToolTimeoutMs: number;
@@ -839,6 +866,14 @@ function resolveShimInputs(options: HookShimOptionsBase): ResolvedShimInputs {
     defaultSession?.mcpServers ??
     {};
   const mcpServerNames = Object.keys(mcpServersMap);
+  const runner =
+    options.worker?.runner !== undefined
+      ? options.factory?.runners[options.worker.runner]
+      : undefined;
+  const computerUseAllowed =
+    options.computerUseAllowed ??
+    defaultSession?.isComputerUseAllowed() ??
+    (runner?.capabilities.computerUse !== false);
 
   const engineConfig = defaultSession?.getEngineConfig();
   const defaultTimeoutMs =
@@ -864,6 +899,7 @@ function resolveShimInputs(options: HookShimOptionsBase): ResolvedShimInputs {
       workItemId,
       workspaceDir,
       mcpServerNames,
+      computerUseAllowed,
       getCommands: () => defaultSession.getLoadedCommands(),
       preToolTimeoutMs,
       postToolTimeoutMs,
@@ -934,6 +970,7 @@ function resolveShimInputs(options: HookShimOptionsBase): ResolvedShimInputs {
     workItemId,
     workspaceDir,
     mcpServerNames,
+    computerUseAllowed,
     getCommands: () => staticCommands,
     preToolTimeoutMs,
     postToolTimeoutMs,
@@ -953,6 +990,7 @@ function buildShimConfigPayload(
     workItemId: resolved.workItemId,
     workspaceDir: resolved.workspaceDir,
     mcpServerNames: resolved.mcpServerNames,
+    computerUseAllowed: resolved.computerUseAllowed,
     commandsByEvent: groupCommandsByEvent(resolved.getCommands()),
     preToolTimeoutMs: resolved.preToolTimeoutMs,
     postToolTimeoutMs: resolved.postToolTimeoutMs,
@@ -1032,6 +1070,26 @@ export async function writeClaudeHookSettings(
 
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
 
+  const relSettingsPath = relative(resolved.workspaceDir, settingsPath);
+  const insideWorkspace =
+    relSettingsPath.length > 0 &&
+    !relSettingsPath.startsWith("..") &&
+    !isAbsolute(relSettingsPath);
+  const excludeEntry = insideWorkspace
+    ? relSettingsPath.split(/[\\/]/)[0]
+    : undefined;
+  const excludePath =
+    excludeEntry !== undefined && excludeEntry.length > 0
+      ? resolveGitExcludePath(resolved.workspaceDir)
+      : undefined;
+  let excludeState: { readonly added: boolean; readonly createdFile: boolean } = {
+    added: false,
+    createdFile: false,
+  };
+  if (excludePath && excludeEntry) {
+    excludeState = ensureGitExcludeEntry(excludePath, excludeEntry);
+  }
+
   let disposed = false;
   return {
     settingsPath,
@@ -1045,11 +1103,31 @@ export async function writeClaudeHookSettings(
       disposed = true;
       if (ownedTempDir) {
         rmSync(dir, { recursive: true, force: true });
-        return;
+      } else {
+        rmSync(settingsPath, { force: true });
+        rmSync(shimConfigPath, { force: true });
+        rmSync(shimScriptPath, { force: true });
+        if (
+          insideWorkspace &&
+          resolve(dir) !== resolved.workspaceDir &&
+          existsSync(dir) &&
+          readdirSync(dir).length === 0
+        ) {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
-      rmSync(settingsPath, { force: true });
-      rmSync(shimConfigPath, { force: true });
-      rmSync(shimScriptPath, { force: true });
+      if (
+        excludePath &&
+        excludeEntry &&
+        excludeState.added &&
+        (ownedTempDir || !existsSync(dir) || readdirSync(dir).length === 0)
+      ) {
+        removeGitExcludeEntry(
+          excludePath,
+          excludeEntry,
+          excludeState.createdFile,
+        );
+      }
     },
   };
 }

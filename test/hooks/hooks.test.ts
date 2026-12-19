@@ -933,6 +933,10 @@ setTimeout(() => {
     const restored = JSON.parse(readFileSync(agyHandle.hooksPath, "utf8")) as Record<string, unknown>;
     expect(Object.hasOwn(restored, "user-custom")).toBe(true);
     expect(Object.hasOwn(restored, "open-factory-hooks")).toBe(false);
+    expect(readFileSync(excludeFile, "utf8")).not.toContain(".agents/hooks.json");
+
+    await session.dispose();
+    expect(existsSync(join(workspace, ".factory-hooks"))).toBe(false);
     expect(existsSync(excludeFile)).toBe(false);
   });
 
@@ -1116,5 +1120,200 @@ if (typeof payload.command === "string" && payload.command.includes("--force")) 
     const excludeAfter = readFileSync(join(workspace, ".git", "info", "exclude"), "utf8");
     expect(excludeAfter).not.toContain(".agents/hooks.json");
     expect(excludeAfter).toContain("*.log");
+  });
+
+  it("auto-stages .factory-hooks and AGY hooks in prepare() with git exclude cleanup on dispose(), skipping non-existent workspaceDir", async () => {
+    const root = makeTempDir("hooks-autostage-");
+    const workspace = join(root, "ws");
+    mkdirSync(join(workspace, ".git", "info"), { recursive: true });
+    writeFileSync(join(workspace, ".git", "info", "exclude"), "*.tmp\n", "utf8");
+
+    const { factory, worker } = createTestFactory({ rootDir: root });
+    const agyWorker: CompiledWorker = {
+      ...worker,
+      harness: { type: "agy", model: "gemini-2.5-pro" },
+    };
+    const agyFactory: CompiledFactory = {
+      ...factory,
+      workers: { implementer: agyWorker },
+    };
+
+    const engine = createHookEngine();
+    const session = await engine.prepare({
+      factory: agyFactory,
+      worker: agyWorker,
+      workItemId: "wi-auto",
+      sessionId: "sess-auto-1",
+      workspaceDir: workspace,
+    });
+
+    const stagedSettingsPath = join(
+      workspace,
+      ".factory-hooks",
+      "claude-settings-sess-auto-1.json",
+    );
+    const stagedAgyPath = join(workspace, ".agents", "hooks.json");
+    expect(existsSync(stagedSettingsPath)).toBe(true);
+    expect(existsSync(stagedAgyPath)).toBe(true);
+
+    const excludeDuring = readFileSync(join(workspace, ".git", "info", "exclude"), "utf8");
+    expect(excludeDuring).toContain(".factory-hooks");
+    expect(excludeDuring).toContain(".agents/hooks.json");
+    expect(excludeDuring).toContain("*.tmp");
+
+    await session.dispose();
+
+    expect(existsSync(stagedSettingsPath)).toBe(false);
+    expect(existsSync(join(workspace, ".factory-hooks"))).toBe(false);
+    expect(existsSync(stagedAgyPath)).toBe(false);
+    expect(existsSync(join(workspace, ".agents"))).toBe(false);
+    const excludeAfter = readFileSync(join(workspace, ".git", "info", "exclude"), "utf8");
+    expect(excludeAfter).not.toContain(".factory-hooks");
+    expect(excludeAfter).not.toContain(".agents/hooks.json");
+    expect(excludeAfter).toContain("*.tmp");
+
+    const missingWorkspace = join(root, "does-not-exist-yet");
+    const nonExistentSession = await engine.prepare({
+      factory: agyFactory,
+      worker: agyWorker,
+      workItemId: "wi-missing-ws",
+      sessionId: "sess-missing-ws",
+      workspaceDir: missingWorkspace,
+    });
+    expect(existsSync(missingWorkspace)).toBe(false);
+    await nonExistentSession.dispose();
+  });
+
+  it("denies GUI and computer-use tool calls fail-closed when runner capabilities.computerUse is false", async () => {
+    const root = makeTempDir("hooks-computer-use-");
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace, { recursive: true });
+
+    const { factory, worker } = createTestFactory({
+      rootDir: root,
+      mcpServers: {
+        desktop: { transport: "stdio", command: "desktop-mcp" },
+      },
+    });
+    const workerWithRunner: CompiledWorker = {
+      ...worker,
+      runner: "headless-linux",
+    };
+    const factoryWithRunner: CompiledFactory = {
+      ...factory,
+      runners: {
+        "headless-linux": {
+          name: "headless-linux",
+          kind: "docker",
+          os: "linux",
+          capabilities: { computerUse: false },
+          setupCommands: [],
+        },
+        "gui-linux": {
+          name: "gui-linux",
+          kind: "docker",
+          os: "linux",
+          capabilities: { computerUse: true },
+          setupCommands: [],
+        },
+      },
+      workers: { implementer: workerWithRunner },
+    };
+
+    const engine = createHookEngine();
+    const blockedSession = await engine.prepare({
+      factory: factoryWithRunner,
+      worker: workerWithRunner,
+      workItemId: "wi-cu-deny",
+      sessionId: "sess-cu-deny",
+      workspaceDir: workspace,
+    });
+
+    try {
+      for (const toolName of [
+        "computer",
+        "computer_use",
+        "mcp__desktop__computer_click",
+        "xdotool",
+        "screencapture",
+      ]) {
+        const verdict = await blockedSession.evaluate({
+          event: "PreToolUse",
+          toolName,
+          cwd: workspace,
+          sessionId: "sess-cu-deny",
+          workItemId: "wi-cu-deny",
+        });
+        expect(verdict.decision).toBe("deny");
+        expect(verdict.reason).toContain("computerUse");
+      }
+
+      const shellVerdict = await blockedSession.evaluate({
+        event: "BeforeShellExecution",
+        command: "xdotool mousemove 100 200",
+        cwd: workspace,
+        sessionId: "sess-cu-deny",
+        workItemId: "wi-cu-deny",
+      });
+      expect(shellVerdict.decision).toBe("deny");
+      expect(shellVerdict.reason).toContain("computerUse");
+
+      const normalVerdict = await blockedSession.evaluate({
+        event: "PreToolUse",
+        toolName: "Bash",
+        command: "npm test",
+        cwd: workspace,
+        sessionId: "sess-cu-deny",
+        workItemId: "wi-cu-deny",
+      });
+      expect(normalVerdict.decision).toBe("allow");
+
+      const stagedSettings = JSON.parse(
+        readFileSync(
+          join(workspace, ".factory-hooks", "claude-settings-sess-cu-deny.json"),
+          "utf8",
+        ),
+      ) as {
+        hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+      };
+      const shimCmd = stagedSettings.hooks.PreToolUse[0]!.hooks[0]!.command;
+      const shimDeny = await runShellCommand(
+        shimCmd,
+        JSON.stringify({
+          hook_event_name: "PreToolUse",
+          tool_name: "mcp__desktop__computer_screenshot",
+          cwd: workspace,
+        }),
+        workspace,
+      );
+      expect(shimDeny.exitCode).toBe(2);
+      expect(shimDeny.stderr).toContain("computerUse");
+    } finally {
+      await blockedSession.dispose();
+    }
+
+    const guiWorker: CompiledWorker = {
+      ...worker,
+      runner: "gui-linux",
+    };
+    const guiSession = await engine.prepare({
+      factory: { ...factoryWithRunner, workers: { implementer: guiWorker } },
+      worker: guiWorker,
+      workItemId: "wi-cu-allow",
+      sessionId: "sess-cu-allow",
+      workspaceDir: workspace,
+    });
+    try {
+      const allowedVerdict = await guiSession.evaluate({
+        event: "PreToolUse",
+        toolName: "computer_use",
+        cwd: workspace,
+        sessionId: "sess-cu-allow",
+        workItemId: "wi-cu-allow",
+      });
+      expect(allowedVerdict.decision).toBe("allow");
+    } finally {
+      await guiSession.dispose();
+    }
   });
 });
