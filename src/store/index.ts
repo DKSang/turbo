@@ -12,12 +12,14 @@ import { dirname, join, resolve } from "node:path";
 import type {
   FactoryMetricsSummary,
   GateCheckpoint,
+  MetricsTimeseriesPoint,
   RunArtifact,
   RunEvent,
   RunStore,
   ScoreRecord,
   WorkItemRecord,
   WorkItemStatus,
+  WorkerMetricBreakdown,
   WorkerRunRecord,
 } from "../contracts/index.js";
 
@@ -52,13 +54,16 @@ function assertSafeSegment(value: string, label: string): void {
   }
 }
 
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+async function writeTextAtomic(
+  filePath: string,
+  content: string,
+  tmpExt: string,
+): Promise<void> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
-  const tmpPath = join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  const tmpPath = join(dir, `.tmp-${process.pid}-${randomUUID()}${tmpExt}`);
   try {
-    await writeFile(tmpPath, serialized, "utf8");
+    await writeFile(tmpPath, content, "utf8");
     await rename(tmpPath, filePath);
   } catch (error) {
     try {
@@ -67,6 +72,70 @@ async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
     }
     throw error;
   }
+}
+
+async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  await writeTextAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`, ".json");
+}
+
+async function readTextFile(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (error) {
+    if (isEnoent(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function countMergedPrsForWorkItem(
+  item: WorkItemRecord,
+  gates: readonly GateCheckpoint[],
+): number {
+  if (item.status !== "completed") {
+    return 0;
+  }
+  const explicitMerged = item.artifacts.filter(
+    (artifact) =>
+      artifact.kind === "PULL_REQUEST" &&
+      (artifact.metadata?.["state"] === "merged" ||
+        artifact.metadata?.["merged"] === true),
+  ).length;
+  if (explicitMerged > 0) {
+    return explicitMerged;
+  }
+  const hasMergedHandoffGate = gates.some(
+    (gate) =>
+      gate.status === "answered" &&
+      gate.gateName === "handoff" &&
+      gate.answer?.trim().toLowerCase() === "merged",
+  );
+  return hasMergedHandoffGate ? 1 : 0;
+}
+
+function toUtcBucketStart(
+  isoTimestamp: string,
+  bucket: "day" | "week",
+): string | undefined {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) {
+    return undefined;
+  }
+  const date = new Date(ms);
+  if (bucket === "day") {
+    return date.toISOString().slice(0, 10);
+  }
+  const dayOfWeek = date.getUTCDay();
+  const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  const monday = new Date(
+    Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() + diffToMonday,
+    ),
+  );
+  return monday.toISOString().slice(0, 10);
 }
 
 async function readJsonFile<T>(filePath: string): Promise<T | undefined> {
@@ -160,6 +229,16 @@ export class FileRunStore implements RunStore {
   private runFile(workItemId: string, runId: string): string {
     assertSafeSegment(runId, "runId");
     return join(this.runsDir(workItemId), `${runId}.json`);
+  }
+
+  private transcriptFile(workItemId: string, runId: string): string {
+    assertSafeSegment(runId, "runId");
+    return join(this.runsDir(workItemId), `${runId}.transcript.jsonl`);
+  }
+
+  private diffFile(workItemId: string, runId: string): string {
+    assertSafeSegment(runId, "runId");
+    return join(this.runsDir(workItemId), `${runId}.diff`);
   }
 
   private gatesDir(workItemId: string): string {
@@ -508,6 +587,78 @@ export class FileRunStore implements RunStore {
     return filtered;
   }
 
+  private async attachRunTracePath(
+    workItemId: string,
+    runId: string,
+    patch: Partial<Pick<WorkerRunRecord, "transcriptPath" | "diffPath">>,
+  ): Promise<void> {
+    await this.withLock(`run:${runId}`, async () => {
+      const filePath = this.runFile(workItemId, runId);
+      const existing = await readJsonFile<WorkerRunRecord>(filePath);
+      if (existing === undefined) {
+        return;
+      }
+      this.runToWorkItem.set(runId, workItemId);
+      const updated: WorkerRunRecord = {
+        ...existing,
+        ...patch,
+      };
+      await writeJsonAtomic(filePath, updated);
+    });
+  }
+
+  async saveRunTranscript(
+    workItemId: string,
+    runId: string,
+    content: string,
+  ): Promise<string> {
+    assertSafeSegment(workItemId, "workItemId");
+    assertSafeSegment(runId, "runId");
+    const filePath = this.transcriptFile(workItemId, runId);
+    await this.withLock(`trace:${workItemId}:${runId}:transcript`, async () => {
+      await writeTextAtomic(filePath, content, ".tmp");
+    });
+    await this.attachRunTracePath(workItemId, runId, {
+      transcriptPath: filePath,
+    });
+    return filePath;
+  }
+
+  async getRunTranscript(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined> {
+    assertSafeSegment(workItemId, "workItemId");
+    assertSafeSegment(runId, "runId");
+    return readTextFile(this.transcriptFile(workItemId, runId));
+  }
+
+  async saveRunDiff(
+    workItemId: string,
+    runId: string,
+    diff: string,
+  ): Promise<string> {
+    assertSafeSegment(workItemId, "workItemId");
+    assertSafeSegment(runId, "runId");
+    const filePath = this.diffFile(workItemId, runId);
+    await this.withLock(`trace:${workItemId}:${runId}:diff`, async () => {
+      await writeTextAtomic(filePath, diff, ".tmp");
+    });
+    await this.attachRunTracePath(workItemId, runId, {
+      diffPath: filePath,
+    });
+    return filePath;
+  }
+
+  async getRunDiff(
+    workItemId: string,
+    runId: string,
+  ): Promise<string | undefined> {
+    assertSafeSegment(workItemId, "workItemId");
+    assertSafeSegment(runId, "runId");
+    return readTextFile(this.diffFile(workItemId, runId));
+  }
+
   async getMetricsSummary(): Promise<FactoryMetricsSummary> {
     const byStatus: Record<WorkItemStatus, number> = {
       queued: 0,
@@ -517,6 +668,15 @@ export class FileRunStore implements RunStore {
       failed: 0,
       cancelled: 0,
     };
+    const byWorkerMutable: Record<
+      string,
+      {
+        runs: number;
+        costUsd: number;
+        inputTokens: number;
+        outputTokens: number;
+      }
+    > = {};
 
     const workItemIds = await this.listWorkItemIds();
     let totalWorkItems = 0;
@@ -527,6 +687,7 @@ export class FileRunStore implements RunStore {
     let totalOutputTokens = 0;
     let hookDenials = 0;
     let openGates = 0;
+    let totalPullRequestsOpened = 0;
     let mergedPullRequests = 0;
 
     for (const id of workItemIds) {
@@ -536,11 +697,28 @@ export class FileRunStore implements RunStore {
         if (WORK_ITEM_STATUSES.includes(item.status)) {
           byStatus[item.status] += 1;
         }
+        for (const artifact of item.artifacts) {
+          if (artifact.kind === "PULL_REQUEST") {
+            totalPullRequestsOpened += 1;
+          }
+        }
       }
 
       const runs = await this.listWorkerRuns(id);
       for (const run of runs) {
         totalRuns += 1;
+        let workerStats = byWorkerMutable[run.workerName];
+        if (workerStats === undefined) {
+          workerStats = {
+            runs: 0,
+            costUsd: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+          };
+          byWorkerMutable[run.workerName] = workerStats;
+        }
+        workerStats.runs += 1;
+
         if (run.finishedAt !== undefined) {
           const startedMs = Date.parse(run.startedAt);
           const finishedMs = Date.parse(run.finishedAt);
@@ -549,9 +727,13 @@ export class FileRunStore implements RunStore {
           }
         }
         if (run.usage !== undefined) {
+          const cost = run.usage.totalCostUsd ?? 0;
           totalInputTokens += run.usage.inputTokens;
           totalOutputTokens += run.usage.outputTokens;
-          totalCostUsd += run.usage.totalCostUsd ?? 0;
+          totalCostUsd += cost;
+          workerStats.inputTokens += run.usage.inputTokens;
+          workerStats.outputTokens += run.usage.outputTokens;
+          workerStats.costUsd += cost;
         }
       }
 
@@ -562,22 +744,8 @@ export class FileRunStore implements RunStore {
         }
       }
 
-      if (item !== undefined && item.status === "completed") {
-        const hasMergedPrArtifact = item.artifacts.some(
-          (artifact) =>
-            artifact.kind === "PULL_REQUEST" &&
-            (artifact.metadata?.["state"] === "merged" ||
-              artifact.metadata?.["merged"] === true),
-        );
-        const hasMergedHandoffGate = gates.some(
-          (gate) =>
-            gate.status === "answered" &&
-            gate.gateName === "handoff" &&
-            gate.answer?.trim().toLowerCase() === "merged",
-        );
-        if (hasMergedPrArtifact || hasMergedHandoffGate) {
-          mergedPullRequests += 1;
-        }
+      if (item !== undefined) {
+        mergedPullRequests += countMergedPrsForWorkItem(item, gates);
       }
 
       const events = await this.listEvents(id);
@@ -588,8 +756,21 @@ export class FileRunStore implements RunStore {
       }
     }
 
+    const scores = await this.listScores();
+    const passedScores = scores.filter((score) => score.passed).length;
+    const scorerPassRate =
+      scores.length > 0 ? passedScores / scores.length : null;
+    const mergeRate =
+      totalPullRequestsOpened > 0
+        ? mergedPullRequests / totalPullRequestsOpened
+        : null;
     const costPerMergedPrUsd =
       mergedPullRequests > 0 ? totalCostUsd / mergedPullRequests : null;
+
+    const byWorker: Record<string, WorkerMetricBreakdown> = {};
+    for (const [workerName, stats] of Object.entries(byWorkerMutable)) {
+      byWorker[workerName] = stats;
+    }
 
     return {
       totalWorkItems,
@@ -601,9 +782,154 @@ export class FileRunStore implements RunStore {
       totalOutputTokens,
       hookDenials,
       openGates,
+      totalPullRequestsOpened,
       mergedPullRequests,
+      mergeRate,
+      scorerPassRate,
       costPerMergedPrUsd,
+      byWorker,
     };
+  }
+
+  async getMetricsTimeseries(options?: {
+    readonly bucket?: "day" | "week";
+    readonly limit?: number;
+  }): Promise<readonly MetricsTimeseriesPoint[]> {
+    const bucketMode = options?.bucket ?? "day";
+    const buckets = new Map<
+      string,
+      {
+        workItems: number;
+        completedWorkItems: number;
+        mergedPrs: number;
+        costUsd: number;
+      }
+    >();
+
+    const ensureBucket = (bucketStart: string) => {
+      let entry = buckets.get(bucketStart);
+      if (entry === undefined) {
+        entry = {
+          workItems: 0,
+          completedWorkItems: 0,
+          mergedPrs: 0,
+          costUsd: 0,
+        };
+        buckets.set(bucketStart, entry);
+      }
+      return entry;
+    };
+
+    const workItemIds = await this.listWorkItemIds();
+    for (const id of workItemIds) {
+      const item = await readJsonFile<WorkItemRecord>(this.workItemFile(id));
+      if (item !== undefined) {
+        const gates = await listJsonFilesInDir<GateCheckpoint>(
+          this.gatesDir(id),
+        );
+        const itemTimestamp = item.completedAt ?? item.createdAt;
+        const itemBucket = toUtcBucketStart(itemTimestamp, bucketMode);
+        if (itemBucket !== undefined) {
+          const entry = ensureBucket(itemBucket);
+          entry.workItems += 1;
+          if (item.status === "completed") {
+            entry.completedWorkItems += 1;
+          }
+          entry.mergedPrs += countMergedPrsForWorkItem(item, gates);
+        }
+      }
+
+      const runs = await this.listWorkerRuns(id);
+      for (const run of runs) {
+        const cost = run.usage?.totalCostUsd ?? 0;
+        const runBucket = toUtcBucketStart(run.startedAt, bucketMode);
+        if (runBucket !== undefined) {
+          const entry = ensureBucket(runBucket);
+          entry.costUsd += cost;
+        }
+      }
+    }
+
+    const points: MetricsTimeseriesPoint[] = [...buckets.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([bucketStart, stats]) => ({
+        bucketStart,
+        workItems: stats.workItems,
+        completedWorkItems: stats.completedWorkItems,
+        mergedPrs: stats.mergedPrs,
+        costUsd: stats.costUsd,
+        costPerMergedPrUsd:
+          stats.mergedPrs > 0 ? stats.costUsd / stats.mergedPrs : null,
+      }));
+
+    if (options?.limit !== undefined) {
+      if (options.limit <= 0) {
+        return [];
+      }
+      if (points.length > options.limit) {
+        return points.slice(-options.limit);
+      }
+    }
+
+    return points;
+  }
+
+  async recoverInterruptedRuns(
+    reason?: string,
+  ): Promise<readonly WorkItemRecord[]> {
+    const effectiveReason =
+      reason !== undefined && reason.trim().length > 0
+        ? reason
+        : "Interrupted by server restart";
+    const workItemIds = await this.listWorkItemIds();
+    const recovered: WorkItemRecord[] = [];
+
+    for (const id of workItemIds) {
+      const item = await readJsonFile<WorkItemRecord>(this.workItemFile(id));
+      if (item === undefined || item.status !== "running") {
+        continue;
+      }
+      const now = new Date().toISOString();
+      const runs = await this.listWorkerRuns(id);
+      const recoveredRunIds: string[] = [];
+      for (const run of runs) {
+        if (run.status === "running") {
+          await this.updateWorkerRun(run.runId, {
+            status: "failed",
+            finishedAt: now,
+            error: effectiveReason,
+          });
+          recoveredRunIds.push(run.runId);
+        }
+      }
+
+      const updatedItem = await this.updateWorkItem(id, {
+        status: "failed",
+        error: effectiveReason,
+        completedAt: now,
+      });
+
+      await this.appendEvent({
+        id: `ev-${randomUUID()}`,
+        workItemId: id,
+        timestamp: now,
+        type: "work_item_interrupted",
+        stageName: item.currentStage,
+        workerName: item.activeWorker,
+        payload: {
+          reason: effectiveReason,
+          recoveredRunIds,
+        },
+      });
+
+      recovered.push(updatedItem);
+    }
+
+    recovered.sort((a, b) => {
+      const byCreated = b.createdAt.localeCompare(a.createdAt);
+      return byCreated !== 0 ? byCreated : a.id.localeCompare(b.id);
+    });
+    return recovered;
   }
 }
 
