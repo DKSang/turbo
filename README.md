@@ -67,6 +67,22 @@ The CLI installs both `turbo` and `factory` binaries. All commands accept global
 - `turbo bench curate --suite <slug> [--sample <n>] [--limit <k>] [--commit-sha <sha40>]` — Mine historical completed work items into a schema-valid 40-char SHA benchmark suite.
 - `turbo component <list|validate|eject> [target]` — List bundled/imported components, validate `warp-factory-component-exports.yaml`, or eject `components/core` locally.
 - `turbo self-improve [--scorer <slug>] [--min-failures <n>] [--open-pr]` — Propose Factory edits from failed scores on an isolated branch (never auto-merged).
+- `turbo swarm <prepare|stage-hooks|check-stage|handoff>` — Bridge Blueprints and `.scratch` batches to Antigravity `/swarm` and the native Swarm UI with zero Web Server overhead.
+
+## Antigravity `/swarm` + Swarm UI Integration (Headless Bridge)
+
+Turbo stays 100% headless (no embedded web UI server) and pairs with Antigravity's native `/swarm` and Swarm UI (`sidecar://swarm/swarm_board/`) via four deterministic subcommands:
+
+```powershell
+node dist/cli/bin.js swarm prepare . --prompt "Implement feature X" --plan-out <appData>/brain/<convId>/.system_generated/swarm/plan.json --json
+node dist/cli/bin.js swarm stage-hooks --factory . --manifest <manifestPath> --worktree <wtDir> --json
+node dist/cli/bin.js swarm check-stage --factory . --stage work.triage --outputs '{"goal":"change","next":"implement","findings":"ok"}' --next-stage implement --json
+node dist/cli/bin.js swarm handoff --factory . --manifest <manifestPath> --worktree <wtDir> --review-file <reviewPath> --fix-rounds 0 --json
+```
+
+- **Blueprint `--prompt` mode** generates a `WorkItemRecord`, extracts stages/transitions/`outputFields` via `buildBlueprintGraph`, and writes `plan.json` for Swarm UI's `Overview` Hive.
+- **`.scratch/**/issues/*.md` batch mode** discovers unblocked `ready-for-agent` tasks and stale `in-progress` items without mutating main checkouts.
+- **`stage-hooks` / `handoff`** enforce worktree-pinned `.agents/hooks.json` guards during execution, unstage them idempotently before git checks, persist `git diff` into `FileRunStore`, validate `<review-findings>`, evaluate `x-turbo-mergeGate` sensitive globs, and sync local `refs/heads/<branch>` without pushing.
 
 ## Docker Deployment
 

@@ -83,6 +83,7 @@ import {
   type StarterPresetName,
   type StarterTemplateName,
 } from "./init.js";
+import { buildSwarmHelpText, runSwarmCli } from "./swarm.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -371,6 +372,7 @@ function buildUsageText(binName: "turbo" | "factory"): string {
     "  bench                 Run or curate a 40-char SHA benchmark suite",
     "  component             List, validate, or eject Factory components",
     "  self-improve          Collect failed scores and propose Factory improvements",
+    "  swarm <subcommand>    Bridge Blueprints and .scratch batches to Antigravity /swarm",
   ].join("\n");
 }
 
@@ -656,6 +658,10 @@ export async function runCli(
   const jsonMode = parsed.booleans.has("json");
 
   if (parsed.booleans.has("help") || parsed.command === undefined) {
+    if (parsed.command === "swarm") {
+      emitStdout(buildSwarmHelpText(binName, parsed.positionals[0]));
+      return { exitCode: 0, stdout: stdoutBuffer, stderr: stderrBuffer };
+    }
     emitStdout(buildUsageText(binName));
     return {
       exitCode: parsed.command === undefined && !parsed.booleans.has("help") ? 1 : 0,
@@ -669,7 +675,11 @@ export async function runCli(
   const positionalFactory =
     parsed.command === "validate" && parsed.positionals[0] !== undefined
       ? parsed.positionals[0]
-      : undefined;
+      : parsed.command === "swarm" &&
+          parsed.positionals[0] === "prepare" &&
+          parsed.positionals[1] !== undefined
+        ? parsed.positionals[1]
+        : undefined;
   const factoryDir = resolve(cwd, rawFactoryFlag ?? positionalFactory ?? ".");
   const rawStateDir = getFlag(parsed, "state-dir");
   const stateDir =
@@ -1777,6 +1787,28 @@ export async function runCli(
         }
 
         return { exitCode: 0, stdout: stdoutBuffer, stderr: stderrBuffer };
+      }
+
+      case "swarm": {
+        const result = await runSwarmCli({
+          cwd,
+          factoryDir,
+          stateDir,
+          jsonMode,
+          binName,
+          store: ctx.store,
+          compileFactory,
+          positionals: parsed.positionals,
+          flags: parsed.flags,
+          booleans: parsed.booleans,
+          emitStdout,
+          emitStderr,
+        });
+        return {
+          exitCode: result.exitCode,
+          stdout: stdoutBuffer,
+          stderr: stderrBuffer,
+        };
       }
 
       default:

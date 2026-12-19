@@ -6,6 +6,7 @@ import type {
 import { AgyAdapter, type AgyAdapterOptions } from "./agy.js";
 import {
   ClaudeCodeAdapter,
+  resolveClaudeBinaryPath,
   type ClaudeCodeAdapterOptions,
 } from "./claude-code.js";
 import { CodexAdapter, type CodexAdapterOptions } from "./codex.js";
@@ -68,6 +69,7 @@ export {
   ClaudeCodeAdapter,
   CodexAdapter,
   CustomHarnessAdapter,
+  resolveClaudeBinaryPath,
   type AgyAdapterOptions,
   type ClaudeCodeAdapterOptions,
   type CodexAdapterOptions,

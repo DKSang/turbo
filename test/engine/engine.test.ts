@@ -2304,4 +2304,120 @@ describe("DefaultBlueprintEngine", () => {
       true,
     );
   });
+
+  it("rebinds checkpoint.sessionId and persisted activeSessionId when turn 1 returns a new sessionId", async () => {
+    const stateDir = await makeTempDir("of-engine-rebind-");
+    const store = createRunStore(stateDir);
+    const seenTurns: Array<{
+      readonly stageName?: string;
+      readonly sessionId: string;
+      readonly resumeSession: boolean;
+    }> = [];
+    const realUuid = "11111111-2222-4333-8444-555555555555";
+
+    const runtime = createTestRuntime((input) => {
+      seenTurns.push({
+        stageName: input.stageName,
+        sessionId: input.sessionId,
+        resumeSession: input.resumeSession === true,
+      });
+
+      if (input.stageName === "implement") {
+        return {
+          sessionId: realUuid,
+          success: true,
+          outputText: "Implemented change",
+          transition: {
+            toStage: "review",
+            summary: "Ready for review",
+          },
+          durationMs: 10,
+        };
+      }
+
+      if (input.stageName === "review") {
+        return {
+          sessionId: input.sessionId,
+          success: true,
+          outputText: "Reviewed cleanly",
+          transition: {
+            toStage: "end",
+            summary: "Approved",
+          },
+          durationMs: 10,
+        };
+      }
+
+      return {
+        sessionId: input.sessionId,
+        success: true,
+        outputText: "Done",
+        durationMs: 5,
+      };
+    });
+
+    const engine = createBlueprintEngine({
+      store,
+      runners: runtime.runners,
+      harnesses: runtime.harnesses,
+      hooks: runtime.hooks,
+    });
+
+    const factory = makeFactory({
+      blueprint: {
+        worker: "foreman",
+        start: [{ stage: "implement", unconditional: true }],
+        stages: {
+          implement: {
+            kind: "leaf",
+            name: "implement",
+            worker: "task-worker",
+            prompt: "Implement task",
+            gates: [],
+            to: [{ stage: "review", unconditional: true }],
+          },
+          review: {
+            kind: "leaf",
+            name: "review",
+            worker: "task-worker",
+            prompt: "Review task",
+            gates: [],
+            to: [{ stage: "end", unconditional: true }],
+          },
+        },
+        stageOrder: ["implement", "review"],
+      },
+    });
+
+    const completed = await engine.startWorkItem({
+      factory,
+      prompt: "Test warm session ID rebinding",
+    });
+
+    expect(completed.error).toBeUndefined();
+    expect(completed.status).toBe("completed");
+    expect(completed.activeSessionId).toBe(realUuid);
+    expect(seenTurns.length).toBeGreaterThanOrEqual(2);
+    expect(seenTurns[0]?.stageName).toBe("implement");
+    expect(seenTurns[0]?.resumeSession).toBe(false);
+    expect(seenTurns[0]?.sessionId).not.toBe(realUuid);
+    expect(seenTurns[1]?.stageName).toBe("review");
+    expect(seenTurns[1]?.resumeSession).toBe(true);
+    expect(seenTurns[1]?.sessionId).toBe(realUuid);
+
+    const runs = await store.listWorkerRuns(completed.id);
+    const taskWorkerRun = runs.find((run) => run.workerName === "task-worker");
+    expect(taskWorkerRun?.sessionId).toBe(realUuid);
+
+    const followup = await engine.sendFollowup({
+      factory,
+      workItemId: completed.id,
+      prompt: "Follow-up check",
+    });
+    expect(followup.status).toBe("completed");
+    expect(followup.activeSessionId).toBe(realUuid);
+    const followupTurn = seenTurns[seenTurns.length - 1];
+    expect(followupTurn?.resumeSession).toBe(true);
+    expect(followupTurn?.sessionId).toBe(realUuid);
+  });
 });

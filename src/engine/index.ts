@@ -78,7 +78,7 @@ interface ScopeFrameState {
 
 interface WorkerSessionCheckpoint {
   readonly workerName: string;
-  readonly sessionId: string;
+  sessionId: string;
   readonly runId: string;
   turnCount: number;
   readonly driver: HarnessDriver;
@@ -1269,8 +1269,9 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     const effectiveReasoningLevel =
       params.reasoningLevelOverride ?? runtime.worker.harness?.reasoningLevel;
 
+    const previousSessionId = runtime.checkpoint.sessionId;
     const result = await runtime.adapter.runTurn({
-      sessionId: runtime.checkpoint.sessionId,
+      sessionId: previousSessionId,
       workItemId: params.workItemId,
       stageName: params.stageName,
       worker: runtime.worker,
@@ -1283,6 +1284,17 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
       env: runtime.env,
       resumeSession,
     });
+
+    const returnedSessionId =
+      typeof result.sessionId === "string" && result.sessionId.trim().length > 0
+        ? result.sessionId.trim()
+        : undefined;
+    if (
+      returnedSessionId !== undefined &&
+      returnedSessionId !== previousSessionId
+    ) {
+      runtime.checkpoint.sessionId = returnedSessionId;
+    }
 
     runtime.checkpoint.turnCount += 1;
     runtime.checkpoint.usage = mergeUsage(
@@ -1299,12 +1311,23 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
     });
 
     await this.deps.store.updateWorkerRun(runtime.checkpoint.runId, {
+      sessionId: runtime.checkpoint.sessionId,
       usage: runtime.checkpoint.usage,
       ...(traces.transcriptPath !== undefined
         ? { transcriptPath: traces.transcriptPath }
         : {}),
       ...(traces.diffPath !== undefined ? { diffPath: traces.diffPath } : {}),
     });
+
+    if (runtime.checkpoint.sessionId !== previousSessionId) {
+      const latestItem = await this.deps.store.getWorkItem(params.workItemId);
+      const baseContext =
+        latestItem !== undefined ? extractBaseContext(latestItem.context) : {};
+      await this.deps.store.updateWorkItem(params.workItemId, {
+        activeSessionId: runtime.checkpoint.sessionId,
+        context: buildContextWithCheckpoint(baseContext, params.state),
+      });
+    }
 
     const report = runtime.hooks.getReport();
     while (runtime.reportedDenials < report.denials.length) {
@@ -2361,11 +2384,20 @@ export class DefaultBlueprintEngine implements BlueprintEngine {
         status: "completed",
       });
 
+      const finalWorker = params.state.lastWorkerName ?? currentWorkItem.activeWorker;
+      const finalSessionId =
+        finalWorker !== undefined
+          ? params.state.workerSessions[finalWorker]?.sessionId
+          : currentWorkItem.activeSessionId;
+
       const completed = await this.deps.store.updateWorkItem(
         currentWorkItem.id,
         {
           status: "completed",
           openGateId: undefined,
+          ...(finalSessionId !== undefined
+            ? { activeSessionId: finalSessionId }
+            : {}),
           ...(foremanSummary !== undefined ? { foremanSummary } : {}),
           completedAt: new Date().toISOString(),
           context: buildContextWithCheckpoint(params.baseContext, params.state),

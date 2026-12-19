@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   CompiledFactory,
@@ -25,6 +25,7 @@ import {
   CustomHarnessAdapter,
   DefaultHarnessRegistry,
   createHarnessRegistry,
+  resolveClaudeBinaryPath,
 } from "../../src/harnesses/index.js";
 import { assembleSystemPrompt } from "../../src/harnesses/prompt.js";
 import { createHookEngine } from "../../src/hooks/index.js";
@@ -1242,5 +1243,70 @@ process.stdin.on("end", () => {
     });
     expect(badSpawnRes.success).toBe(false);
     expect(badSpawnRes.error).toContain("Malformed <factory-spawn>");
+  });
+
+  it("resolves claude binary preferring override, CLAUDE_BIN, PATH, and ~/.local/bin fallback", async () => {
+    const tempHome = await makeTempDir("of-claude-home-");
+    const pathDir = join(tempHome, "path-bin");
+    const localBinDir = join(tempHome, ".local", "bin");
+    mkdirSync(pathDir, { recursive: true });
+    mkdirSync(localBinDir, { recursive: true });
+
+    const localExeName = process.platform === "win32" ? "claude.exe" : "claude";
+    const localBinPath = join(localBinDir, localExeName);
+    await writeFile(localBinPath, "stub", "utf8");
+
+    const origEnv = {
+      CLAUDE_BIN: process.env.CLAUDE_BIN,
+      PATH: process.env.PATH,
+      Path: process.env.Path,
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+    };
+
+    try {
+      delete process.env.CLAUDE_BIN;
+      process.env.HOME = tempHome;
+      process.env.USERPROFILE = tempHome;
+      delete process.env.Path;
+      process.env.PATH = join(tempHome, "empty-path");
+
+      expect(resolveClaudeBinaryPath("/explicit/claude")).toBe("/explicit/claude");
+      expect(resolveClaudeBinaryPath()).toBe(localBinPath);
+
+      const pathExeName = process.platform === "win32" ? "claude.cmd" : "claude";
+      await writeFile(join(pathDir, pathExeName), "stub", "utf8");
+      process.env.PATH = `${pathDir}${delimiter}${join(tempHome, "empty-path")}`;
+      expect(resolveClaudeBinaryPath()).toBe("claude");
+
+      process.env.CLAUDE_BIN = "/env/claude";
+      expect(resolveClaudeBinaryPath()).toBe("/env/claude");
+    } finally {
+      if (origEnv.CLAUDE_BIN !== undefined) {
+        process.env.CLAUDE_BIN = origEnv.CLAUDE_BIN;
+      } else {
+        delete process.env.CLAUDE_BIN;
+      }
+      if (origEnv.PATH !== undefined) {
+        process.env.PATH = origEnv.PATH;
+      } else {
+        delete process.env.PATH;
+      }
+      if (origEnv.Path !== undefined) {
+        process.env.Path = origEnv.Path;
+      } else {
+        delete process.env.Path;
+      }
+      if (origEnv.HOME !== undefined) {
+        process.env.HOME = origEnv.HOME;
+      } else {
+        delete process.env.HOME;
+      }
+      if (origEnv.USERPROFILE !== undefined) {
+        process.env.USERPROFILE = origEnv.USERPROFILE;
+      } else {
+        delete process.env.USERPROFILE;
+      }
+    }
   });
 });

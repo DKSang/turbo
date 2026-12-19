@@ -627,13 +627,14 @@ describe("Open Factory Runtime v0.2.0 E2E", () => {
           readonly resumeSession: boolean;
           readonly promptPreview: string;
         });
-      const taskWorkerResumedTraces = traceLines.filter(
+      const taskWorkerTraces = traceLines.filter(
         (t) => t.sessionId === taskWorkerRuns[0]?.sessionId,
       );
-      expect(taskWorkerResumedTraces.length).toBeGreaterThanOrEqual(5);
-      expect(taskWorkerResumedTraces.every((t) => t.resumeSession === true)).toBe(
-        true,
-      );
+      expect(taskWorkerTraces.length).toBeGreaterThanOrEqual(6);
+      expect(taskWorkerTraces[0]?.resumeSession).toBe(false);
+      expect(
+        taskWorkerTraces.slice(1).every((t) => t.resumeSession === true),
+      ).toBe(true);
       expect(
         traceLines.some(
           (t) =>

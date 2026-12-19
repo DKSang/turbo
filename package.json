@@ -41,7 +41,8 @@
     "test": "vitest run",
     "test:scenarios": "vitest run test/scenarios",
     "prove:scenarios": "node scripts/prove-factory-scenarios.mjs",
-    "prove:packaging": "node scripts/prove-turbo-packaging.mjs"
+    "prove:packaging": "node scripts/prove-turbo-packaging.mjs",
+    "prove:live": "node scripts/prove-live-connections.mjs"
   },
   "dependencies": {
     "@sentry/node": "^11.28.0",
