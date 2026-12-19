@@ -14,7 +14,9 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:scenarios": "vitest run test/scenarios",
+    "prove:scenarios": "node scripts/prove-factory-scenarios.mjs"
   },
   "dependencies": {
     "ajv": "^8.17.1",
